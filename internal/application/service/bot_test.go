@@ -1703,3 +1703,144 @@ func TestBotService_CustomHeadersValidation(t *testing.T) {
 		})
 	}
 }
+
+func updateBotInputFromJSON(t *testing.T, payload map[string]any) *UpdateBotInput {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal update: %v", err)
+	}
+	return decodeTestJSON[UpdateBotInput](t, raw)
+}
+
+func seedCustomBotWithStoredHeaders(t *testing.T, repo *MockBotRepository) *entity.Bot {
+	t.Helper()
+	raw := `{"id":"bot-1","tenant_id":"tenant-1","name":"Custom Bot","type":"ai","provider":"custom","model":"modelo-1","status":"inactive","config":{"custom_base_url":"https://api.exemplo.com/v1","custom_api_key":"sk-stored","system_prompt":"","custom_headers":{"x-opencode-session":"sess-saved"}}}`
+	var bot entity.Bot
+	if err := json.Unmarshal([]byte(raw), &bot); err != nil {
+		t.Fatalf("seed bot: %v", err)
+	}
+	repo.Bots["bot-1"] = &bot
+	return &bot
+}
+
+func configWithHeaders(t *testing.T, cfg entity.BotConfig, headers map[string]string) entity.BotConfig {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode config: %v", err)
+	}
+	if headers == nil {
+		delete(payload, "custom_headers")
+	} else {
+		payload["custom_headers"] = headers
+	}
+	outRaw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal config payload: %v", err)
+	}
+	var out entity.BotConfig
+	if err := json.Unmarshal(outRaw, &out); err != nil {
+		t.Fatalf("decode config payload: %v", err)
+	}
+	return out
+}
+
+func TestBotService_CustomHeaders_CreateUpdateAndUpdateConfig(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("create stores headers and returns them in clear", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		want := map[string]string{"x-opencode-session": "sess-1"}
+		bot, err := svc.Create(ctx, createCustomBotInputFromHeaders(t, want))
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		assertConfigHeaders(t, bot, want)
+		assertConfigHeaders(t, botRepo.Bots[bot.ID], want)
+		raw, err := json.Marshal(bot)
+		if err != nil {
+			t.Fatalf("marshal bot: %v", err)
+		}
+		if !strings.Contains(string(raw), "sess-1") {
+			t.Fatalf("custom_headers must be returned in clear, got %s", raw)
+		}
+	})
+
+	t.Run("update nil preserves, non-nil replaces and empty clears", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		seedCustomBotWithStoredHeaders(t, botRepo)
+		saved := map[string]string{"x-opencode-session": "sess-saved"}
+
+		if _, err := svc.Update(ctx, "bot-1", updateBotInputFromJSON(t, map[string]any{"Name": "Renamed"})); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], saved)
+
+		if _, err := svc.Update(ctx, "bot-1", updateBotInputFromJSON(t, map[string]any{
+			"CustomHeaders": map[string]string{"x-other": "v2"},
+		})); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], map[string]string{"x-other": "v2"})
+
+		if _, err := svc.Update(ctx, "bot-1", updateBotInputFromJSON(t, map[string]any{
+			"CustomHeaders": map[string]string{},
+		})); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], nil)
+	})
+
+	t.Run("update rejects invalid headers and keeps stored", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		seedCustomBotWithStoredHeaders(t, botRepo)
+		if _, err := svc.Update(ctx, "bot-1", updateBotInputFromJSON(t, map[string]any{
+			"CustomHeaders": map[string]string{"Content-Type": "text/plain"},
+		})); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], map[string]string{"x-opencode-session": "sess-saved"})
+	})
+
+	t.Run("update config validates and applies headers", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		svc := newTestBotService(botRepo, nil, nil)
+		seedCustomBotWithStoredHeaders(t, botRepo)
+		saved := map[string]string{"x-opencode-session": "sess-saved"}
+
+		// The handler builds config from the loaded bot, so absent headers keep
+		// the stored map.
+		cfg := botRepo.Bots["bot-1"].Config
+		cfg.SystemPrompt = "new prompt"
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], saved)
+
+		cfg = configWithHeaders(t, botRepo.Bots["bot-1"].Config, map[string]string{"bad name": "v"})
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); !apperrors.IsValidation(err) {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], saved)
+
+		cfg = configWithHeaders(t, botRepo.Bots["bot-1"].Config, map[string]string{"x-other": "v2"})
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], map[string]string{"x-other": "v2"})
+
+		cfg = configWithHeaders(t, botRepo.Bots["bot-1"].Config, map[string]string{})
+		if err := svc.UpdateConfig(ctx, "bot-1", cfg, nil); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		assertConfigHeaders(t, botRepo.Bots["bot-1"], nil)
+	})
+}
