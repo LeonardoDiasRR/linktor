@@ -839,6 +839,9 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 		return nil, errors.New(errors.ErrCodeBadRequest, "api_key must not be blank")
 	}
 	apiKey = normalizedKey
+	// A gateway may strip leading whitespace after "Bearer"; filter that
+	// effective token too so a reflected model id cannot leak it.
+	effectiveKey := strings.TrimSpace(apiKey)
 
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -885,7 +888,8 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 		if m.ID == "" || utf8.RuneCountInString(m.ID) > entity.MaxBotModelLength {
 			continue
 		}
-		if apiKey != "" && strings.Contains(m.ID, apiKey) {
+		if apiKey != "" && (strings.Contains(m.ID, apiKey) ||
+			(effectiveKey != "" && strings.Contains(m.ID, effectiveKey))) {
 			continue
 		}
 		models = append(models, m)

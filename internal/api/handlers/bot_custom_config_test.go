@@ -366,6 +366,49 @@ func newSeededCustomHeadersHandler(t *testing.T) (*BotHandler, *preservingBotRep
 	return handler, repo
 }
 
+func TestBotHandler_CustomHeaders_RejectsAcceptEncoding(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		handler, repo := setupPreservingBotHandler(t)
+		body := map[string]any{
+			"name": "Custom Bot", "type": string(entity.BotTypeAI), "provider": string(entity.AIProviderCustom),
+			"model": "modelo-1", "custom_base_url": "https://api.exemplo.com/v1",
+			"custom_headers": map[string]string{"Accept-Encoding": "gzip"},
+		}
+		w, c := newTestContext(http.MethodPost, "/bots", body)
+		c.Set("tenant_id", "tenant-1")
+		handler.Create(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set accept-encoding")
+		assert.Empty(t, repo.Bots)
+	})
+
+	t.Run("update", func(t *testing.T) {
+		handler, repo := newSeededCustomHeadersHandler(t)
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1", map[string]any{
+			"custom_headers": map[string]string{"aCcEpT-eNcOdInG": "gzip"},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.Update(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set accept-encoding")
+		assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+	})
+
+	t.Run("update config", func(t *testing.T) {
+		handler, repo := newSeededCustomHeadersHandler(t)
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", map[string]any{
+			"custom_headers": map[string]string{"ACCEPT-ENCODING": "gzip"},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set accept-encoding")
+		assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+	})
+}
+
 func TestBotHandler_CustomHeaders_CreateAndUpdate(t *testing.T) {
 	t.Run("create stores and returns headers in clear", func(t *testing.T) {
 		handler, repo := setupPreservingBotHandler(t)

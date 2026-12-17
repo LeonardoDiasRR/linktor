@@ -373,3 +373,130 @@ func TestCustomErrorBodyMediaTypeUndeclaredTextPlainWithBOMIsRedacted(t *testing
 	assert.NotContains(t, err.Error(), secret)
 	assert.NotContains(t, err.Error(), escaped)
 }
+
+func TestProvider_Complete_UpstreamErrorTextPrefixWithEscapedCredentialIsRedacted(t *testing.T) {
+	const secret = "sk-prefixed-secret"
+	escaped := `\u0073` + secret[1:]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`gateway rejected: {"error":{"message":"bad key ` + escaped + `"}}`))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: secret, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
+	assert.NotContains(t, err.Error(), secret)
+	assert.NotContains(t, err.Error(), escaped)
+}
+
+func TestProvider_Complete_UpstreamErrorRepeatedBOMWithEscapedCredentialIsRedacted(t *testing.T) {
+	const secret = "sk-double-bom-secret"
+	escaped := `\u0073` + secret[1:]
+	body := "\xef\xbb\xbf\xef\xbb\xbf" + `{"error":{"message":"bad key ` + escaped + `"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: secret, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
+	assert.NotContains(t, err.Error(), secret)
+	assert.NotContains(t, err.Error(), escaped)
+}
+
+func TestProvider_Complete_UpstreamErrorTextPlainWithoutEscapesIsPublished(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("gateway unavailable"))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: "sk-short", BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.EqualError(t, err, "OpenAI completion failed: API error (401): gateway unavailable")
+}
+
+func TestProvider_Complete_EffectiveTokenWithoutLeadingSpaceIsFiltered(t *testing.T) {
+	const secret = "sk-leading-secret"
+	const apiKey = " " + secret
+
+	providerFor := func(t *testing.T, srv *httptest.Server) *Provider {
+		t.Helper()
+		return NewProvider(&ProviderConfig{
+			APIKey: apiKey, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+		})
+	}
+
+	t.Run("error body plain literal", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("token=" + secret))
+		}))
+		defer srv.Close()
+
+		_, err := providerFor(t, srv).Complete(context.Background(), &service.CompletionRequest{
+			Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "[redacted]")
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("error body escaped JSON string", func(t *testing.T) {
+		escaped := `\u0073` + secret[1:]
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"` + escaped + `"}`))
+		}))
+		defer srv.Close()
+
+		_, err := providerFor(t, srv).Complete(context.Background(), &service.CompletionRequest{
+			Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+		})
+		require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
+		assert.NotContains(t, err.Error(), secret)
+		assert.NotContains(t, err.Error(), escaped)
+	})
+
+	t.Run("success response content", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reflected := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
+			assert.Equal(t, secret, reflected)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]string{"role": "assistant", "content": reflected},
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		resp, err := providerFor(t, srv).Complete(context.Background(), &service.CompletionRequest{
+			Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+		})
+		require.ErrorContains(t, err, "custom OpenAI response contains a credential")
+		require.Nil(t, resp)
+		assert.NotContains(t, err.Error(), secret)
+	})
+}

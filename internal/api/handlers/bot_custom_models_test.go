@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -137,6 +138,32 @@ func TestBotHandler_CustomModels_FiltersTokenFromModelIDs(t *testing.T) {
 	})
 	c.Set("tenant_id", "tenant-1")
 
+	handler.CustomModels(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.NotContains(t, w.Body.String(), secret)
+	models := decodeCustomModels(t, w.Body.Bytes())
+	require.Len(t, models, 1)
+	assert.Equal(t, "modelo-1", models[0].ID)
+}
+
+func TestBotHandler_CustomModels_FiltersEffectiveTokenWithoutLeadingSpace(t *testing.T) {
+	const secret = "sk-leading-secret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reflected := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"id": reflected + "-model"}, {"id": "modelo-1"}},
+		})
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL,
+		APIKey:  " " + secret,
+	})
+	c.Set("tenant_id", "tenant-1")
 	handler.CustomModels(c)
 
 	require.Equal(t, http.StatusOK, w.Code)
@@ -646,8 +673,9 @@ func TestBotHandler_CustomModels_RejectsInvalidCustomHeaders(t *testing.T) {
 	defer srv.Close()
 
 	for name, want := range map[string]string{
-		"Authorization":  "authorization",
-		"cOnTeNt-LeNgTh": "content-length",
+		"Authorization":   "authorization",
+		"cOnTeNt-LeNgTh":  "content-length",
+		"Accept-Encoding": "accept-encoding",
 	} {
 		t.Run(name, func(t *testing.T) {
 			handler, _ := setupCustomModelsTest(t)
@@ -809,6 +837,37 @@ func TestBotHandler_CustomModels_BotIDDoesNotReuseStoredHeadersOnDifferentDestin
 		assert.False(t, present)
 		assert.Equal(t, "Bearer sk-new-destination", got.Get("Authorization"))
 	})
+}
+
+func TestBotHandler_CustomModels_IgnoresStoredAcceptEncoding(t *testing.T) {
+	headersCh := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Get("Accept-Encoding")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzip.NewWriter(w)
+		_, _ = zw.Write([]byte(`{"data":[{"id":"modelo-1"}]}`))
+		_ = zw.Close()
+	}))
+	t.Cleanup(srv.Close)
+
+	handler, botRepo := setupCustomModelsTest(t)
+	seedDiscoveryBotJSON(t, botRepo, srv.URL, "sk-stored", map[string]string{
+		"Accept-Encoding": "br",
+	})
+
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+		"base_url": srv.URL,
+		"bot_id":   "bot-1",
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "gzip", <-headersCh)
+	models := decodeCustomModels(t, w.Body.Bytes())
+	require.Len(t, models, 1)
+	assert.Equal(t, "modelo-1", models[0].ID)
 }
 
 func TestBotHandler_CustomModels_StoredHeadersFixedAuthorizationWins(t *testing.T) {

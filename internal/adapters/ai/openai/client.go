@@ -328,8 +328,9 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	if err != nil {
 		return fmt.Errorf("could not read custom OpenAI response")
 	}
-	if c.apiKey != "" {
-		if err := checkCustomResponse(respBody, c.apiKey); err != nil {
+	credentials := credentialForms(c.apiKey)
+	if len(credentials) > 0 {
+		if err := checkCustomResponse(respBody, credentials); err != nil {
 			return err
 		}
 	}
@@ -348,10 +349,11 @@ func (c *Client) customErrorBody(contentType string, r io.Reader) string {
 		return redactedCredential
 	}
 	msg := string(data)
-	if c.apiKey != "" {
-		msg = strings.ReplaceAll(msg, c.apiKey, redactedCredential)
+	credentials := credentialForms(c.apiKey)
+	for _, credential := range credentials {
+		msg = strings.ReplaceAll(msg, credential, redactedCredential)
 	}
-	found, ok := scanJSONStringsForCredential(msg, c.apiKey, isJSONMediaType(contentType))
+	found, ok := scanJSONStringsForCredential(msg, credentials, isJSONMediaType(contentType))
 	if !ok || found {
 		return redactedCredential
 	}
@@ -359,6 +361,29 @@ func (c *Client) customErrorBody(contentType string, r io.Reader) string {
 		msg = string([]rune(msg)[:maxCustomErrorBodyRunes])
 	}
 	return msg
+}
+
+// credentialForms returns the normalized API key and, when different, the
+// effective token a gateway sees after stripping leading whitespace from the
+// Bearer value, so both spellings are filtered from upstream responses.
+func credentialForms(apiKey string) []string {
+	if apiKey == "" {
+		return nil
+	}
+	effective := strings.TrimSpace(apiKey)
+	if effective == "" || effective == apiKey {
+		return []string{apiKey}
+	}
+	return []string{effective, apiKey}
+}
+
+func containsCredential(s string, credentials []string) bool {
+	for _, credential := range credentials {
+		if strings.Contains(s, credential) {
+			return true
+		}
+	}
+	return false
 }
 
 // isJSONMediaType reports whether contentType declares a JSON media type
@@ -369,18 +394,29 @@ func isJSONMediaType(contentType string) bool {
 }
 
 // scanJSONStringsForCredential decodes every JSON string token in msg (object
-// keys included) and reports whether any of them contains apiKey after
+// keys included) and reports whether any of them contains a credential after
 // unescaping. A body is treated as JSON when the response declares a JSON
-// media type or when, after trimming spaces and an optional UTF-8 BOM, its
+// media type or when, after trimming spaces and any number of UTF-8 BOMs, its
 // first byte starts a JSON object, array or string; ok is false when such a
 // body is not a complete JSON document (malformed, truncated or carrying a
-// BOM), so the caller falls back to a fixed placeholder.
-func scanJSONStringsForCredential(msg, apiKey string, jsonDeclared bool) (found, ok bool) {
-	trimmed := strings.TrimSpace(msg)
-	trimmed = strings.TrimPrefix(trimmed, "\xef\xbb\xbf")
-	trimmed = strings.TrimSpace(trimmed)
+// BOM), or when a non-JSON body contains a JSON escape sequence that could
+// hide a reflected credential.
+func scanJSONStringsForCredential(msg string, credentials []string, jsonDeclared bool) (found, ok bool) {
+	trimmed := msg
+	for {
+		trimmed = strings.TrimSpace(trimmed)
+		if !strings.HasPrefix(trimmed, "\xef\xbb\xbf") {
+			break
+		}
+		trimmed = trimmed[len("\xef\xbb\xbf"):]
+	}
 	looksJSON := trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"')
 	if !jsonDeclared && !looksJSON {
+		// A body that is not JSON cannot be decoded token by token, so any JSON
+		// escape may hide a reflected credential; discard it.
+		if hasJSONEscape(msg) {
+			return false, false
+		}
 		return false, true
 	}
 	// Token may end with EOF even with unclosed objects or arrays; a BOM is
@@ -388,7 +424,7 @@ func scanJSONStringsForCredential(msg, apiKey string, jsonDeclared bool) (found,
 	if !json.Valid([]byte(msg)) {
 		return false, false
 	}
-	if apiKey == "" {
+	if len(credentials) == 0 {
 		return false, true
 	}
 	dec := json.NewDecoder(strings.NewReader(msg))
@@ -401,10 +437,34 @@ func scanJSONStringsForCredential(msg, apiKey string, jsonDeclared bool) (found,
 		if err != nil {
 			return false, false
 		}
-		if s, isString := tok.(string); isString && strings.Contains(s, apiKey) {
+		if s, isString := tok.(string); isString && containsCredential(s, credentials) {
 			return true, true
 		}
 	}
+}
+
+// hasJSONEscape reports whether s contains a JSON string escape sequence,
+// which could encode a reflected credential in a body that is not verified JSON.
+func hasJSONEscape(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		switch s[i+1] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			return true
+		case 'u':
+			if i+5 < len(s) && isHexDigit(s[i+2]) && isHexDigit(s[i+3]) &&
+				isHexDigit(s[i+4]) && isHexDigit(s[i+5]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 // maxCustomScanDepth caps JSON nesting scanned by checkCustomResponse so deep
@@ -412,13 +472,13 @@ func scanJSONStringsForCredential(msg, apiKey string, jsonDeclared bool) (found,
 const maxCustomScanDepth = 128
 
 // checkCustomResponse scans the raw JSON token stream of a custom response:
-// every string value is checked against the credential and duplicate keys in
+// every string value is checked against the credentials and duplicate keys in
 // the same object are rejected, so duplicate keys cannot hide a credential
 // from the final struct decode. Field names are keys, never values, so they
 // are never checked; any response shape works (chat, embeddings, custom).
 // UseNumber keeps out-of-range numeric literals from failing the scan, and
 // nesting beyond maxCustomScanDepth is rejected before allocation.
-func checkCustomResponse(respBody []byte, apiKey string) error {
+func checkCustomResponse(respBody []byte, credentials []string) error {
 	type frame struct {
 		object    bool
 		keys      map[string]bool
@@ -474,7 +534,7 @@ func checkCustomResponse(respBody []byte, apiKey string) error {
 				if len(stack) > 0 && stack[len(stack)-1].object {
 					stack[len(stack)-1].expectKey = true
 				}
-				if strings.Contains(t, apiKey) {
+				if containsCredential(t, credentials) {
 					return fmt.Errorf("custom OpenAI response contains a credential")
 				}
 			}

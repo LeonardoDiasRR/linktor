@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -380,6 +381,33 @@ func TestClient_CustomHeadersTokenlessNeverSendsAuthorization(t *testing.T) {
 	got := <-headersCh
 	_, present := got["Authorization"]
 	assert.False(t, present)
+}
+
+func TestClient_CustomHeadersIgnoreAcceptEncoding(t *testing.T) {
+	gotEncoding := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEncoding <- r.Header.Get("Accept-Encoding")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzip.NewWriter(w)
+		_ = json.NewEncoder(zw).Encode(ChatCompletionResponse{
+			ID: "chatcmpl-custom", Object: "chat.completion", Model: "modelo-1",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
+		})
+		_ = zw.Close()
+	}))
+	defer srv.Close()
+
+	client := newCustomTestClient(t, srv.URL, "sk-custom", "", map[string]string{
+		"Accept-Encoding": "br",
+	})
+	resp, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model: "modelo-1", Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	assert.Equal(t, "ok", resp.Choices[0].Message.Content)
+	assert.Equal(t, "gzip", <-gotEncoding)
 }
 
 func TestClient_WithoutCustomHeadersUnchanged(t *testing.T) {

@@ -1678,6 +1678,7 @@ func TestBotService_CustomHeadersValidation(t *testing.T) {
 		{name: "denylist TE", headers: map[string]string{"te": "v"}},
 		{name: "denylist Trailer", headers: map[string]string{"trailer": "v"}},
 		{name: "denylist Upgrade", headers: map[string]string{"UPGRADE": "v"}},
+		{name: "denylist Accept-Encoding", headers: map[string]string{"accept-encoding": "gzip"}},
 		{name: "empty name", headers: map[string]string{"": "v"}},
 		{name: "name with space", headers: map[string]string{"x bad": "v"}},
 		{name: "name with colon", headers: map[string]string{"x:y": "v"}},
