@@ -260,3 +260,41 @@ func TestProvider_Embed_Error(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "OpenAI embedding failed")
 }
+
+func newProviderFromJSON(t *testing.T, baseURL string, headers map[string]string) *Provider {
+	t.Helper()
+	payload := map[string]any{
+		"APIKey": "sk-provider", "BaseURL": baseURL,
+		"CustomEndpoint": true, "AllowLocalEndpoints": true,
+	}
+	if headers != nil {
+		payload["CustomHeaders"] = headers
+	}
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	var cfg ProviderConfig
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	return NewProvider(&cfg)
+}
+
+func TestNewProvider_CustomHeaders(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID: "chatcmpl-provider", Object: "chat.completion", Model: "modelo-1",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
+		})
+	}))
+	defer srv.Close()
+
+	p := newProviderFromJSON(t, srv.URL, map[string]string{"x-opencode-session": "sess-provider"})
+	resp, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", resp.Content)
+	got := <-headersCh
+	assert.Equal(t, "sess-provider", got.Get("x-opencode-session"))
+}
