@@ -706,6 +706,11 @@ type CustomModelsRequest struct {
 	BaseURL string `json:"base_url" binding:"required"`
 	APIKey  string `json:"api_key"`
 	BotID   string `json:"bot_id"`
+	// CustomHeaders: additional headers sent on GET /models. Absent or null
+	// reuses the bot's stored headers only when bot_id resolves the stored
+	// credential (same destination, not tokenless); an explicit map (including
+	// {}) takes precedence.
+	CustomHeaders map[string]string `json:"custom_headers"`
 	// Tokenless explicitly requests discovery without any Authorization header.
 	// Required when the base URL differs from the stored bot endpoint and no new
 	// api_key is supplied.
@@ -719,7 +724,7 @@ type customModel struct {
 
 // CustomModels godoc
 // @Summary      List models from a custom OpenAI-compatible endpoint
-// @Description  Calls GET {base_url}/models and returns the available model ids. When api_key is empty and bot_id is given, the stored token of that bot (tenant-scoped) is used only if base_url matches the bot's normalized stored endpoint; another destination requires api_key or tokenless. API-key callers need bots:read when bot_id is used.
+// @Description  Calls GET {base_url}/models and returns the available model ids. custom_headers are sent on the request and validated with the same denylist (Authorization, Content-Type, Host, Content-Length, Transfer-Encoding, Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade), name/value format and limits as saved headers. When api_key is empty and bot_id is given, the stored token of that bot (tenant-scoped) is used only if base_url matches the bot's normalized stored endpoint; another destination requires api_key or tokenless. The bot's stored headers are reused under the same condition (same destination, not tokenless) when custom_headers is absent. API-key callers need bots:read when bot_id is used.
 // @Tags         bots
 // @Accept       json
 // @Produce      json
@@ -767,7 +772,16 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 		}
 	}
 
+	// Explicitly supplied headers follow the same contract as save.
+	if req.CustomHeaders != nil {
+		if err := service.ValidateCustomHeadersInput(req.CustomHeaders); err != nil {
+			RespondError(c, err)
+			return
+		}
+	}
+
 	apiKey := ""
+	headers := req.CustomHeaders
 	switch {
 	case req.APIKey != "" && req.Tokenless:
 		RespondValidationError(c, "api_key and tokenless are mutually exclusive", nil)
@@ -792,10 +806,15 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 				return
 			}
 			apiKey = bot.Config.CustomAPIKey
+			// Stored headers follow the same guard as the stored token: same
+			// normalized destination and not tokenless; explicit headers win.
+			if headers == nil {
+				headers = bot.Config.CustomHeaders
+			}
 		}
 	}
 
-	models, err := fetchCustomModels(c.Request.Context(), h.egressPolicy, baseURL, apiKey)
+	models, err := fetchCustomModels(c.Request.Context(), h.egressPolicy, baseURL, apiKey, headers)
 	if err != nil {
 		RespondError(c, err)
 		return
@@ -807,7 +826,7 @@ func (h *BotHandler) CustomModels(c *gin.Context) {
 // fetchCustomModels calls GET {baseURL}/models on an OpenAI-compatible
 // endpoint and returns the model ids. The token travels only as a Bearer
 // header, never in error messages or model ids.
-func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKey string) ([]customModel, error) {
+func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKey string, headers map[string]string) ([]customModel, error) {
 	endpoint, err := egress.BuildEndpoint(baseURL, "/models")
 	if err != nil {
 		return nil, errors.New(errors.ErrCodeBadRequest, "invalid base_url")
@@ -828,6 +847,8 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 	if err != nil {
 		return nil, errors.New(errors.ErrCodeBadRequest, "invalid base_url")
 	}
+	// Custom headers first so the fixed Authorization header wins a collision.
+	egress.SetCustomHeaders(req.Header, headers)
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
