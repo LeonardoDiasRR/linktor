@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"testing"
 
@@ -618,4 +619,74 @@ func TestBotHandler_List_EmptyStatusEqualsUnfiltered(t *testing.T) {
 	assert.Equal(t, "", botRepo.LastListParams.Status)
 	assert.Equal(t, unfiltered, emptyStatus)
 	assert.Len(t, emptyStatus, 3)
+}
+
+type botTestDiagnosticError struct {
+	diagnostic string
+}
+
+func (e *botTestDiagnosticError) Error() string                       { return e.diagnostic }
+func (e *botTestDiagnosticError) SanitizedUpstreamDiagnostic() string { return e.diagnostic }
+
+type botTestErrorProvider struct {
+	err error
+}
+
+func (p *botTestErrorProvider) Name() entity.AIProviderType { return entity.AIProviderCustom }
+func (p *botTestErrorProvider) Models() []string            { return nil }
+func (p *botTestErrorProvider) DefaultModel() string        { return "" }
+func (p *botTestErrorProvider) Complete(context.Context, *service.CompletionRequest) (*service.CompletionResponse, error) {
+	return nil, p.err
+}
+func (p *botTestErrorProvider) Embed(context.Context, *service.EmbeddingRequest) (*service.EmbeddingResponse, error) {
+	return nil, nil
+}
+func (p *botTestErrorProvider) ClassifyIntent(context.Context, *service.IntentClassificationRequest) (*entity.IntentResult, error) {
+	return nil, nil
+}
+func (p *botTestErrorProvider) AnalyzeSentiment(context.Context, *service.SentimentAnalysisRequest) (*entity.SentimentResult, error) {
+	return nil, nil
+}
+func (p *botTestErrorProvider) IsAvailable() bool { return true }
+
+func TestBotHandler_Test_CustomUpstreamDiagnostic(t *testing.T) {
+	callTest := func(t *testing.T, providerErr error) *httptest.ResponseRecorder {
+		t.Helper()
+		service.SetCustomProviderBuilder(func(*entity.Bot) service.AIProvider {
+			return &botTestErrorProvider{err: providerErr}
+		})
+		t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
+		handler, repo, _ := setupBotTest(t)
+		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+		bot.ID = "bot-1"
+		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+		repo.Bots["bot-1"] = bot
+		w, c := newTestContext(http.MethodPost, "/bots/bot-1/test", TestBotRequest{Message: "hi"})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.Test(c)
+		return w
+	}
+
+	t.Run("surfaces sanitized custom upstream diagnostic", func(t *testing.T) {
+		diagnostic := `API error (400): {"type":"error","error":{"type":"MissingSessionID"}}`
+		w := callTest(t, &botTestDiagnosticError{diagnostic: diagnostic})
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		var resp Response
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.False(t, resp.Success)
+		require.NotNil(t, resp.Error)
+		assert.Contains(t, resp.Error.Message, "MissingSessionID")
+		assert.Contains(t, resp.Error.Message, "AI generation failed: API error (400):")
+	})
+
+	t.Run("keeps generic provider errors hidden", func(t *testing.T) {
+		w := callTest(t, fmt.Errorf("internal secret detail"))
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		var resp Response
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.NotNil(t, resp.Error)
+		assert.Equal(t, "AI generation failed", resp.Error.Message)
+		assert.NotContains(t, w.Body.String(), "internal secret detail")
+	})
 }
