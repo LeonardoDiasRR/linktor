@@ -264,3 +264,144 @@ func requireRequestModel(t *testing.T, r *http.Request, want string) {
 		assert.Equal(t, want, body.Model)
 	}
 }
+
+func newCustomTestClient(t *testing.T, baseURL, apiKey, orgID string, headers map[string]string) *Client {
+	t.Helper()
+	payload := map[string]any{
+		"APIKey": apiKey, "OrgID": orgID, "BaseURL": baseURL,
+		"CustomEndpoint": true, "AllowLocalEndpoints": true, "RateLimit": 60000,
+	}
+	if headers != nil {
+		payload["CustomHeaders"] = headers
+	}
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	var cfg ClientConfig
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	return NewClient(&cfg)
+}
+
+func TestClient_CustomHeadersSent(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID: "chatcmpl-custom", Object: "chat.completion", Model: "modelo-1",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newCustomTestClient(t, srv.URL, "sk-custom", "", map[string]string{
+		"X-Opencode-Session": "sess-uppercase",
+		"x-opencode-session": "sess-123",
+		"cOnNeCtIoN":         "keep-alive",
+	})
+	// Repeat with the same map so a single fortunate iteration cannot pass.
+	for range 64 {
+		_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+			Model: "modelo-1", Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		got := <-headersCh
+		// Egress disables keep-alives; only the transport's close is sent.
+		assert.Equal(t, []string{"close"}, got.Values("Connection"))
+		require.Equal(t, []string{"sess-123"}, got.Values("x-opencode-session"))
+	}
+}
+
+func TestClient_CustomHeadersSentOnEmbeddings(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(EmbeddingResponse{
+			Object: "list",
+			Data:   []EmbeddingData{{Object: "embedding", Embedding: []float64{0.1}, Index: 0}},
+			Model:  "text-embedding-ada-002",
+		})
+	}))
+	defer srv.Close()
+
+	client := newCustomTestClient(t, srv.URL, "sk-custom", "", map[string]string{"x-opencode-session": "sess-emb"})
+	_, err := client.CreateEmbedding(context.Background(), &EmbeddingRequest{
+		Model: "text-embedding-ada-002", Input: "hi",
+	})
+	require.NoError(t, err)
+	got := <-headersCh
+	assert.Equal(t, "sess-emb", got.Get("x-opencode-session"))
+}
+
+func TestClient_CustomHeadersFixedHeadersWin(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID: "chatcmpl-custom", Object: "chat.completion", Model: "modelo-1",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newCustomTestClient(t, srv.URL, "sk-fixed", "org-fixed", map[string]string{
+		"content-type":        "text/plain",
+		"authorization":       "Bearer custom",
+		"openai-organization": "custom-org",
+	})
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model: "modelo-1", Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	require.NoError(t, err)
+	got := <-headersCh
+	assert.Equal(t, "application/json", got.Get("Content-Type"))
+	assert.Equal(t, "Bearer sk-fixed", got.Get("Authorization"))
+	assert.Equal(t, "org-fixed", got.Get("OpenAI-Organization"))
+}
+
+func TestClient_CustomHeadersTokenlessNeverSendsAuthorization(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID: "chatcmpl-custom", Object: "chat.completion", Model: "modelo-1",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newCustomTestClient(t, srv.URL, "", "", map[string]string{"Authorization": "Bearer should-not-be-sent"})
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model: "modelo-1", Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	require.NoError(t, err)
+	got := <-headersCh
+	_, present := got["Authorization"]
+	assert.False(t, present)
+}
+
+func TestClient_WithoutCustomHeadersUnchanged(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID: "chatcmpl-custom", Object: "chat.completion", Model: "modelo-1",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "ok"}, FinishReason: "stop"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newCustomTestClient(t, srv.URL, "sk-custom", "", nil)
+	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+		Model: "modelo-1", Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	require.NoError(t, err)
+	got := <-headersCh
+	_, present := got["X-Opencode-Session"]
+	assert.False(t, present)
+	assert.Equal(t, "application/json", got.Get("Content-Type"))
+	assert.Equal(t, "Bearer sk-custom", got.Get("Authorization"))
+}
