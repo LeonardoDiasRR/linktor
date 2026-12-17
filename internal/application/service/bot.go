@@ -24,8 +24,9 @@ type CreateBotInput struct {
 	Temperature  float64
 	MaxTokens    int
 	// Custom provider (provider "custom")
-	CustomBaseURL string // OpenAI-compatible base URL
-	CustomAPIKey  string // optional bearer token
+	CustomBaseURL string            // OpenAI-compatible base URL
+	CustomAPIKey  string            // optional bearer token
+	CustomHeaders map[string]string // extra HTTP headers sent on custom requests
 }
 
 // UpdateBotInput represents input for updating a bot
@@ -42,6 +43,9 @@ type UpdateBotInput struct {
 	// CustomAPIKey: empty or entity.RedactedSecret preserves the stored token;
 	// any other value replaces it.
 	CustomAPIKey *string
+	// CustomHeaders: nil preserves the stored headers; a non-nil map
+	// (including an empty one) replaces them.
+	CustomHeaders map[string]string
 	// Tokenless explicitly configures the custom endpoint without a token,
 	// removing any stored token. Mutually exclusive with a new CustomAPIKey.
 	Tokenless bool
@@ -93,6 +97,9 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	if err := ValidateCustomAPIKeyInput(input.CustomAPIKey); err != nil {
 		return nil, err
 	}
+	if err := ValidateCustomHeadersInput(input.CustomHeaders); err != nil {
+		return nil, err
+	}
 	bot := entity.NewBot(input.TenantID, input.Name, input.Type, input.Provider, input.Model)
 	bot.ID = uuid.New().String()
 
@@ -110,6 +117,7 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	// Custom (OpenAI-compatible) provider config
 	bot.Config.CustomBaseURL = input.CustomBaseURL
 	bot.Config.CustomAPIKey = input.CustomAPIKey
+	bot.Config.CustomHeaders = input.CustomHeaders
 
 	if err := normalizeCustomConfig(bot, input.CustomBaseURL != ""); err != nil {
 		return nil, err
@@ -191,6 +199,13 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 		if *input.CustomAPIKey != "" && *input.CustomAPIKey != entity.RedactedSecret {
 			newKey = *input.CustomAPIKey
 		}
+	}
+
+	if input.CustomHeaders != nil {
+		if err := ValidateCustomHeadersInput(input.CustomHeaders); err != nil {
+			return nil, err
+		}
+		bot.Config.CustomHeaders = input.CustomHeaders
 	}
 
 	// Legacy bots may carry an empty model; only a model supplied or changed by
@@ -645,6 +660,9 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	if err := ValidateCustomAPIKeyInput(config.CustomAPIKey); err != nil {
 		return err
 	}
+	if err := ValidateCustomHeadersInput(config.CustomHeaders); err != nil {
+		return err
+	}
 	newKey := ""
 	if config.CustomAPIKey != "" && config.CustomAPIKey != entity.RedactedSecret {
 		newKey = config.CustomAPIKey
@@ -885,6 +903,57 @@ func ValidateCustomAPIKeyInput(raw string) error {
 		return errors.New(errors.ErrCodeBadRequest, "custom_api_key must be at least 8 characters")
 	}
 	return nil
+}
+
+// Custom header limits for the custom provider. Names follow RFC 7230 token
+// syntax (no spaces or control characters); values reject control bytes to
+// block header/CRLF injection.
+const (
+	maxCustomHeadersCount      = 10
+	maxCustomHeaderNameLength  = 64
+	maxCustomHeaderValueLength = 4096
+)
+
+// ValidateCustomHeadersInput validates additional HTTP headers for the custom
+// provider. A nil or empty map is valid and means no extra headers. Headers
+// reserved by the client or transport are rejected, names
+// must be HTTP tokens of at most maxCustomHeaderNameLength characters and
+// values must be free of control bytes and at most maxCustomHeaderValueLength
+// characters (empty values are allowed).
+func ValidateCustomHeadersInput(headers map[string]string) error {
+	if len(headers) > maxCustomHeadersCount {
+		return errors.New(errors.ErrCodeBadRequest, "custom_headers must contain at most 10 headers")
+	}
+	for name, value := range headers {
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Content-Type") || egress.IsTransportHeader(name) {
+			return errors.New(errors.ErrCodeBadRequest, "custom_headers must not set "+strings.ToLower(name))
+		}
+		if name == "" || len(name) > maxCustomHeaderNameLength {
+			return errors.New(errors.ErrCodeBadRequest, "custom_headers header name must be a valid HTTP token of at most 64 characters")
+		}
+		for i := 0; i < len(name); i++ {
+			if !isHTTPTokenChar(name[i]) {
+				return errors.New(errors.ErrCodeBadRequest, "custom_headers header name must be a valid HTTP token")
+			}
+		}
+		for i := 0; i < len(value); i++ {
+			if value[i] <= 0x1f || value[i] == 0x7f {
+				return errors.New(errors.ErrCodeBadRequest, "custom_headers header value must not contain control characters")
+			}
+		}
+		if utf8.RuneCountInString(value) > maxCustomHeaderValueLength {
+			return errors.New(errors.ErrCodeBadRequest, "custom_headers header value must be at most 4096 characters")
+		}
+	}
+	return nil
+}
+
+// isHTTPTokenChar reports whether b is a valid RFC 7230 tchar.
+func isHTTPTokenChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	return strings.IndexByte("!#$%&'*+-.^_`|~", b) >= 0
 }
 
 func normalizedBaseURLOrEmpty(raw string) string {
