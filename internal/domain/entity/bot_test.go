@@ -85,3 +85,35 @@ func TestBot_UnmarshalJSON_LegacyAliasKeyIgnoredAndAbsentFromResponse(t *testing
 	assert.NotContains(t, string(raw), "meu endpoint")
 	assert.NotContains(t, string(raw), "sk-super-secret")
 }
+
+func TestBot_ConfigCustomHeadersJSONRoundTrip(t *testing.T) {
+	raw := `{"id":"bot-1","tenant_id":"tenant1","name":"Bot","type":"ai","provider":"custom","model":"modelo-1","config":{"system_prompt":"oi","custom_base_url":"https://api.exemplo.com/v1","custom_headers":{"x-opencode-session":"sess-1"}}}`
+	var bot Bot
+	require.NoError(t, json.Unmarshal([]byte(raw), &bot))
+	out, err := json.Marshal(bot)
+	require.NoError(t, err)
+	var decoded struct {
+		Config map[string]any `json:"config"`
+	}
+	require.NoError(t, json.Unmarshal(out, &decoded))
+	assert.Equal(t, map[string]any{"x-opencode-session": "sess-1"}, decoded.Config["custom_headers"])
+	assert.Contains(t, string(out), "sess-1")
+
+	// Non-custom bots may carry the field in JSON; it round-trips unchanged.
+	nonCustom := `{"tenant_id":"tenant1","name":"Bot","type":"ai","provider":"openai","model":"gpt-4","config":{"custom_headers":{"x-test":"v"}}}`
+	var openAIBot Bot
+	require.NoError(t, json.Unmarshal([]byte(nonCustom), &openAIBot))
+	openAIOut, err := json.Marshal(openAIBot)
+	require.NoError(t, err)
+	var decodedOpenAI struct {
+		Config map[string]any `json:"config"`
+	}
+	require.NoError(t, json.Unmarshal(openAIOut, &decodedOpenAI))
+	assert.Equal(t, map[string]any{"x-test": "v"}, decodedOpenAI.Config["custom_headers"])
+
+	// An empty map is omitted from the serialized config.
+	empty := NewBot("tenant1", "Bot", BotTypeAI, AIProviderOpenAI, "gpt-4")
+	emptyOut, err := json.Marshal(empty)
+	require.NoError(t, err)
+	assert.NotContains(t, string(emptyOut), "custom_headers")
+}
