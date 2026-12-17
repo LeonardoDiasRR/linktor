@@ -54,6 +54,8 @@ type CreateBotRequest struct {
 	// Custom provider (provider == "custom")
 	CustomBaseURL string `json:"custom_base_url"`
 	CustomAPIKey  string `json:"custom_api_key"`
+	// CustomHeaders: additional HTTP headers sent to the custom endpoint.
+	CustomHeaders map[string]string `json:"custom_headers"`
 }
 
 // UpdateBotRequest represents an update bot request
@@ -71,6 +73,9 @@ type UpdateBotRequest struct {
 	CustomBaseURL *string `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
+	// CustomHeaders: absent or null preserves the stored headers; a map
+	// (including {}) replaces them.
+	CustomHeaders map[string]string `json:"custom_headers"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
 	Tokenless bool `json:"tokenless"`
 }
@@ -91,6 +96,9 @@ type UpdateBotConfigRequest struct {
 	CustomBaseURL       *string                 `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
+	// CustomHeaders: absent or null preserves the stored headers; a map
+	// (including {}) replaces them.
+	CustomHeaders map[string]string `json:"custom_headers"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
 	Tokenless bool `json:"tokenless"`
 }
@@ -174,7 +182,7 @@ func validBotStatus(s string) bool {
 
 // Create godoc
 // @Summary      Create bot
-// @Description  Create a new AI bot
+// @Description  Create a new AI bot. For provider custom, custom_headers are optional additional HTTP headers. Names are rejected case-insensitively when reserved by the client or transport (Authorization, Content-Type, Host, Content-Length, Transfer-Encoding, Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade); headers must also pass HTTP token/value format and limits (name <= 64 characters, value without control characters and <= 4096 characters, at most 10 headers).
 // @Tags         bots
 // @Accept       json
 // @Produce      json
@@ -207,6 +215,7 @@ func (h *BotHandler) Create(c *gin.Context) {
 		MaxTokens:     req.MaxTokens,
 		CustomBaseURL: req.CustomBaseURL,
 		CustomAPIKey:  req.CustomAPIKey,
+		CustomHeaders: req.CustomHeaders,
 	}
 
 	bot, err := h.botService.Create(c.Request.Context(), input)
@@ -253,7 +262,7 @@ func (h *BotHandler) Get(c *gin.Context) {
 
 // Update godoc
 // @Summary      Update bot
-// @Description  Update a bot's basic properties
+// @Description  Update a bot's basic properties. For custom bots, custom_headers absent or null preserves the stored headers, a map (including {}) replaces them, and supplied headers are validated with the same denylist (Authorization, Content-Type, Host, Content-Length, Transfer-Encoding, Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade), name/value format and limits as on create.
 // @Tags         bots
 // @Accept       json
 // @Produce      json
@@ -293,6 +302,7 @@ func (h *BotHandler) Update(c *gin.Context) {
 		FallbackMessage: req.FallbackMessage,
 		CustomBaseURL:   req.CustomBaseURL,
 		CustomAPIKey:    req.CustomAPIKey,
+		CustomHeaders:   req.CustomHeaders,
 		Tokenless:       req.Tokenless,
 	}
 	if req.Provider != nil {
@@ -489,7 +499,7 @@ func (h *BotHandler) UnassignChannel(c *gin.Context) {
 
 // UpdateConfig godoc
 // @Summary      Update bot configuration
-// @Description  Update a bot's advanced configuration including prompts, escalation rules, and working hours
+// @Description  Update a bot's advanced configuration including prompts, escalation rules, and working hours. custom_headers absent or null preserves the stored headers, a map (including {}) replaces them, and supplied headers are validated with the same denylist (Authorization, Content-Type, Host, Content-Length, Transfer-Encoding, Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade), name/value format and limits as on create.
 // @Tags         bots
 // @Accept       json
 // @Produce      json
@@ -575,6 +585,9 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	}
 	if req.CustomBaseURL != nil {
 		config.CustomBaseURL = *req.CustomBaseURL
+	}
+	if req.CustomHeaders != nil {
+		config.CustomHeaders = req.CustomHeaders
 	}
 	// Empty or redacted token preserves the stored one (repo preserves
 	// atomically); only a real value replaces it.
