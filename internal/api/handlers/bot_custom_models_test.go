@@ -665,3 +665,168 @@ func TestBotHandler_CustomModels_RejectsInvalidCustomHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestBotHandler_CustomModels_BotIDReusesStoredHeadersOnSameDestination(t *testing.T) {
+	t.Run("same destination uses stored headers", func(t *testing.T) {
+		srv, headersCh := newDiscoveryCaptureServer(t)
+		handler, botRepo := setupCustomModelsTest(t)
+		seedDiscoveryBotJSON(t, botRepo, srv.URL+"/v1", "sk-stored", map[string]string{
+			"X-Opencode-Session": "sess-uppercase",
+			"x-opencode-session": "sess-saved",
+			"cOnNeCtIoN":         "keep-alive",
+		})
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+			"base_url": srv.URL + "/v1/",
+			"bot_id":   "bot-1",
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		got := <-headersCh
+		assert.Equal(t, []string{"sess-saved"}, got.Values("x-opencode-session"))
+		// Egress disables keep-alives; only the transport's close is sent.
+		assert.Equal(t, []string{"close"}, got.Values("Connection"))
+		assert.Equal(t, "Bearer sk-stored", got.Get("Authorization"))
+	})
+
+	t.Run("explicit headers override stored", func(t *testing.T) {
+		srv, headersCh := newDiscoveryCaptureServer(t)
+		handler, botRepo := setupCustomModelsTest(t)
+		seedDiscoveryBotJSON(t, botRepo, srv.URL+"/v1", "sk-stored", map[string]string{"x-opencode-session": "sess-saved"})
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+			"base_url":       srv.URL + "/v1/",
+			"bot_id":         "bot-1",
+			"custom_headers": map[string]string{"x-opencode-session": "sess-explicit"},
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		got := <-headersCh
+		assert.Equal(t, "sess-explicit", got.Get("x-opencode-session"))
+	})
+
+	t.Run("explicit empty headers override stored", func(t *testing.T) {
+		srv, headersCh := newDiscoveryCaptureServer(t)
+		handler, botRepo := setupCustomModelsTest(t)
+		seedDiscoveryBotJSON(t, botRepo, srv.URL+"/v1", "sk-stored", map[string]string{"x-opencode-session": "sess-saved"})
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+			"base_url":       srv.URL + "/v1/",
+			"bot_id":         "bot-1",
+			"custom_headers": map[string]string{},
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		got := <-headersCh
+		_, present := got["X-Opencode-Session"]
+		assert.False(t, present)
+	})
+
+	t.Run("same destination tokenless sends neither token nor stored headers", func(t *testing.T) {
+		srv, headersCh := newDiscoveryCaptureServer(t)
+		handler, botRepo := setupCustomModelsTest(t)
+		seedDiscoveryBotJSON(t, botRepo, srv.URL+"/v1", "sk-stored", map[string]string{"x-opencode-session": "sess-saved"})
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+			"base_url":  srv.URL + "/v1/",
+			"bot_id":    "bot-1",
+			"tokenless": true,
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		got := <-headersCh
+		_, present := got["X-Opencode-Session"]
+		assert.False(t, present)
+		_, authPresent := got["Authorization"]
+		assert.False(t, authPresent)
+	})
+}
+
+func TestBotHandler_CustomModels_BotIDDoesNotReuseStoredHeadersOnDifferentDestination(t *testing.T) {
+	seed := map[string]string{"x-opencode-session": "sess-saved"}
+
+	t.Run("different destination without key and without tokenless is rejected without upstream call", func(t *testing.T) {
+		var altHits atomic.Int32
+		alt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			altHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+		}))
+		defer alt.Close()
+		handler, botRepo := setupCustomModelsTest(t)
+		seedDiscoveryBotJSON(t, botRepo, "https://api.exemplo.com/v1", "sk-stored", seed)
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+			"base_url": alt.URL + "/v1",
+			"bot_id":   "bot-1",
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Zero(t, altHits.Load())
+		assert.NotContains(t, w.Body.String(), "sess-saved")
+	})
+
+	t.Run("different destination with tokenless sends no stored headers", func(t *testing.T) {
+		alt, altHeadersCh := newDiscoveryCaptureServer(t)
+		handler, botRepo := setupCustomModelsTest(t)
+		seedDiscoveryBotJSON(t, botRepo, "https://api.exemplo.com/v1", "sk-stored", seed)
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+			"base_url":  alt.URL + "/v1",
+			"bot_id":    "bot-1",
+			"tokenless": true,
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		got := <-altHeadersCh
+		_, present := got["X-Opencode-Session"]
+		assert.False(t, present)
+		_, authPresent := got["Authorization"]
+		assert.False(t, authPresent)
+	})
+
+	t.Run("different destination with new api key sends no stored headers", func(t *testing.T) {
+		alt, altHeadersCh := newDiscoveryCaptureServer(t)
+		handler, botRepo := setupCustomModelsTest(t)
+		seedDiscoveryBotJSON(t, botRepo, "https://api.exemplo.com/v1", "sk-stored", seed)
+
+		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+			"base_url": alt.URL + "/v1",
+			"bot_id":   "bot-1",
+			"api_key":  "sk-new-destination",
+		})
+		c.Set("tenant_id", "tenant-1")
+		handler.CustomModels(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		got := <-altHeadersCh
+		_, present := got["X-Opencode-Session"]
+		assert.False(t, present)
+		assert.Equal(t, "Bearer sk-new-destination", got.Get("Authorization"))
+	})
+}
+
+func TestBotHandler_CustomModels_StoredHeadersFixedAuthorizationWins(t *testing.T) {
+	srv, headersCh := newDiscoveryCaptureServer(t)
+	handler, botRepo := setupCustomModelsTest(t)
+	seedDiscoveryBotJSON(t, botRepo, srv.URL, "sk-stored", map[string]string{
+		"x-opencode-session": "sess-saved",
+		"Authorization":      "Bearer saved",
+	})
+
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+		"base_url": srv.URL,
+		"bot_id":   "bot-1",
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	got := <-headersCh
+	assert.Equal(t, "Bearer sk-stored", got.Get("Authorization"))
+	assert.Equal(t, "sess-saved", got.Get("x-opencode-session"))
+}
