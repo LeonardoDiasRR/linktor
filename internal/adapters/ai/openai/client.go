@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
@@ -19,6 +20,14 @@ const (
 	defaultBaseURL    = "https://api.openai.com/v1"
 	defaultTimeout    = 60 * time.Second
 	defaultMaxRetries = 3
+)
+
+// maxCustomErrorBodyBytes caps how much of a custom endpoint error response is
+// read; maxCustomErrorBodyRunes caps the message surfaced in the error.
+const (
+	maxCustomErrorBodyBytes = 4096
+	maxCustomErrorBodyRunes = 512
+	redactedCredential      = "[redacted]"
 )
 
 // Client is an OpenAI API client
@@ -167,6 +176,25 @@ type APIError struct {
 	} `json:"error"`
 }
 
+// CustomAPIError is a non-200 response from a custom endpoint. Body holds the
+// sanitized upstream body (credential redacted, truncated); Error keeps the
+// historic "API error (<status>): <body>" text.
+type CustomAPIError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *CustomAPIError) Error() string {
+	return fmt.Sprintf("API error (%d): %s", e.StatusCode, e.Body)
+}
+
+// SanitizedUpstreamDiagnostic exposes the sanitized upstream cause to the
+// service layer (bot test response/logs). Other error types do not implement
+// it, so generic errors stay hidden.
+func (e *CustomAPIError) SanitizedUpstreamDiagnostic() string {
+	return e.Error()
+}
+
 // CreateChatCompletion creates a chat completion
 func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, error) {
 	// Wait for rate limiter
@@ -291,7 +319,7 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("API error (%d)", resp.StatusCode)
+		return &CustomAPIError{StatusCode: resp.StatusCode, Body: c.customErrorBody(resp.Body)}
 	}
 	respBody, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
 	if err != nil {
@@ -306,6 +334,60 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 		return fmt.Errorf("invalid custom OpenAI response")
 	}
 	return nil
+}
+
+// customErrorBody discards an uncertain read or incomplete JSON before
+// publishing the body: redacting a full credential cannot hide a fragment.
+func (c *Client) customErrorBody(r io.Reader) string {
+	data, err := io.ReadAll(io.LimitReader(r, maxCustomErrorBodyBytes))
+	// At the cap, LimitReader cannot tell whether the upstream body ended.
+	if err != nil || len(data) == maxCustomErrorBodyBytes {
+		return redactedCredential
+	}
+	msg := string(data)
+	if c.apiKey != "" {
+		msg = strings.ReplaceAll(msg, c.apiKey, redactedCredential)
+	}
+	found, ok := scanJSONStringsForCredential(msg, c.apiKey)
+	if !ok || found {
+		return redactedCredential
+	}
+	if utf8.RuneCountInString(msg) > maxCustomErrorBodyRunes {
+		msg = string([]rune(msg)[:maxCustomErrorBodyRunes])
+	}
+	return msg
+}
+
+// scanJSONStringsForCredential decodes every JSON string value in msg and
+// reports whether any of them contains apiKey after unescaping. ok is false
+// when msg looks like JSON but cannot be decoded completely (malformed or
+// truncated), so the caller can fall back to a fixed placeholder.
+func scanJSONStringsForCredential(msg, apiKey string) (found, ok bool) {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[' && trimmed[0] != '"') {
+		return false, true
+	}
+	// Token may end with EOF even with unclosed objects or arrays.
+	if !json.Valid([]byte(msg)) {
+		return false, false
+	}
+	if apiKey == "" {
+		return false, true
+	}
+	dec := json.NewDecoder(strings.NewReader(msg))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return false, true
+		}
+		if err != nil {
+			return false, false
+		}
+		if s, isString := tok.(string); isString && strings.Contains(s, apiKey) {
+			return true, true
+		}
+	}
 }
 
 // maxCustomScanDepth caps JSON nesting scanned by checkCustomResponse so deep
