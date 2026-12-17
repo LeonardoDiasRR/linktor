@@ -456,3 +456,59 @@ func TestBotHandler_CustomHeaders_CreateAndUpdate(t *testing.T) {
 		assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
 	})
 }
+
+func TestBotHandler_CustomHeaders_UpdateConfig(t *testing.T) {
+	t.Run("preserves absent key and explicit null", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body map[string]any
+		}{
+			{name: "absent key", body: map[string]any{"system_prompt": "new prompt"}},
+			{name: "explicit null", body: map[string]any{"custom_headers": nil}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handler, repo := newSeededCustomHeadersHandler(t)
+				w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", tc.body)
+				c.Set("tenant_id", "tenant-1")
+				c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+				handler.UpdateConfig(c)
+				require.Equal(t, http.StatusOK, w.Code)
+				assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+			})
+		}
+	})
+
+	t.Run("replaces with map and clears with empty map", func(t *testing.T) {
+		handler, repo := newSeededCustomHeadersHandler(t)
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", map[string]any{
+			"custom_headers": map[string]string{"x-other": "value-2"},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, map[string]any{"x-other": "value-2"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+
+		w, c = newTestContext(http.MethodPut, "/bots/bot-1/config", map[string]any{
+			"custom_headers": map[string]string{},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Nil(t, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+	})
+
+	t.Run("rejects invalid headers without changing stored map", func(t *testing.T) {
+		handler, repo := newSeededCustomHeadersHandler(t)
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", map[string]any{
+			"custom_headers": map[string]string{"cOnNeCtIoN": "close"},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.UpdateConfig(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set connection")
+		assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+	})
+}
