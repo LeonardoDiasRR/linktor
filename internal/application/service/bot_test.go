@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1564,6 +1566,139 @@ func TestBotService_Update_ConversionToCustomRejectsBlankModel(t *testing.T) {
 			}
 			if botRepo.Bots["bot-1"].Provider != entity.AIProviderOpenAI {
 				t.Fatal("rejected conversion must not change provider")
+			}
+		})
+	}
+}
+
+func decodeTestJSON[T any](t *testing.T, raw []byte) *T {
+	t.Helper()
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+	return &out
+}
+
+func customBotConfigMap(t *testing.T, bot *entity.Bot) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(bot)
+	if err != nil {
+		t.Fatalf("marshal bot: %v", err)
+	}
+	var decoded struct {
+		Config map[string]any `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode bot config: %v", err)
+	}
+	return decoded.Config
+}
+
+func createCustomBotInputFromHeaders(t *testing.T, headers map[string]string) *CreateBotInput {
+	t.Helper()
+	payload := map[string]any{
+		"TenantID": "tenant-1", "Name": "Custom Bot", "Type": "ai",
+		"Provider": "custom", "Model": "modelo-1",
+		"CustomBaseURL": "https://api.exemplo.com/v1",
+	}
+	if headers != nil {
+		payload["CustomHeaders"] = headers
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal input: %v", err)
+	}
+	return decodeTestJSON[CreateBotInput](t, raw)
+}
+
+func assertConfigHeaders(t *testing.T, bot *entity.Bot, want map[string]string) {
+	t.Helper()
+	cfg := customBotConfigMap(t, bot)
+	got, ok := cfg["custom_headers"]
+	if len(want) == 0 {
+		if ok {
+			t.Fatalf("expected no custom_headers, got %+v", got)
+		}
+		return
+	}
+	wantAny := make(map[string]any, len(want))
+	for k, v := range want {
+		wantAny[k] = v
+	}
+	if !reflect.DeepEqual(wantAny, got) {
+		t.Fatalf("custom_headers mismatch: got %+v want %+v", got, wantAny)
+	}
+}
+
+func TestBotService_CustomHeadersValidation(t *testing.T) {
+	ctx := context.Background()
+
+	valid := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{name: "nil map", headers: nil},
+		{name: "empty map", headers: map[string]string{}},
+		{name: "session header", headers: map[string]string{"x-opencode-session": "550e8400-e29b-41d4-a716-446655440000"}},
+		{name: "case variants stay in configuration", headers: map[string]string{"X-Session": "one", "x-session": "two"}},
+		{name: "empty value", headers: map[string]string{"x-empty": ""}},
+		{name: "ten headers", headers: map[string]string{"h1": "1", "h2": "2", "h3": "3", "h4": "4", "h5": "5", "h6": "6", "h7": "7", "h8": "8", "h9": "9", "h10": "10"}},
+		{name: "name at max length", headers: map[string]string{strings.Repeat("a", 64): "v"}},
+		{name: "value at max length", headers: map[string]string{"x-big": strings.Repeat("v", 4096)}},
+		{name: "value at max multibyte length", headers: map[string]string{"x-big": strings.Repeat("é", 4096)}},
+	}
+	for _, tc := range valid {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			botRepo := NewMockBotRepository()
+			svc := newTestBotService(botRepo, nil, nil)
+			bot, err := svc.Create(ctx, createCustomBotInputFromHeaders(t, tc.headers))
+			if err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+			assertConfigHeaders(t, bot, tc.headers)
+		})
+	}
+
+	invalid := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{name: "too many headers", headers: map[string]string{"h1": "1", "h2": "2", "h3": "3", "h4": "4", "h5": "5", "h6": "6", "h7": "7", "h8": "8", "h9": "9", "h10": "10", "h11": "11"}},
+		{name: "denylist Authorization", headers: map[string]string{"Authorization": "Bearer x"}},
+		{name: "denylist lowercase authorization", headers: map[string]string{"authorization": "Bearer x"}},
+		{name: "denylist uppercase CONTENT-TYPE", headers: map[string]string{"CONTENT-TYPE": "text/plain"}},
+		{name: "denylist mixed case Content-Type", headers: map[string]string{"cOnTeNt-TyPe": "text/plain"}},
+		{name: "denylist Host", headers: map[string]string{"hOsT": "v"}},
+		{name: "denylist Content-Length", headers: map[string]string{"CONTENT-length": "v"}},
+		{name: "denylist Transfer-Encoding", headers: map[string]string{"transfer-encoding": "v"}},
+		{name: "denylist Connection", headers: map[string]string{"cOnNeCtIoN": "v"}},
+		{name: "denylist Keep-Alive", headers: map[string]string{"KEEP-ALIVE": "v"}},
+		{name: "denylist Proxy-Connection", headers: map[string]string{"proxy-Connection": "v"}},
+		{name: "denylist TE", headers: map[string]string{"te": "v"}},
+		{name: "denylist Trailer", headers: map[string]string{"trailer": "v"}},
+		{name: "denylist Upgrade", headers: map[string]string{"UPGRADE": "v"}},
+		{name: "empty name", headers: map[string]string{"": "v"}},
+		{name: "name with space", headers: map[string]string{"x bad": "v"}},
+		{name: "name with colon", headers: map[string]string{"x:y": "v"}},
+		{name: "name with control byte", headers: map[string]string{"x\x01y": "v"}},
+		{name: "name over max length", headers: map[string]string{strings.Repeat("a", 65): "v"}},
+		{name: "value with CRLF", headers: map[string]string{"x-test": "a\r\nInjected: 1"}},
+		{name: "value with NUL", headers: map[string]string{"x-test": "a\x00b"}},
+		{name: "value with tab", headers: map[string]string{"x-test": "a\tb"}},
+		{name: "value with DEL", headers: map[string]string{"x-test": "a\x7fb"}},
+		{name: "value over max length", headers: map[string]string{"x-test": strings.Repeat("v", 4097)}},
+		{name: "value over max multibyte length", headers: map[string]string{"x-test": strings.Repeat("é", 4097)}},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			botRepo := NewMockBotRepository()
+			svc := newTestBotService(botRepo, nil, nil)
+			if _, err := svc.Create(ctx, createCustomBotInputFromHeaders(t, tc.headers)); !apperrors.IsValidation(err) {
+				t.Fatalf("expected validation error, got %v", err)
+			}
+			if len(botRepo.Bots) != 0 {
+				t.Fatal("invalid headers must not persist the bot")
 			}
 		})
 	}
