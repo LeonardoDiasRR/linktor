@@ -23,8 +23,11 @@ e `fetchCustomModels` (`internal/api/handlers/bot.go`) faz a descoberta de model
 
 - **Validação por denylist + formato**, não allowlist fixa de nomes: o mapa precisa
   atender qualquer provider custom que exija um header extra (pedido explícito da
-  issue). São bloqueados apenas os headers que o cliente controla
-  (`Authorization`, `Content-Type`) e nomes/valores fora do contrato HTTP.
+  issue). Além de `Authorization` e `Content-Type`, controlados pelo cliente,
+  a denylist rejeita headers que o transporte pode ignorar ou que interferem no
+  destino, no enquadramento da mensagem ou na conexão (lista completa na seção 2).
+  Rejeitar na entrada evita aceitar uma configuração sem efeito ou que altere o
+  transporte.
 - **Valores em texto simples**: sem criptografia em repouso nem redação nas
   respostas. O caso de uso é identificador de sessão/roteamento
   (`x-opencode-session: <uuid>`); valores aparecem em claro nas respostas de bot
@@ -73,8 +76,9 @@ Regras (mapa nil/vazio é válido e significa "sem headers"):
 
 1. **Quantidade**: no máximo 10 entradas.
 2. **Nome**:
-   - denylist (comparação case-insensitive): `Authorization` e `Content-Type` →
-     rejeita (o cliente sempre define esses dois);
+   - denylist (comparação case-insensitive): `Authorization`, `Content-Type`,
+     `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
+     `Proxy-Connection`, `TE`, `Trailer` e `Upgrade` → rejeita;
    - formato: token HTTP válido (RFC 7230 `tchar`: apenas alfanuméricos e
      ``!#$%&'*+-.^_`|~`` — sem espaço, sem caracteres de controle), não vazio,
      ≤ 64 caracteres.
@@ -124,8 +128,9 @@ Encaminhar o mapa até o client OpenAI:
 
 - `CustomModelsRequest` (`internal/api/handlers/bot.go`) ganha
   `CustomHeaders map[string]string` json `custom_headers`.
-- Header explícito é validado com `ValidateCustomHeadersInput` (mesma regra do save)
-  e responde 400 se inválido.
+- `custom_headers` explícito é validado com `ValidateCustomHeadersInput`, inclusive
+  a mesma denylist case-insensitive da seção 2 usada no save; responde 400 com
+  mensagem clara se inválido.
 - Resolução (simétrica ao `api_key`):
   1. `custom_headers` explícito (não nil) → usar o explícito;
   2. senão, no ramo `bot_id` que já reusa credencial salva (mesmo destino normalizado
