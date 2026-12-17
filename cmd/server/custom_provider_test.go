@@ -80,3 +80,46 @@ func TestCustomProviderFactory_RealHTTP(t *testing.T) {
 	_, ok := h["Authorization"]
 	require.False(t, ok)
 }
+
+func TestBuildCustomAIProvider_PassesCustomHeaders(t *testing.T) {
+	headersCh := make(chan http.Header, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"id":     "chatcmpl-1",
+			"object": "chat.completion",
+			"model":  "modelo-1",
+			"choices": []map[string]interface{}{{
+				"index":         0,
+				"message":       map[string]string{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]int{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+		})
+	}))
+	defer srv.Close()
+
+	payload := map[string]any{
+		"provider": "custom",
+		"model":    "modelo-1",
+		"config": map[string]any{
+			"custom_base_url": srv.URL,
+			"custom_headers":  map[string]string{"x-opencode-session": "sess-1"},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	var bot entity.Bot
+	require.NoError(t, json.Unmarshal(raw, &bot))
+
+	provider := buildCustomAIProvider(&bot, true)
+	resp, err := provider.Complete(context.Background(), &service.CompletionRequest{
+		Model:    "modelo-1",
+		Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", resp.Content)
+	got := <-headersCh
+	assert.Equal(t, "sess-1", got.Get("x-opencode-session"))
+}
