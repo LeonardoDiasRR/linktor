@@ -3,6 +3,8 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -85,8 +87,8 @@ func TestProvider_Complete_UpstreamErrorNeverReflectsToken(t *testing.T) {
 		Model:    "modelo-1",
 		Messages: []service.Message{{Role: "user", Content: "hi"}},
 	})
-	// Exact text: the custom adapter must not surface the upstream body, only the status.
-	require.EqualError(t, err, "OpenAI completion failed: API error (401)")
+	// The gateway cause is surfaced in the error, with the credential redacted.
+	require.EqualError(t, err, `OpenAI completion failed: API error (401): {"error":{"message":"Incorrect API key provided: [redacted]"}}`)
 	assert.NotContains(t, err.Error(), secret)
 }
 
@@ -156,4 +158,146 @@ func TestProvider_Complete_RejectsReflectedTokenWithTrailingWhitespaceKey(t *tes
 	require.Nil(t, resp)
 	assert.Equal(t, "Bearer "+secret, gotAuth)
 	assert.NotContains(t, err.Error(), secret)
+}
+
+type openaiRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f openaiRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type countingReadCloser struct {
+	r io.Reader
+	n *int
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	*c.n += n
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+type failingReadCloser struct{ partial string }
+
+func (f failingReadCloser) Read(p []byte) (int, error) {
+	return copy(p, f.partial), io.ErrUnexpectedEOF
+}
+func (failingReadCloser) Close() error { return nil }
+
+func TestProvider_Complete_UpstreamErrorRedactsJSONEscapedCredential(t *testing.T) {
+	const secret = "sk-escaped-secret"
+	escaped := `\u0073` + secret[1:]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad key ` + escaped + `"}}`))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: secret, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "[redacted]")
+	assert.NotContains(t, err.Error(), secret)
+}
+
+func TestProvider_Complete_UpstreamErrorUnverifiableJSONBodyIsRedacted(t *testing.T) {
+	const secret = "sk-malformed-secret"
+	// All string tokens are complete and none contain the credential; only
+	// the document is incomplete. Decoder.Token alone ends with io.EOF.
+	body := `{"error":{"message":"gateway unavailable"`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: secret, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
+}
+
+func TestProvider_Complete_UpstreamErrorTruncatesMultibyteBody(t *testing.T) {
+	body := strings.Repeat("é", 600)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: "sk-short", BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.EqualError(t, err, "OpenAI completion failed: API error (500): "+strings.Repeat("é", 512))
+	assert.NotContains(t, err.Error(), strings.Repeat("é", 513))
+}
+
+func TestProvider_Complete_UpstreamErrorReadsAtMostLimitBytes(t *testing.T) {
+	readBytes := 0
+	p := NewProvider(&ProviderConfig{
+		APIKey: "sk-short", BaseURL: "https://example.com", CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	p.client.httpClient.Transport = openaiRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     make(http.Header),
+			Body:       &countingReadCloser{r: strings.NewReader(strings.Repeat("z", 10000)), n: &readBytes},
+		}, nil
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	assert.Equal(t, 4096, readBytes)
+	require.EqualError(t, err, "OpenAI completion failed: API error (500): [redacted]")
+}
+
+func TestProvider_Complete_UpstreamErrorStatusPreservedOnReadFailure(t *testing.T) {
+	const partial = "sk-sh"
+	p := NewProvider(&ProviderConfig{
+		APIKey: "sk-short", BaseURL: "https://example.com", CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	p.client.httpClient.Transport = openaiRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusBadGateway,
+			Header:     make(http.Header),
+			Body:       failingReadCloser{partial: "bad key " + partial},
+		}, nil
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), partial)
+	assert.EqualError(t, err, "OpenAI completion failed: API error (502): [redacted]")
+}
+
+func TestProvider_Complete_CustomUpstreamDiagnostic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"type":"MissingSessionID"}}`))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: "sk-short", BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.Error(t, err)
+	var upstream interface{ SanitizedUpstreamDiagnostic() string }
+	require.True(t, errors.As(err, &upstream))
+	assert.Equal(t, `API error (400): {"error":{"type":"MissingSessionID"}}`, upstream.SanitizedUpstreamDiagnostic())
 }
