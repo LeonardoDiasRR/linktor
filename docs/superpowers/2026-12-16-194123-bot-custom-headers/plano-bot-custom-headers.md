@@ -12,11 +12,12 @@
 
 - Backend somente: sem mudança em `web/admin`, sem migração/coluna nova; `custom_headers` vive no JSONB `bots.config` existente.
 - `custom_headers` é `map[string]string` com tag `json:"custom_headers,omitempty"`; persistido e devolvido em texto simples (sem criptografia nem redação); `entity.Bot.MarshalJSON` não redige `custom_headers`.
-- Validação no save e na descoberta explícita (`service.ValidateCustomHeadersInput`, `errors.ErrCodeBadRequest`): mapa nil/vazio válido; máximo `10` entradas; nome denylist case-insensitive `Authorization` e `Content-Type`, token HTTP RFC 7230 (`tchar`: alfanuméricos e ``!#$%&'*+-.^_`|~``), não vazio, ≤ 64 caracteres; valor sem bytes de controle `0x00–0x1F` e `0x7F` (bloqueia CRLF/header injection), ≤ 4096 caracteres (runas), valor vazio permitido. Mensagens em inglês no estilo `custom_headers ... must ...`.
+- Validação no create/update/config e na descoberta explícita (`service.ValidateCustomHeadersInput`, HTTP 400 com `errors.ErrCodeBadRequest`): mapa nil/vazio válido; máximo `10` entradas; denylist case-insensitive `Authorization`, `Content-Type`, `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer` e `Upgrade`; nome token HTTP RFC 7230 (`tchar`: alfanuméricos e ``!#$%&'*+-.^_`|~``), não vazio, ≤ 64 caracteres; valor sem bytes de controle `0x00-0x1F` e `0x7F` (bloqueia CRLF/header injection), ≤ 4096 caracteres (runas), valor vazio permitido. Mensagens em inglês no estilo `custom_headers ... must ...`. A denylist impede aceitar campos ignorados ou capazes de interferir no destino, enquadramento ou conexão.
 - Create valida e grava; Update (`UpdateForTenant`/`Update`) com `CustomHeaders == nil` (ausente/`null`) preserva os salvos, map não nil substitui (`{}` limpa), valida quando não nil antes de aplicar; UpdateConfig (`PUT /bots/:id/config`) herda o mapa do bot carregado no handler (`config := bot.Config`) e valida no service; `req.CustomHeaders != nil` substitui.
 - Runtime: `buildCustomAIProvider` passa `CustomHeaders: bot.Config.CustomHeaders`; `openai.ProviderConfig`/`openai.ClientConfig` ganham `CustomHeaders map[string]string`; `setHeaders` aplica os custom primeiro e depois os fixos (`Content-Type`, `Authorization`, `OpenAI-Organization`), que vencem colisão; endpoint custom tokenless nunca envia `Authorization`. Providers `openai`, `anthropic` e `ollama` e bots sem `custom_headers` mantêm o comportamento atual.
 - Descoberta: `CustomModelsRequest.CustomHeaders map[string]string json:"custom_headers"`; explícito não nil tem precedência e é validado com `ValidateCustomHeadersInput` (400 se inválido); sem explícito, no ramo `bot_id` que reusa credencial salva (mesmo destino normalizado e sem `tokenless`) usa `bot.Config.CustomHeaders`; senão nenhum header. `fetchCustomModels` ganha `headers map[string]string` e os aplica na request `GET /models` antes do `Authorization`, mantendo egress policy, timeout de 10s e filtro de reflexão.
-- Erro upstream em `postCustom` (status != 200): ler corpo com limite `maxCustomErrorBodyBytes = 4096` (best-effort, erro de leitura não mascara o status), redigir `c.apiKey` (normalizado no `NewClient`) para `[redacted]` na forma bruta **e** em strings JSON decodificadas (detecta escape como `\u0073...`); corpo que parece JSON mas não pode ser decodificado por completo (malformado/truncado) vira o placeholder `[redacted]` (fallback seguro); truncar a mensagem para `maxCustomErrorBodyRunes = 512` runas; devolver `*openai.CustomAPIError{StatusCode, Body}` cujo `Error()` é `API error (<status>): <corpo>`. Caminho 200 não muda.
+- Inferência e descoberta usam `egress.SetCustomHeaders`: se nomes diferem só em casing, a maior chave original em ordem lexicográfica de bytes vence após `Header.Set` canonicalizar (não é nova regra de denylist nem altera o mapa salvo). Headers de transporte listados acima não são aplicados mesmo se contornarem a validação; nenhuma alteração a destino, framing ou campos estruturais de `http.Request`.
+- Erro upstream em `postCustom` (status != 200): ler corpo com limite `maxCustomErrorBodyBytes = 4096`; em erro de leitura ou ao atingir o teto, preservar status e substituir todo o corpo por `[redacted]` sem publicar nenhum byte parcial. Em leitura completa, redigir `c.apiKey` (normalizado no `NewClient`) na forma bruta **e** em strings JSON decodificadas (detecta escape como `\u0073...`); validar o documento JSON completo antes da varredura e usar `[redacted]` se inválido. Truncar texto publicável a `maxCustomErrorBodyRunes = 512` runas; devolver `*openai.CustomAPIError{StatusCode, Body}` cujo `Error()` é `API error (<status>): <corpo>`. Caminho 200 não muda.
 - Diagnóstico do bot test/logs: `*openai.CustomAPIError` implementa `SanitizedUpstreamDiagnostic() string` (o próprio `Error()`); `service.TestBot` detecta a interface via `errors.As`, registra o diagnóstico sanitizado com `logger.Error` (`bot_id`, `diagnostic`) e devolve `AppError` interno com mensagem `AI generation failed: <diagnóstico>`. Somente esse tipo é propagado; erros genéricos continuam com `AI generation failed` e `RespondError` não muda (não abrir exposição genérica de erros).
 - Escopo fora: admin UI, criptografia/redação de headers, allowlist fixa de nomes, geração automática de UUID por request, outros dialetos de provider, headers em providers globais.
 - TDD (AGENTS.md E4): cada arquivo de teste é uma task própria, **red-first**, escrita antes da implementação correspondente. Os testes red-first compilam contra o código atual e falham por asserção (não por erro de build). A(s) task(s) de implementação listam a task de teste em `Depends on:` e verificam o teste verde.
@@ -30,8 +31,8 @@
 
 - [ ] Confirmar baseline verde nos pacotes afetados.
 
-Run (raiz do repo): `go test -race -count=1 ./internal/domain/entity/ ./internal/application/service/ ./internal/adapters/ai/openai/ ./internal/api/handlers/ ./cmd/server/`
-Expected: PASS em todos os 5 pacotes.
+Run (raiz do repo): `go test -race -count=1 ./internal/egress/ ./internal/domain/entity/ ./internal/application/service/ ./internal/adapters/ai/openai/ ./internal/api/handlers/ ./cmd/server/`
+Expected: PASS em todos os 6 pacotes.
 
 ### Snapshot estável por verificação (PowerShell, a partir da raiz)
 
@@ -57,11 +58,11 @@ try {
 }
 ```
 
-Depois do check, registre `$LASTEXITCODE` antes de limpar. Retorne com `Set-Location -LiteralPath $root` e remova apenas esse snapshot com `git worktree remove --force $snapshot`. Uma saída não zero do check é falha mesmo se a limpeza passar, **com uma única exceção**: nas tasks de teste red-first (Tasks 1–10, cujo `Verify` diz `Expected: FAIL (red)`), o exit não zero é aceito **somente** quando a saída contiver a falha de asserção esperada documentada na task; o controller registra `RED` com a saída. Erros de compilação/build, setup, panic, ausência de output ou falha diferente do padrão documentado são falha mesmo nessas tasks (todos os testes red-first devem compilar contra o código atual). Para todas as demais tasks e para a verificação global, qualquer saída não zero é falha.
+Depois do check, registre `$LASTEXITCODE` antes de limpar. Retorne com `Set-Location -LiteralPath $root` e remova apenas esse snapshot com `git worktree remove --force $snapshot`. Uma saída não zero do check é falha mesmo se a limpeza passar, **com uma única exceção**: nas tasks de teste red-first (Tasks 1–9 e 11, cujo `Verify` diz `Expected: FAIL (red)`), o exit não zero é aceito **somente** quando a saída contiver a falha de asserção esperada documentada na task; o controller registra `RED` com a saída. Erros de compilação/build, setup, panic, ausência de output ou falha diferente do padrão documentado são falha mesmo nessas tasks (todos os testes red-first devem compilar contra o código atual). Para todas as demais tasks e para a verificação global, qualquer saída não zero é falha.
 
 ### Registro red/green (controller)
 
-Para cada par teste → implementação: (1) a task de teste red-first é revisada e commitada com o resultado `RED` documentado no `Verify`; (2) a task de implementação é despachada quando suas dependências estiverem aprovadas/commitadas, roda o `Verify` verde (testes da task de teste agora PASS) e só então é revisada/commitada. O controller guarda as duas saídas no relatório de execução. Isso mantém um arquivo por task (teste e implementação são tasks distintas) e o ciclo TDD verificável.
+Para cada par teste → implementação: (1) registre o `RED` descrito no `Verify`, depois o controller commita só o arquivo de teste e submete o commit à revisão da task; (2) com as dependências commitadas e aprovadas, implemente e registre o `GREEN`, depois o controller commita só o arquivo de implementação e submete o commit à revisão da task. O controller guarda as duas saídas no relatório de execução. A revisão do conjunto vem após todos os commits, as aprovações individuais e a verificação global.
 
 ## File Structure
 
@@ -76,21 +77,22 @@ Para cada par teste → implementação: (1) a task de teste red-first é revisa
 | `internal/api/handlers/bot_custom_config_test.go` | red: create/update/config de headers via API (ausente/null/`{}`/rejeição) | 7 |
 | `internal/api/handlers/bot_custom_models_test.go` | red: descoberta com headers, validação, `bot_id` mesmo destino/tokenless/outro destino, precedência do `Authorization` fixo | 8 |
 | `cmd/server/custom_provider_test.go` | red: `buildCustomAIProvider` repassa `CustomHeaders` até o HTTP real | 9 |
-| `internal/application/service/bot_test.go` | red: `TestBot` propaga diagnóstico sanitizado só do erro upstream custom | 10 |
-| `internal/domain/entity/bot.go` | campo `BotConfig.CustomHeaders` (json `custom_headers,omitempty`) | 11 |
-| `internal/adapters/ai/openai/client.go` | `ClientConfig.CustomHeaders`, `Client.customHeaders`, `NewClient`, `setHeaders` com fixos vencendo | 12 |
-| `internal/adapters/ai/openai/provider.go` | `ProviderConfig.CustomHeaders` repassado a `ClientConfig` | 13 |
-| `internal/adapters/ai/openai/client.go` | `CustomAPIError`, `customErrorBody`/`scanJSONStringsForCredential` (redação bruta+JSON, fallback, limite, truncamento), `postCustom` | 14 |
-| `internal/application/service/bot.go` | `ValidateCustomHeadersInput` + constantes, campos nos inputs, Create/Update/UpdateConfig | 15 |
-| `internal/application/service/bot.go` | `TestBot` propaga e registra diagnóstico sanitizado custom | 16 |
-| `internal/api/handlers/bot.go` | requests/handlers, `CustomModels`/`fetchCustomModels` com headers, godoc (Create/Update/UpdateConfig/CustomModels) | 17 |
-| `cmd/server/main.go` | `buildCustomAIProvider` repassa `CustomHeaders` | 18 |
+| `internal/egress/custom_headers.go` | aplicação determinística de headers custom e nomes de transporte reservados | 10 |
+| `internal/application/service/bot_test.go` | red: `TestBot` propaga diagnóstico sanitizado só do erro upstream custom | 11 |
+| `internal/domain/entity/bot.go` | campo `BotConfig.CustomHeaders` (json `custom_headers,omitempty`) | 12 |
+| `internal/adapters/ai/openai/client.go` | `ClientConfig.CustomHeaders`, `Client.customHeaders`, `NewClient`, `setHeaders` com fixos vencendo | 13 |
+| `internal/adapters/ai/openai/provider.go` | `ProviderConfig.CustomHeaders` repassado a `ClientConfig` | 14 |
+| `internal/adapters/ai/openai/client.go` | `CustomAPIError`, `customErrorBody`/`scanJSONStringsForCredential` (redação bruta+JSON, fallback, limite, truncamento), `postCustom` | 15 |
+| `internal/application/service/bot.go` | `ValidateCustomHeadersInput` + constantes, campos nos inputs, Create/Update/UpdateConfig | 16 |
+| `internal/application/service/bot.go` | `TestBot` propaga e registra diagnóstico sanitizado custom | 17 |
+| `internal/api/handlers/bot.go` | requests/handlers, `CustomModels`/`fetchCustomModels` com headers, godoc (Create/Update/UpdateConfig/CustomModels) | 18 |
+| `cmd/server/main.go` | `buildCustomAIProvider` repassa `CustomHeaders` | 19 |
 
 ---
 
-## Phase 1: Testes red-first
+## Phase 1: Testes red-first e aplicação compartilhada de headers
 
-> **Execution:** non-blocking — level 1 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 9 tasks, one subagent each, dispatched as they become available.
+> **Execution:** non-blocking — level 1 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for its phase-mates. 10 tasks, one subagent each, dispatched as they become available.
 
 ### Task 1: Entity test red — round-trip JSON de `custom_headers`
 
@@ -105,7 +107,7 @@ Para cada par teste → implementação: (1) a task de teste red-first é revisa
 
 **Interfaces:**
 - Consumes: `Bot`, `NewBot`, JSON tags existentes de `entity.BotConfig`.
-- Produces: teste red que valida o contrato JSON de `custom_headers` (persistência, texto simples, omitido vazio) sem referenciar o campo Go (compila antes da Task 11). Task 11 depende deste teste.
+- Produces: teste red que valida o contrato JSON de `custom_headers` (persistência, texto simples, omitido vazio) sem referenciar o campo Go (compila antes da Task 12). Task 12 depende deste teste.
 
 - [ ] **Step 1: Adicionar o teste**
 
@@ -148,7 +150,7 @@ func TestBot_ConfigCustomHeadersJSONRoundTrip(t *testing.T) {
 - [ ] **Step 2: Verificar (vermelho esperado)**
 
 Run: `go test -race -count=1 ./internal/domain/entity/ -run TestBot_ConfigCustomHeaders -v`
-Expected: FAIL — compila e falha na asserção de `decoded.Config["custom_headers"]` (nil em vez do mapa).
+Expected: FAIL — compila e falha nas duas asserções de mapa (nil no round-trip com headers e no controle com mapa não vazio) e na presença de `"sess-1"` no JSON.
 
 ---
 
@@ -159,13 +161,13 @@ Expected: FAIL — compila e falha na asserção de `decoded.Config["custom_head
 **Files:**
 - Modify: `internal/adapters/ai/openai/client_test.go`
 
-**Verify:** `go test -race -count=1 ./internal/adapters/ai/openai/ -run 'TestClient_(CustomHeaders|WithoutCustomHeaders)' -v` — Expected: FAIL (red): o header custom não é enviado hoje (`got.Get("x-opencode-session")` vazio em `TestClient_CustomHeadersSent` e no de embeddings); os testes de colisão/tokenless/sem headers passam como guardas. O teste deve compilar.
+**Verify:** `go test -race -count=1 ./internal/adapters/ai/openai/ -run 'TestClient_(CustomHeaders|WithoutCustomHeaders)' -v` — Expected: FAIL (red): chat recebe lista `nil` para as chaves que diferem apenas no casing; embeddings recebe `""` no header de sessão; fixos/tokenless/sem headers passam como guardas. O teste deve compilar.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `Client`, `NewClient`, `ClientConfig`, `CreateChatCompletion`, `CreateEmbedding`, `ChatCompletionResponse`/`EmbeddingResponse` (existentes); configura `ClientConfig` via JSON (`"CustomHeaders"`) para compilar antes da Task 12.
-- Produces: testes red de `setHeaders` no client (headers em chat e embeddings, fixos vencem colisão, tokenless sem `Authorization`, sem headers comportamento atual) com captura sincronizada por canal. Task 12 depende deste teste.
+- Consumes: `Client`, `NewClient`, `ClientConfig`, `CreateChatCompletion`, `CreateEmbedding`, `ChatCompletionResponse`/`EmbeddingResponse` (existentes); configura `ClientConfig` via JSON (`"CustomHeaders"`) para compilar antes da Task 13.
+- Produces: testes red de `setHeaders` no client (headers em chat e embeddings, chaves equivalentes em casing, fixos vencem colisão, transporte protegido, tokenless sem `Authorization`, sem headers comportamento atual) com captura sincronizada por canal. Task 13 depende deste teste.
 
 - [ ] **Step 1: Adicionar helper e testes**
 
@@ -176,7 +178,7 @@ func newCustomTestClient(t *testing.T, baseURL, apiKey, orgID string, headers ma
 	t.Helper()
 	payload := map[string]any{
 		"APIKey": apiKey, "OrgID": orgID, "BaseURL": baseURL,
-		"CustomEndpoint": true, "AllowLocalEndpoints": true,
+		"CustomEndpoint": true, "AllowLocalEndpoints": true, "RateLimit": 60000,
 	}
 	if headers != nil {
 		payload["CustomHeaders"] = headers
@@ -200,13 +202,22 @@ func TestClient_CustomHeadersSent(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newCustomTestClient(t, srv.URL, "sk-custom", "", map[string]string{"x-opencode-session": "sess-123"})
-	_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
-		Model: "modelo-1", Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	client := newCustomTestClient(t, srv.URL, "sk-custom", "", map[string]string{
+		"X-Opencode-Session": "sess-uppercase",
+		"x-opencode-session": "sess-123",
+		"cOnNeCtIoN":         "keep-alive",
 	})
-	require.NoError(t, err)
-	got := <-headersCh
-	assert.Equal(t, "sess-123", got.Get("x-opencode-session"))
+	// Repeat with the same map so a single fortunate iteration cannot pass.
+	for range 64 {
+		_, err := client.CreateChatCompletion(context.Background(), &ChatCompletionRequest{
+			Model: "modelo-1", Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		got := <-headersCh
+		// Egress disables keep-alives; only the transport's close is sent.
+		assert.Equal(t, []string{"close"}, got.Values("Connection"))
+		require.Equal(t, []string{"sess-123"}, got.Values("x-opencode-session"))
+	}
 }
 
 func TestClient_CustomHeadersSentOnEmbeddings(t *testing.T) {
@@ -308,7 +319,7 @@ func TestClient_WithoutCustomHeadersUnchanged(t *testing.T) {
 - [ ] **Step 2: Verificar (vermelho esperado)**
 
 Run: `go test -race -count=1 ./internal/adapters/ai/openai/ -run 'TestClient_(CustomHeaders|WithoutCustomHeaders)' -v`
-Expected: FAIL — `TestClient_CustomHeadersSent` (e o de embeddings) falham com `""` em vez de `sess-123`/`sess-emb`; os demais passam como guardas.
+Expected: FAIL — `TestClient_CustomHeadersSent` recebe `nil` em vez de `[]string{"sess-123"}` e o de embeddings recebe `""` em vez de `"sess-emb"`; o guarda de `Connection` e os demais testes passam.
 
 ---
 
@@ -319,13 +330,13 @@ Expected: FAIL — `TestClient_CustomHeadersSent` (e o de embeddings) falham com
 **Files:**
 - Modify: `internal/adapters/ai/openai/custom_provider_test.go`
 
-**Verify:** `go test -race -count=1 ./internal/adapters/ai/openai/ -run 'TestProvider_Complete_(UpstreamError|CustomUpstreamDiagnostic)' -v` — Expected: FAIL (red): o erro atual é só `API error (<status>)` (sem corpo/redação/truncamento), `[redacted]` ausente nos casos escapado/malformado, truncamento multibyte difere e `errors.As` para a interface de diagnóstico é falso. O teste deve compilar.
+**Verify:** `go test -race -count=1 ./internal/adapters/ai/openai/ -run 'TestProvider_Complete_(UpstreamError|CustomUpstreamDiagnostic)' -v` — Expected: FAIL (red): o erro atual é só `API error (<status>)`, sem o corpo esperado (incluindo os casos de JSON incompleto, limite de bytes e leitura parcial) e `errors.As` para a interface de diagnóstico é falso. O teste deve compilar.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `NewProvider`, `Provider.Complete`, `newCustomTestClient`? não; `ProviderConfig`/`service.CompletionRequest` existentes; config via literal (campos existentes).
-- Produces: teste red do extra de `postCustom` e do tipo de erro com `SanitizedUpstreamDiagnostic() string`, usando apenas a interface (compila antes da Task 14). Task 14 depende deste teste.
+- Consumes: `NewProvider`, `Provider.Complete`, `ProviderConfig`/`service.CompletionRequest` existentes; config via literal (campos existentes).
+- Produces: teste red do extra de `postCustom` e do tipo de erro com `SanitizedUpstreamDiagnostic() string`, usando apenas a interface (compila antes da Task 15). Task 15 depende deste teste.
 
 - [ ] **Step 1: Imports**
 
@@ -371,10 +382,12 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 
 func (c *countingReadCloser) Close() error { return nil }
 
-type failingReadCloser struct{}
+type failingReadCloser struct{ partial string }
 
-func (failingReadCloser) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
-func (failingReadCloser) Close() error             { return nil }
+func (f failingReadCloser) Read(p []byte) (int, error) {
+	return copy(p, f.partial), io.ErrUnexpectedEOF
+}
+func (failingReadCloser) Close() error { return nil }
 
 func TestProvider_Complete_UpstreamErrorRedactsJSONEscapedCredential(t *testing.T) {
 	const secret = "sk-escaped-secret"
@@ -399,8 +412,9 @@ func TestProvider_Complete_UpstreamErrorRedactsJSONEscapedCredential(t *testing.
 
 func TestProvider_Complete_UpstreamErrorUnverifiableJSONBodyIsRedacted(t *testing.T) {
 	const secret = "sk-malformed-secret"
-	// Truncated JSON that could hide an escaped credential must not be trusted.
-	body := `{"error":{"message":"bad key \u0073k-malformed-secret"`
+	// All string tokens are complete and none contain the credential; only
+	// the document is incomplete. Decoder.Token alone ends with io.EOF.
+	body := `{"error":{"message":"gateway unavailable"`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -414,9 +428,7 @@ func TestProvider_Complete_UpstreamErrorUnverifiableJSONBodyIsRedacted(t *testin
 	_, err := p.Complete(context.Background(), &service.CompletionRequest{
 		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "[redacted]")
-	assert.NotContains(t, err.Error(), secret)
+	require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
 }
 
 func TestProvider_Complete_UpstreamErrorTruncatesMultibyteBody(t *testing.T) {
@@ -452,11 +464,12 @@ func TestProvider_Complete_UpstreamErrorReadsAtMostLimitBytes(t *testing.T) {
 	_, err := p.Complete(context.Background(), &service.CompletionRequest{
 		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
 	})
-	require.EqualError(t, err, "OpenAI completion failed: API error (500): "+strings.Repeat("z", 512))
 	assert.Equal(t, 4096, readBytes)
+	require.EqualError(t, err, "OpenAI completion failed: API error (500): [redacted]")
 }
 
 func TestProvider_Complete_UpstreamErrorStatusPreservedOnReadFailure(t *testing.T) {
+	const partial = "sk-sh"
 	p := NewProvider(&ProviderConfig{
 		APIKey: "sk-short", BaseURL: "https://example.com", CustomEndpoint: true, AllowLocalEndpoints: true,
 	})
@@ -464,15 +477,15 @@ func TestProvider_Complete_UpstreamErrorStatusPreservedOnReadFailure(t *testing.
 		return &http.Response{
 			StatusCode: http.StatusBadGateway,
 			Header:     make(http.Header),
-			Body:       failingReadCloser{},
+			Body:       failingReadCloser{partial: "bad key " + partial},
 		}, nil
 	})
 	_, err := p.Complete(context.Background(), &service.CompletionRequest{
 		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
 	})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "API error (502)")
-	assert.NotContains(t, err.Error(), "could not read custom OpenAI response")
+	assert.NotContains(t, err.Error(), partial)
+	assert.EqualError(t, err, "OpenAI completion failed: API error (502): [redacted]")
 }
 
 func TestProvider_Complete_CustomUpstreamDiagnostic(t *testing.T) {
@@ -498,7 +511,7 @@ func TestProvider_Complete_CustomUpstreamDiagnostic(t *testing.T) {
 - [ ] **Step 4: Verificar (vermelho esperado)**
 
 Run: `go test -race -count=1 ./internal/adapters/ai/openai/ -run 'TestProvider_Complete_(UpstreamError|CustomUpstreamDiagnostic)' -v`
-Expected: FAIL — a expectativa atualizada de `TestProvider_Complete_UpstreamErrorNeverReflectsToken`, os casos escapado/malformado, o truncamento multibyte, o limite de bytes e `errors.As` falham por asserção; `StatusPreservedOnReadFailure` passa como guarda.
+Expected: FAIL — o erro atual não inclui o corpo esperado em `NeverReflectsToken`, no escape JSON, no JSON incompleto sem credencial, no texto multibyte e na leitura parcial (status 502 e ausência do fragmento passam, mas falta `: [redacted]`). O teste de limite também observa `readBytes == 0`, em vez de `4096`, e falta o fallback; o teste de diagnóstico falha em `errors.As`.
 
 ---
 
@@ -514,8 +527,8 @@ Expected: FAIL — a expectativa atualizada de `TestProvider_Complete_UpstreamEr
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `Provider`, `NewProvider`, `ProviderConfig`, `Provider.Complete`, `ChatCompletionResponse` (existentes); configura `ProviderConfig` via JSON (`"CustomHeaders"`) para compilar antes da Task 13.
-- Produces: teste red do repasse `ProviderConfig.CustomHeaders` → `ClientConfig.CustomHeaders` com captura sincronizada por canal. Task 13 depende deste teste.
+- Consumes: `Provider`, `NewProvider`, `ProviderConfig`, `Provider.Complete`, `ChatCompletionResponse` (existentes); configura `ProviderConfig` via JSON (`"CustomHeaders"`) para compilar antes da Task 14.
+- Produces: teste red do repasse `ProviderConfig.CustomHeaders` → `ClientConfig.CustomHeaders` com captura sincronizada por canal. Task 14 depende deste teste.
 
 - [ ] **Step 1: Adicionar helper e teste**
 
@@ -580,8 +593,8 @@ Expected: FAIL — `got.Get("x-opencode-session")` é `""`.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `BotServiceImpl.Create/Update/UpdateConfig`, `CreateBotInput`, `UpdateBotInput`, `entity.Bot`/`entity.BotConfig`, `MockBotRepository`, `newTestBotService` (existentes); decodifica inputs/configs via JSON (`"CustomHeaders"`/`"custom_headers"`) para compilar antes da Task 15 e exercita `ValidateCustomHeadersInput` através de `Create`/`Update`/`UpdateConfig`.
-- Produces: testes red de todas as regras de validação (válidos/nil/vazio/limites multibyte; inválidos: quantidade, denylist variando casing, nome vazio/espaço/dois-pontos/controle/tamanho, valor CRLF/NUL/tab/DEL/tamanho) e Create/Update/UpdateConfig (aceita, rejeita, preserva ausente, substitui, limpa `{}`). Task 15 depende deste teste.
+- Consumes: `BotServiceImpl.Create/Update/UpdateConfig`, `CreateBotInput`, `UpdateBotInput`, `entity.Bot`/`entity.BotConfig`, `MockBotRepository`, `newTestBotService` (existentes); decodifica inputs/configs via JSON (`"CustomHeaders"`/`"custom_headers"`) para compilar antes da Task 16 e exercita `ValidateCustomHeadersInput` através de `Create`/`Update`/`UpdateConfig`.
+- Produces: testes red de todas as regras de validação (válidos/nil/vazio/limites multibyte; inválidos: quantidade, denylist variando casing, nome vazio/espaço/dois-pontos/controle/tamanho, valor CRLF/NUL/tab/DEL/tamanho) e Create/Update/UpdateConfig (aceita, rejeita, preserva ausente, substitui, limpa `{}`). Task 16 depende deste teste.
 
 - [ ] **Step 1: Imports**
 
@@ -708,6 +721,7 @@ func TestBotService_CustomHeadersValidation(t *testing.T) {
 		{name: "nil map", headers: nil},
 		{name: "empty map", headers: map[string]string{}},
 		{name: "session header", headers: map[string]string{"x-opencode-session": "550e8400-e29b-41d4-a716-446655440000"}},
+		{name: "case variants stay in configuration", headers: map[string]string{"X-Session": "one", "x-session": "two"}},
 		{name: "empty value", headers: map[string]string{"x-empty": ""}},
 		{name: "ten headers", headers: map[string]string{"h1": "1", "h2": "2", "h3": "3", "h4": "4", "h5": "5", "h6": "6", "h7": "7", "h8": "8", "h9": "9", "h10": "10"}},
 		{name: "name at max length", headers: map[string]string{strings.Repeat("a", 64): "v"}},
@@ -735,6 +749,15 @@ func TestBotService_CustomHeadersValidation(t *testing.T) {
 		{name: "denylist lowercase authorization", headers: map[string]string{"authorization": "Bearer x"}},
 		{name: "denylist uppercase CONTENT-TYPE", headers: map[string]string{"CONTENT-TYPE": "text/plain"}},
 		{name: "denylist mixed case Content-Type", headers: map[string]string{"cOnTeNt-TyPe": "text/plain"}},
+		{name: "denylist Host", headers: map[string]string{"hOsT": "v"}},
+		{name: "denylist Content-Length", headers: map[string]string{"CONTENT-length": "v"}},
+		{name: "denylist Transfer-Encoding", headers: map[string]string{"transfer-encoding": "v"}},
+		{name: "denylist Connection", headers: map[string]string{"cOnNeCtIoN": "v"}},
+		{name: "denylist Keep-Alive", headers: map[string]string{"KEEP-ALIVE": "v"}},
+		{name: "denylist Proxy-Connection", headers: map[string]string{"proxy-Connection": "v"}},
+		{name: "denylist TE", headers: map[string]string{"te": "v"}},
+		{name: "denylist Trailer", headers: map[string]string{"trailer": "v"}},
+		{name: "denylist Upgrade", headers: map[string]string{"UPGRADE": "v"}},
 		{name: "empty name", headers: map[string]string{"": "v"}},
 		{name: "name with space", headers: map[string]string{"x bad": "v"}},
 		{name: "name with colon", headers: map[string]string{"x:y": "v"}},
@@ -876,8 +899,8 @@ Expected: FAIL — casos inválidos de `Create` retornam nil (aceitos) e os asse
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `BotHandler.Test`, `TestBotRequest`, `Response`/`ErrorResponse`, `setupBotTest`, `newTestContext`, `service.SetCustomProviderBuilder`, `service.AIProvider` (existentes); usa um erro fake local com método `SanitizedUpstreamDiagnostic() string` (interface por duck typing; compila antes da Task 16).
-- Produces: teste red da resposta HTTP `POST /bots/:id/test`: diagnóstico sanitizado custom aparece na mensagem; erro genérico continua oculto. Task 16 depende deste teste.
+- Consumes: `BotHandler.Test`, `TestBotRequest`, `Response`/`ErrorResponse`, `setupBotTest`, `newTestContext`, `service.SetCustomProviderBuilder`, `service.AIProvider` (existentes); usa um erro fake local com método `SanitizedUpstreamDiagnostic() string` (interface por duck typing; compila antes da Task 17).
+- Produces: teste red da resposta HTTP `POST /bots/:id/test`: diagnóstico sanitizado custom aparece na mensagem; erro genérico continua oculto. Task 17 depende deste teste.
 
 - [ ] **Step 1: Import**
 
@@ -962,7 +985,7 @@ func TestBotHandler_Test_CustomUpstreamDiagnostic(t *testing.T) {
 - [ ] **Step 3: Verificar (vermelho esperado)**
 
 Run: `go test -race -count=1 ./internal/api/handlers/ -run TestBotHandler_Test_CustomUpstreamDiagnostic -v`
-Expected: FAIL — subteste de diagnóstico falha em `assert.Contains(..., "MissingSessionID")`; o genérico passa.
+Expected: FAIL — `AI generation failed` não contém `MissingSessionID` nem o prefixo `AI generation failed: API error (400):`; o subteste genérico passa.
 
 ---
 
@@ -973,13 +996,13 @@ Expected: FAIL — subteste de diagnóstico falha em `assert.Contains(..., "Miss
 **Files:**
 - Modify: `internal/api/handlers/bot_custom_config_test.go`
 
-**Verify:** `go test -race -count=1 ./internal/api/handlers/ -run TestBotHandler_CustomHeaders -v` — Expected: FAIL (red): handlers ignoram `custom_headers` hoje (create/update/config não gravam, não rejeitam inválidos). O teste deve compilar.
+**Verify:** `go test -race -count=1 ./internal/api/handlers/ -run TestBotHandler_CustomHeaders -v` — Expected: FAIL (red): os mapas esperados não aparecem no config; rejeições de `Host`, `Transfer-Encoding` e `Connection` não devolvem o 400 nem a mensagem esperada. O teste deve compilar.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `setupPreservingBotHandler`, `newTestContext`, `entity.Bot` JSON tags, `BotHandler.Create/Update/UpdateConfig` (existentes); payloads são `map[string]any` (JSON cru) para distinguir chave ausente de `null` e compilar antes da Task 17.
-- Produces: testes red de Create (grava/retorna em claro; rejeita inválido), Update (ausente preserva, `null` preserva, mapa substitui, `{}` limpa, inválido rejeita sem alterar) e UpdateConfig (ausente preserva, `null` preserva, mapa substitui, `{}` limpa, inválido rejeita). Task 17 depende deste teste.
+- Consumes: `setupPreservingBotHandler`, `newTestContext`, `entity.Bot` JSON tags, `BotHandler.Create/Update/UpdateConfig` (existentes); payloads são `map[string]any` (JSON cru) para distinguir chave ausente de `null` e compilar antes da Task 18.
+- Produces: testes red de Create (grava/retorna em claro; rejeita inválido), Update (ausente preserva, `null` preserva, mapa substitui, `{}` limpa, inválido rejeita sem alterar) e UpdateConfig (ausente preserva, `null` preserva, mapa substitui, `{}` limpa, inválido rejeita). Task 18 depende deste teste.
 
 - [ ] **Step 1: Import**
 
@@ -1051,12 +1074,13 @@ func TestBotHandler_CustomHeaders_CreateUpdateAndUpdateConfig(t *testing.T) {
 		body := map[string]any{
 			"name": "Custom Bot", "type": string(entity.BotTypeAI), "provider": string(entity.AIProviderCustom),
 			"model": "modelo-1", "custom_base_url": "https://api.exemplo.com/v1",
-			"custom_headers": map[string]string{"Authorization": "Bearer x"},
+			"custom_headers": map[string]string{"hOsT": "elsewhere.example"},
 		}
 		w, c := newTestContext(http.MethodPost, "/bots", body)
 		c.Set("tenant_id", "tenant-1")
 		handler.Create(c)
 		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set host")
 		assert.Empty(t, repo.Bots)
 	})
 
@@ -1104,12 +1128,13 @@ func TestBotHandler_CustomHeaders_CreateUpdateAndUpdateConfig(t *testing.T) {
 	t.Run("update rejects invalid headers without changing stored map", func(t *testing.T) {
 		handler, repo := newSeeded(t)
 		w, c := newTestContext(http.MethodPut, "/bots/bot-1", map[string]any{
-			"custom_headers": map[string]string{"Content-Type": "application/json"},
+			"custom_headers": map[string]string{"TRANSFER-Encoding": "chunked"},
 		})
 		c.Set("tenant_id", "tenant-1")
 		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
 		handler.Update(c)
 		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set transfer-encoding")
 		assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
 	})
 
@@ -1157,12 +1182,13 @@ func TestBotHandler_CustomHeaders_CreateUpdateAndUpdateConfig(t *testing.T) {
 	t.Run("update config rejects invalid headers without changing stored map", func(t *testing.T) {
 		handler, repo := newSeeded(t)
 		w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", map[string]any{
-			"custom_headers": map[string]string{"bad name": "v"},
+			"custom_headers": map[string]string{"cOnNeCtIoN": "close"},
 		})
 		c.Set("tenant_id", "tenant-1")
 		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
 		handler.UpdateConfig(c)
 		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set connection")
 		assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
 	})
 }
@@ -1171,7 +1197,7 @@ func TestBotHandler_CustomHeaders_CreateUpdateAndUpdateConfig(t *testing.T) {
 - [ ] **Step 3: Verificar (vermelho esperado)**
 
 Run: `go test -race -count=1 ./internal/api/handlers/ -run TestBotHandler_CustomHeaders -v`
-Expected: FAIL — `storedBotConfigHeaders` retorna nil para headers válidos e requests inválidos não retornam 400; o teste compila.
+Expected: FAIL — `storedBotConfigHeaders` retorna nil nas asserções que esperam um mapa, e create/update/config com headers reservados não devolvem o 400 nem a mensagem esperada. Os asserts de mapa ausente após `{}` passam; o teste compila.
 
 ---
 
@@ -1182,13 +1208,13 @@ Expected: FAIL — `storedBotConfigHeaders` retorna nil para headers válidos e 
 **Files:**
 - Modify: `internal/api/handlers/bot_custom_models_test.go`
 
-**Verify:** `go test -race -count=1 ./internal/api/handlers/ -run 'TestBotHandler_CustomModels_(SendsExplicitCustomHeaders|RejectsInvalidCustomHeaders|BotIDReusesStoredHeadersOnlyForSameDestinationWithoutTokenless|StoredHeadersFixedAuthorizationWins)' -v` — Expected: FAIL (red): headers explícitos/salvos não são enviados e headers inválidos são aceitos; os guardas de destino diferente/tokenless/`Authorization` fixo passam. O teste deve compilar.
+**Verify:** `go test -race -count=1 ./internal/api/handlers/ -run 'TestBotHandler_CustomModels_(SendsExplicitCustomHeaders|RejectsInvalidCustomHeaders|BotIDReusesStoredHeadersOnlyForSameDestinationWithoutTokenless|StoredHeadersFixedAuthorizationWins)' -v` — Expected: FAIL (red): os asserts para headers explícitos/salvos falham por ausência do header e os payloads da denylist retornam 200 em vez de 400; os guardas de destino diferente/tokenless/`Authorization` fixo passam. O teste deve compilar.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `BotHandler.CustomModels`, `setupCustomModelsTest`, `newTestContext`, `mockBotRepository`, `entity.Bot` JSON tags (existentes); payloads são `map[string]any` (JSON cru) e bots seedados via JSON (`custom_headers`) para compilar antes da Task 17; captura de headers por `chan http.Header` e contagem por `atomic.Int32` (`-race`).
-- Produces: testes red de descoberta: headers explícitos enviados/validados; `bot_id` no mesmo destino usa salvos (trailing slash normalizado), explícitos (inclusive `{}`) têm precedência; tokenless sem salvos; outro destino com `bot_id` sem chave e sem tokenless → 400 e zero requests; outro destino com tokenless → 200 sem salvos; outro destino com nova `api_key` → sem salvos; headers salvos com `Authorization` não vencem o `Authorization` fixo. Task 17 depende deste teste.
+- Consumes: `BotHandler.CustomModels`, `setupCustomModelsTest`, `newTestContext`, `mockBotRepository`, `entity.Bot` JSON tags (existentes); payloads são `map[string]any` (JSON cru) e bots seedados via JSON (`custom_headers`) para compilar antes da Task 18; captura de headers por `chan http.Header` e contagem por `atomic.Int32` (`-race`).
+- Produces: testes red de descoberta: validação dos headers explícitos; chave vencedora para casing diferente nos headers explícitos e salvos; `bot_id` no mesmo destino usa salvos (trailing slash normalizado); explícitos (inclusive `{}`) têm precedência; tokenless sem salvos; outro destino com `bot_id` sem chave e sem tokenless → 400 e zero requests; outro destino com tokenless → 200 sem salvos; outro destino com nova `api_key` → sem salvos; headers salvos não sobrescrevem transporte nem `Authorization` fixo. Task 18 depende deste teste.
 
 - [ ] **Step 1: Adicionar helpers e testes**
 
@@ -1230,14 +1256,17 @@ func TestBotHandler_CustomModels_SendsExplicitCustomHeaders(t *testing.T) {
 	w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
 		"base_url":       srv.URL,
 		"api_key":        "sk-test-key",
-		"custom_headers": map[string]string{"x-opencode-session": "sess-explicit"},
+		"custom_headers": map[string]string{
+			"X-Opencode-Session": "sess-uppercase",
+			"x-opencode-session": "sess-explicit",
+		},
 	})
 	c.Set("tenant_id", "tenant-1")
 	handler.CustomModels(c)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	got := <-headersCh
-	assert.Equal(t, "sess-explicit", got.Get("x-opencode-session"))
+	assert.Equal(t, []string{"sess-explicit"}, got.Values("x-opencode-session"))
 }
 
 func TestBotHandler_CustomModels_RejectsInvalidCustomHeaders(t *testing.T) {
@@ -1249,23 +1278,36 @@ func TestBotHandler_CustomModels_RejectsInvalidCustomHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	handler, _ := setupCustomModelsTest(t)
-	w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
-		"base_url":       srv.URL,
-		"custom_headers": map[string]string{"Authorization": "Bearer nope"},
-	})
-	c.Set("tenant_id", "tenant-1")
-	handler.CustomModels(c)
+	for name, want := range map[string]string{
+		"Authorization": "authorization",
+		"cOnTeNt-LeNgTh": "content-length",
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler, _ := setupCustomModelsTest(t)
+			before := hits.Load()
+			w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+				"base_url":       srv.URL,
+				"custom_headers": map[string]string{name: "1"},
+			})
+			c.Set("tenant_id", "tenant-1")
+			handler.CustomModels(c)
 
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Zero(t, hits.Load())
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), "custom_headers must not set "+want)
+			assert.Equal(t, before, hits.Load())
+		})
+	}
 }
 
 func TestBotHandler_CustomModels_BotIDReusesStoredHeadersOnlyForSameDestinationWithoutTokenless(t *testing.T) {
 	t.Run("same destination uses stored headers", func(t *testing.T) {
 		srv, headersCh := newDiscoveryCaptureServer(t)
 		handler, botRepo := setupCustomModelsTest(t)
-		seedDiscoveryBotJSON(t, botRepo, srv.URL+"/v1", "sk-stored", map[string]string{"x-opencode-session": "sess-saved"})
+		seedDiscoveryBotJSON(t, botRepo, srv.URL+"/v1", "sk-stored", map[string]string{
+			"X-Opencode-Session": "sess-uppercase",
+			"x-opencode-session": "sess-saved",
+			"cOnNeCtIoN":         "keep-alive",
+		})
 
 		w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
 			"base_url": srv.URL + "/v1/",
@@ -1275,7 +1317,9 @@ func TestBotHandler_CustomModels_BotIDReusesStoredHeadersOnlyForSameDestinationW
 		handler.CustomModels(c)
 		require.Equal(t, http.StatusOK, w.Code)
 		got := <-headersCh
-		assert.Equal(t, "sess-saved", got.Get("x-opencode-session"))
+		assert.Equal(t, []string{"sess-saved"}, got.Values("x-opencode-session"))
+		// Egress disables keep-alives; only the transport's close is sent.
+		assert.Equal(t, []string{"close"}, got.Values("Connection"))
 		assert.Equal(t, "Bearer sk-stored", got.Get("Authorization"))
 	})
 
@@ -1400,8 +1444,7 @@ func TestBotHandler_CustomModels_StoredHeadersFixedAuthorizationWins(t *testing.
 	srv, headersCh := newDiscoveryCaptureServer(t)
 	handler, botRepo := setupCustomModelsTest(t)
 	seedDiscoveryBotJSON(t, botRepo, srv.URL, "sk-stored", map[string]string{
-		"x-opencode-session": "sess-saved",
-		"Authorization":      "Bearer saved",
+		"Authorization": "Bearer saved",
 	})
 
 	w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
@@ -1413,14 +1456,13 @@ func TestBotHandler_CustomModels_StoredHeadersFixedAuthorizationWins(t *testing.
 	require.Equal(t, http.StatusOK, w.Code)
 	got := <-headersCh
 	assert.Equal(t, "Bearer sk-stored", got.Get("Authorization"))
-	assert.Equal(t, "sess-saved", got.Get("x-opencode-session"))
 }
 ```
 
 - [ ] **Step 2: Verificar (vermelho esperado)**
 
 Run: `go test -race -count=1 ./internal/api/handlers/ -run 'TestBotHandler_CustomModels_(SendsExplicitCustomHeaders|RejectsInvalidCustomHeaders|BotIDReusesStoredHeadersOnlyForSameDestinationWithoutTokenless|StoredHeadersFixedAuthorizationWins)' -v`
-Expected: FAIL — `SendsExplicitCustomHeaders` recebe header vazio, `RejectsInvalidCustomHeaders` retorna 200 e chama o upstream, os casos de mesmo destino não recebem salvos; guardas de outro destino/tokenless e `Authorization` fixo passam.
+Expected: FAIL — `SendsExplicitCustomHeaders`, `same destination uses stored headers` e `explicit headers override stored` não recebem os headers esperados; `RejectsInvalidCustomHeaders` recebe 200 sem a mensagem esperada e a contagem de requests aumenta. Os guardas de `Connection: close` do transporte, mapa explícito vazio, destino diferente/tokenless e `Authorization` fixo passam. O último não exige envio de `sess-saved`: o teste de reuso já cobre esse valor.
 
 ---
 
@@ -1437,7 +1479,7 @@ Expected: FAIL — `SendsExplicitCustomHeaders` recebe header vazio, `RejectsInv
 
 **Interfaces:**
 - Consumes: `buildCustomAIProvider`, `entity.Bot` JSON tags, `service.CompletionRequest` (existentes); captura de headers por `chan http.Header` (`-race`).
-- Produces: teste red do wiring `bot.Config.CustomHeaders` → `ProviderConfig.CustomHeaders` no HTTP real. Task 18 depende deste teste.
+- Produces: teste red do wiring `bot.Config.CustomHeaders` → `ProviderConfig.CustomHeaders` no HTTP real. Task 19 depende deste teste.
 
 - [ ] **Step 1: Adicionar o teste**
 
@@ -1495,13 +1537,69 @@ Expected: FAIL — `got.Get("x-opencode-session")` é `""`.
 
 ---
 
+### Task 10: Egress — aplicar headers custom de forma determinística
+
+**Depends on:** []
+
+**Files:**
+- Create: `internal/egress/custom_headers.go`
+
+**Verify:** `go test -race -count=1 ./internal/egress/ -v` — PASS (regressão da política existente; o comportamento novo é exercitado sobre HTTP nas Tasks 13 e 18 pelos testes red das Tasks 2 e 8).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: `http.Header` (stdlib).
+- Produces: `egress.SetCustomHeaders(dst http.Header, headers map[string]string)` (Tasks 13 e 18) e `egress.IsTransportHeader(name string) bool` (Task 16).
+
+- [ ] **Step 1: Criar o arquivo**
+
+```go
+package egress
+
+import (
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+// IsTransportHeader reports headers reserved for the HTTP transport.
+func IsTransportHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+		"proxy-connection", "te", "trailer", "upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
+// SetCustomHeaders applies additional headers before the caller's fixed
+// headers. The lexicographically last spelling wins case collisions.
+func SetCustomHeaders(dst http.Header, headers map[string]string) {
+	for _, name := range slices.Sorted(maps.Keys(headers)) {
+		if !IsTransportHeader(name) {
+			dst.Set(name, headers[name])
+		}
+	}
+}
+```
+
+- [ ] **Step 2: Verificar**
+
+Run: `go test -race -count=1 ./internal/egress/ -v`
+Expected: PASS.
+
+---
+
 ## Phase 2: Entity impl, client headers impl e service TestBot test red
 
 > **Execution:** non-blocking — level 2 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 3 tasks, one subagent each, dispatched as they become available.
 
-### Task 10: Service test red — `TestBot` propaga diagnóstico sanitizado só do custom
+### Task 11: Service test red — `TestBot` propaga diagnóstico sanitizado só do custom
 
-**Depends on:** [5] — ordenada após a Task 5 no mesmo arquivo `internal/application/service/bot_test.go` (usa os helpers dela apenas para evitar colisão; o teste é independente da Task 15).
+**Depends on:** [5] — ordenada após a Task 5 no mesmo arquivo `internal/application/service/bot_test.go`; o teste não exige que a Task 16 esteja pronta.
 
 **Files:**
 - Modify: `internal/application/service/bot_test.go`
@@ -1511,8 +1609,8 @@ Expected: FAIL — `got.Get("x-opencode-session")` é `""`.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `BotServiceImpl.TestBot`, `NewAIProviderFactory`, `SetCustomProviderBuilder`, `apperrors.GetAppError`, `ErrorAIProvider` local com erro que implementa `SanitizedUpstreamDiagnostic() string`.
-- Produces: teste red do contrato de `TestBot`: diagnóstico sanitizado de erro tipado custom aparece em `AppError.Message` (`AI generation failed: <diagnóstico>`); erro genérico mantém `AI generation failed`. Task 16 depende deste teste.
+- Consumes: `BotServiceImpl.TestBot`, `NewAIProviderFactory`, `SetCustomProviderBuilder`, `apperrors.GetAppError`; usa `testBotErrorProvider` local para injetar o erro com `SanitizedUpstreamDiagnostic() string`.
+- Produces: teste red do contrato de `TestBot`: diagnóstico sanitizado de erro tipado custom aparece em `AppError.Message` (`AI generation failed: <diagnóstico>`); erro genérico mantém `AI generation failed`. Task 17 depende deste teste.
 
 - [ ] **Step 1: Adicionar tipos e teste**
 
@@ -1599,7 +1697,7 @@ Expected: FAIL — subteste de diagnóstico falha porque `appErr.Message` é `AI
 
 ---
 
-### Task 11: Entity — campo `CustomHeaders` em `BotConfig`
+### Task 12: Entity — campo `CustomHeaders` em `BotConfig`
 
 **Depends on:** [1] — consome o teste red da Task 1.
 
@@ -1612,7 +1710,7 @@ Expected: FAIL — subteste de diagnóstico falha porque `appErr.Message` é `AI
 
 **Interfaces:**
 - Consumes: teste red da Task 1.
-- Produces: `entity.BotConfig.CustomHeaders map[string]string` com tag `json:"custom_headers,omitempty"`. Tasks 15, 17 e 18 dependem deste nome.
+- Produces: `entity.BotConfig.CustomHeaders map[string]string` com tag `json:"custom_headers,omitempty"`. Tasks 16, 18 e 19 dependem deste nome.
 
 - [ ] **Step 1: Adicionar o campo**
 
@@ -1646,9 +1744,9 @@ Expected: PASS.
 
 ---
 
-### Task 12: OpenAI client — receber e aplicar headers custom com fixos vencendo
+### Task 13: OpenAI client — receber e aplicar headers custom com fixos vencendo
 
-**Depends on:** [2] — consome o teste red da Task 2.
+**Depends on:** [2, 10] — consome o teste red da Task 2 e `egress.SetCustomHeaders` da Task 10.
 
 **Files:**
 - Modify: `internal/adapters/ai/openai/client.go`
@@ -1658,8 +1756,8 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: teste red da Task 2; `http.Request` (stdlib).
-- Produces: `ClientConfig.CustomHeaders map[string]string`, campo `Client.customHeaders map[string]string`, `NewClient` armazena `config.CustomHeaders`, `setHeaders` aplica custom primeiro e depois fixos (`Content-Type`, `Authorization`, `OpenAI-Organization`), com `Authorization` removido em endpoint custom tokenless. Tasks 13, 14 e 18 (via 13) dependem deste contrato.
+- Consumes: teste red da Task 2; `http.Request` (stdlib) e `egress.SetCustomHeaders` (Task 10).
+- Produces: `ClientConfig.CustomHeaders map[string]string`, campo `Client.customHeaders map[string]string`, `NewClient` armazena `config.CustomHeaders`, `setHeaders` aplica custom primeiro e depois fixos (`Content-Type`, `Authorization`, `OpenAI-Organization`), com `Authorization` removido em endpoint custom tokenless. Task 14 usa o contrato, Task 15 altera o mesmo arquivo, e Task 19 consome o repasse via Task 14.
 
 - [ ] **Step 1: Campo na struct `Client`**
 
@@ -1709,9 +1807,7 @@ por:
 // populated for custom endpoints) go first so the fixed client headers always
 // win a collision.
 func (c *Client) setHeaders(req *http.Request) {
-	for name, value := range c.customHeaders {
-		req.Header.Set(name, value)
-	}
+	egress.SetCustomHeaders(req.Header, c.customHeaders)
 	req.Header.Set("Content-Type", "application/json")
 	if !c.customEndpoint || c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -1737,9 +1833,9 @@ Expected: PASS.
 
 > **Execution:** non-blocking — level 3 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 3 tasks, one subagent each, dispatched as they become available.
 
-### Task 13: OpenAI provider — repassar `CustomHeaders` ao client
+### Task 14: OpenAI provider — repassar `CustomHeaders` ao client
 
-**Depends on:** [12, 4] — consome `ClientConfig.CustomHeaders` (Task 12) e o teste red da Task 4.
+**Depends on:** [13, 4] — consome `ClientConfig.CustomHeaders` (Task 13) e o teste red da Task 4.
 
 **Files:**
 - Modify: `internal/adapters/ai/openai/provider.go`
@@ -1749,8 +1845,8 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `ClientConfig.CustomHeaders` (Task 12), teste red da Task 4.
-- Produces: `ProviderConfig.CustomHeaders map[string]string`; `NewProvider` copia para `ClientConfig`. Task 18 depende deste campo.
+- Consumes: `ClientConfig.CustomHeaders` (Task 13), teste red da Task 4.
+- Produces: `ProviderConfig.CustomHeaders map[string]string`; `NewProvider` copia para `ClientConfig`. Task 19 depende deste campo.
 
 - [ ] **Step 1: Adicionar o campo e repassar**
 
@@ -1773,9 +1869,9 @@ Expected: PASS.
 
 ---
 
-### Task 14: OpenAI client — `CustomAPIError` e corpo de erro sanitizado em `postCustom`
+### Task 15: OpenAI client — `CustomAPIError` e corpo de erro sanitizado em `postCustom`
 
-**Depends on:** [12, 3] — serializada após a Task 12 no mesmo arquivo `client.go`; consome o teste red da Task 3.
+**Depends on:** [13, 3] — serializada após a Task 13 no mesmo arquivo `client.go`; consome o teste red da Task 3.
 
 **Files:**
 - Modify: `internal/adapters/ai/openai/client.go`
@@ -1786,7 +1882,7 @@ Expected: PASS.
 
 **Interfaces:**
 - Consumes: `c.apiKey` (normalizado no `NewClient`), `io`, `strings`, `encoding/json` (já importados), teste red da Task 3.
-- Produces: `openai.CustomAPIError{StatusCode int, Body string}` com `Error() string` (`API error (<status>): <body>`) e `SanitizedUpstreamDiagnostic() string`; constantes `maxCustomErrorBodyBytes = 4096`, `maxCustomErrorBodyRunes = 512`, `redactedCredential = "[redacted]"`; `(*Client).customErrorBody(io.Reader) string` e `scanJSONStringsForCredential`; `postCustom` retorna `*CustomAPIError` no status != 200. Task 16 depende do método `SanitizedUpstreamDiagnostic`.
+- Produces: `openai.CustomAPIError{StatusCode int, Body string}` com `Error() string` (`API error (<status>): <body>`) e `SanitizedUpstreamDiagnostic() string`; constantes `maxCustomErrorBodyBytes = 4096`, `maxCustomErrorBodyRunes = 512`, `redactedCredential = "[redacted]"`; `(*Client).customErrorBody(io.Reader) string` e `scanJSONStringsForCredential`; `postCustom` retorna `*CustomAPIError` no status != 200. Task 17 depende do método `SanitizedUpstreamDiagnostic`.
 
 - [ ] **Step 1: Import e constantes**
 
@@ -1848,20 +1944,21 @@ por:
 Logo após o final de `postCustom` (antes de `maxCustomScanDepth`), inserir:
 
 ```go
-// customErrorBody reads the upstream error body best-effort (a read error
-// never masks the status), redacts the credential in raw and JSON-escaped
-// form, and truncates the message. A body that looks like JSON but cannot be
-// fully decoded is replaced by the redaction placeholder so an escaped
-// credential cannot slip through an unverified payload.
+// customErrorBody discards an uncertain read or incomplete JSON before
+// publishing the body: redacting a full credential cannot hide a fragment.
 func (c *Client) customErrorBody(r io.Reader) string {
-	data, _ := io.ReadAll(io.LimitReader(r, maxCustomErrorBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(r, maxCustomErrorBodyBytes))
+	// At the cap, LimitReader cannot tell whether the upstream body ended.
+	if err != nil || len(data) == maxCustomErrorBodyBytes {
+		return redactedCredential
+	}
 	msg := string(data)
 	if c.apiKey != "" {
 		msg = strings.ReplaceAll(msg, c.apiKey, redactedCredential)
-		found, ok := scanJSONStringsForCredential(msg, c.apiKey)
-		if !ok || found {
-			return redactedCredential
-		}
+	}
+	found, ok := scanJSONStringsForCredential(msg, c.apiKey)
+	if !ok || found {
+		return redactedCredential
 	}
 	if utf8.RuneCountInString(msg) > maxCustomErrorBodyRunes {
 		msg = string([]rune(msg)[:maxCustomErrorBodyRunes])
@@ -1876,6 +1973,13 @@ func (c *Client) customErrorBody(r io.Reader) string {
 func scanJSONStringsForCredential(msg, apiKey string) (found, ok bool) {
 	trimmed := strings.TrimSpace(msg)
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[' && trimmed[0] != '"') {
+		return false, true
+	}
+	// Token may end with EOF even with unclosed objects or arrays.
+	if !json.Valid([]byte(msg)) {
+		return false, false
+	}
+	if apiKey == "" {
 		return false, true
 	}
 	dec := json.NewDecoder(strings.NewReader(msg))
@@ -1898,13 +2002,13 @@ func scanJSONStringsForCredential(msg, apiKey string) (found, ok bool) {
 - [ ] **Step 4: Verificar**
 
 Run: `go test -race -count=1 ./internal/adapters/ai/openai/ -run 'TestProvider_Complete_(UpstreamError|CustomUpstreamDiagnostic)' -v`
-Expected: PASS — inclui `NeverReflectsToken` atualizado, escape JSON, fallback JSON malformado, multibyte, limite de 4096 bytes, falha de leitura preservando status e `errors.As` no diagnóstico.
+Expected: PASS — inclui `NeverReflectsToken` atualizado, escape JSON, fallback para JSON incompleto sem credencial, truncamento multibyte, fallback no teto de 4096 bytes, fallback sem publicar fragmento na falha de leitura (status preservado) e `errors.As` no diagnóstico.
 
 ---
 
-### Task 15: Service — `ValidateCustomHeadersInput`, inputs e create/update/config
+### Task 16: Service — `ValidateCustomHeadersInput`, inputs e create/update/config
 
-**Depends on:** [11, 5] — consome `entity.BotConfig.CustomHeaders` (Task 11) e o teste red da Task 5.
+**Depends on:** [12, 5, 10] — consome `entity.BotConfig.CustomHeaders` (Task 12), o teste red da Task 5 e `egress.IsTransportHeader` (Task 10).
 
 **Files:**
 - Modify: `internal/application/service/bot.go`
@@ -1914,8 +2018,8 @@ Expected: PASS — inclui `NeverReflectsToken` atualizado, escape JSON, fallback
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `entity.BotConfig.CustomHeaders` (Task 11), `errors.New(errors.ErrCodeBadRequest, ...)`, `strings`, `utf8` (já importados), teste red da Task 5.
-- Produces: constantes `maxCustomHeadersCount = 10`, `maxCustomHeaderNameLength = 64`, `maxCustomHeaderValueLength = 4096`; `ValidateCustomHeadersInput(headers map[string]string) error`; `CreateBotInput.CustomHeaders map[string]string`; `UpdateBotInput.CustomHeaders map[string]string` (nil preserva, não nil substitui); Create/Update/UpdateConfig validam e aplicam. Tasks 16 e 17 dependem destes nomes.
+- Consumes: `entity.BotConfig.CustomHeaders` (Task 12), `egress.IsTransportHeader` (Task 10), `errors.New(errors.ErrCodeBadRequest, ...)`, `strings`, `utf8` (já importados), teste red da Task 5.
+- Produces: constantes `maxCustomHeadersCount = 10`, `maxCustomHeaderNameLength = 64`, `maxCustomHeaderValueLength = 4096`; `ValidateCustomHeadersInput(headers map[string]string) error`; `CreateBotInput.CustomHeaders map[string]string`; `UpdateBotInput.CustomHeaders map[string]string` (nil preserva, não nil substitui); Create/Update/UpdateConfig validam e aplicam. Task 18 consome esses nomes; Task 17 altera o mesmo arquivo.
 
 - [ ] **Step 1: Inputs e create/update/config**
 
@@ -1981,8 +2085,8 @@ const (
 )
 
 // ValidateCustomHeadersInput validates additional HTTP headers for the custom
-// provider. A nil or empty map is valid and means no extra headers. Headers the
-// client always controls (Authorization, Content-Type) are rejected, names
+// provider. A nil or empty map is valid and means no extra headers. Headers
+// reserved by the client or transport are rejected, names
 // must be HTTP tokens of at most maxCustomHeaderNameLength characters and
 // values must be free of control bytes and at most maxCustomHeaderValueLength
 // characters (empty values are allowed).
@@ -1991,8 +2095,8 @@ func ValidateCustomHeadersInput(headers map[string]string) error {
 		return errors.New(errors.ErrCodeBadRequest, "custom_headers must contain at most 10 headers")
 	}
 	for name, value := range headers {
-		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Content-Type") {
-			return errors.New(errors.ErrCodeBadRequest, "custom_headers must not set Authorization or Content-Type")
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Content-Type") || egress.IsTransportHeader(name) {
+			return errors.New(errors.ErrCodeBadRequest, "custom_headers must not set "+strings.ToLower(name))
 		}
 		if name == "" || len(name) > maxCustomHeaderNameLength {
 			return errors.New(errors.ErrCodeBadRequest, "custom_headers header name must be a valid HTTP token of at most 64 characters")
@@ -2034,9 +2138,9 @@ Expected: PASS.
 
 > **Execution:** non-blocking — level 4 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 3 tasks, one subagent each, dispatched as they become available.
 
-### Task 16: Service — `TestBot` propaga e registra diagnóstico sanitizado custom
+### Task 17: Service — `TestBot` propaga e registra diagnóstico sanitizado custom
 
-**Depends on:** [15, 10, 6] — serializada após a Task 15 no mesmo arquivo `bot.go`; consome os testes red da Task 10 (service) e da Task 6 (handlers `POST /bots/:id/test`).
+**Depends on:** [16, 15, 11, 6] — serializada após a Task 16 no mesmo arquivo `bot.go`; consome o contrato de diagnóstico da Task 15 e os testes red da Task 11 (service) e da Task 6 (handlers `POST /bots/:id/test`).
 
 **Files:**
 - Modify: `internal/application/service/bot.go`
@@ -2048,7 +2152,7 @@ Run: `go test -race -count=1 ./internal/api/handlers/ -run TestBotHandler_Test_C
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: erro provider que implementa `interface{ SanitizedUpstreamDiagnostic() string }` (Task 14), `logger`/`zap` (existentes), testes das Tasks 10 e 6.
+- Consumes: erro provider que implementa `interface{ SanitizedUpstreamDiagnostic() string }` (Task 15), `logger`/`zap` (existentes), testes das Tasks 11 e 6.
 - Produces: `TestBot` detecta o diagnóstico via `stderrors.As`, chama `logger.Error("custom AI provider request failed", zap.String("bot_id", bot.ID), zap.String("diagnostic", diagnostic))` e retorna `errors.Wrap(err, errors.ErrCodeInternal, "AI generation failed: "+diagnostic)`; demais erros mantêm `AI generation failed`. `RespondError` inalterado.
 
 - [ ] **Step 1: Imports**
@@ -2104,9 +2208,9 @@ Expected: PASS.
 
 ---
 
-### Task 17: Handlers — payloads, create/update/config, descoberta com headers e godoc
+### Task 18: Handlers — payloads, create/update/config, descoberta com headers e godoc
 
-**Depends on:** [11, 15, 7, 8] — consome `entity.BotConfig.CustomHeaders` (Task 11), `service.ValidateCustomHeadersInput` e campos `CustomHeaders` de `CreateBotInput`/`UpdateBotInput` (Task 15), e os testes red das Tasks 7 e 8.
+**Depends on:** [12, 16, 7, 8] — consome `entity.BotConfig.CustomHeaders` (Task 12), `service.ValidateCustomHeadersInput` e campos `CustomHeaders` de `CreateBotInput`/`UpdateBotInput` (Task 16), `egress.SetCustomHeaders` (Task 10, já ordenada via Task 16) e os testes red das Tasks 7 e 8.
 
 **Files:**
 - Modify: `internal/api/handlers/bot.go`
@@ -2116,8 +2220,8 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `service.ValidateCustomHeadersInput`, `CreateBotInput.CustomHeaders`, `UpdateBotInput.CustomHeaders` (Task 15), `entity.BotConfig.CustomHeaders` (Task 11), `egress` (existente), testes das Tasks 7 e 8.
-- Produces: `CreateBotRequest`/`UpdateBotRequest`/`UpdateBotConfigRequest` com `CustomHeaders map[string]string json:"custom_headers"`; `CustomModelsRequest.CustomHeaders map[string]string json:"custom_headers"`; resolução de headers na descoberta; `fetchCustomModels(ctx, policy, baseURL, apiKey, headers map[string]string)`; godoc atualizado de Create/Update/UpdateConfig/CustomModels.
+- Consumes: `service.ValidateCustomHeadersInput`, `CreateBotInput.CustomHeaders`, `UpdateBotInput.CustomHeaders` (Task 16), `entity.BotConfig.CustomHeaders` (Task 12), `egress.SetCustomHeaders` (Task 10, via Task 16), testes das Tasks 7 e 8.
+- Produces: `CreateBotRequest`/`UpdateBotRequest`/`UpdateBotConfigRequest` com `CustomHeaders map[string]string json:"custom_headers"`; `CustomModelsRequest.CustomHeaders map[string]string json:"custom_headers"`; resolução de headers na descoberta; `fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKey string, headers map[string]string) ([]customModel, error)`; godoc atualizado de Create/Update/UpdateConfig/CustomModels.
 
 - [ ] **Step 1: Structs de request**
 
@@ -2303,9 +2407,7 @@ por:
 
 ```go
 	// Custom headers first so the fixed Authorization header wins a collision.
-	for name, value := range headers {
-		req.Header.Set(name, value)
-	}
+	egress.SetCustomHeaders(req.Header, headers)
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
@@ -2318,9 +2420,9 @@ Expected: PASS.
 
 ---
 
-### Task 18: Server — `buildCustomAIProvider` repassa `CustomHeaders`
+### Task 19: Server — `buildCustomAIProvider` repassa `CustomHeaders`
 
-**Depends on:** [11, 13, 9] — consome `entity.BotConfig.CustomHeaders` (Task 11), `ProviderConfig.CustomHeaders` (Task 13) e o teste red da Task 9.
+**Depends on:** [12, 14, 9] — consome `entity.BotConfig.CustomHeaders` (Task 12), `ProviderConfig.CustomHeaders` (Task 14) e o teste red da Task 9.
 
 **Files:**
 - Modify: `cmd/server/main.go`
@@ -2330,7 +2432,7 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: `entity.BotConfig.CustomHeaders` (Task 11), `openai.ProviderConfig.CustomHeaders` (Task 13), teste red da Task 9.
+- Consumes: `entity.BotConfig.CustomHeaders` (Task 12), `openai.ProviderConfig.CustomHeaders` (Task 14), teste red da Task 9.
 - Produces: `buildCustomAIProvider` passa `CustomHeaders: bot.Config.CustomHeaders`.
 
 - [ ] **Step 1: Repassar o mapa**
@@ -2369,14 +2471,18 @@ Expected: PASS.
 
 ---
 
-## Verificação global (controller — após TODAS as tasks 1–18 aprovadas e commitadas)
+## Verificação global (controller — após TODAS as tasks 1–19 commitadas e aprovadas)
 
-O checkpoint global só começa quando **todas** as tasks do grafo estiverem aprovadas e commitadas (a Task 18 não depende das Tasks 16, 17, 14 ou 13, então a conclusão de um ramo não libera o fechamento).
+O checkpoint global só começa quando **todas** as tasks do grafo estiverem commitadas e aprovadas. Ramos terminais: Task 17 (consome a Task 15 e sucede a Task 16), Task 18 (consome a Task 16) e Task 19 (consome a Task 14). Concluir qualquer um deles não libera sozinho o fechamento.
+
+- [ ] **Step 0: Registrar o snapshot do conjunto**
+
+Run (raiz do repo): `git status --porcelain` (esperado vazio) e `git rev-parse HEAD` (registrar o SHA). Rode o checkpoint no checkout limpo desse SHA e submeta o mesmo SHA à revisão do conjunto depois dos checks obrigatórios. Se houver novo commit, revalide no novo SHA.
 
 - [ ] **Step 1: Testes dos pacotes afetados com race**
 
-Run (raiz do repo): `go test -race -count=1 ./internal/domain/entity/ ./internal/application/service/ ./internal/adapters/ai/openai/ ./internal/api/handlers/ ./cmd/server/`
-Expected: PASS em todos os 5 pacotes.
+Run (raiz do repo): `go test -race -count=1 ./internal/egress/ ./internal/domain/entity/ ./internal/application/service/ ./internal/adapters/ai/openai/ ./internal/api/handlers/ ./cmd/server/`
+Expected: PASS em todos os 6 pacotes.
 
 - [ ] **Step 2: Vet, lint e build**
 
@@ -2392,7 +2498,7 @@ Expected: PASS.
 - [ ] **Step 3: Escopo**
 
 Run (raiz do repo): `git diff --stat main...HEAD`
-Expected: somente os arquivos do plano (`internal/domain/entity/bot.go`, `internal/domain/entity/bot_test.go`, `internal/application/service/bot.go`, `internal/application/service/bot_test.go`, `internal/adapters/ai/openai/client.go`, `internal/adapters/ai/openai/provider.go`, `internal/adapters/ai/openai/client_test.go`, `internal/adapters/ai/openai/provider_test.go`, `internal/adapters/ai/openai/custom_provider_test.go`, `internal/api/handlers/bot.go`, `internal/api/handlers/bot_test.go`, `internal/api/handlers/bot_custom_config_test.go`, `internal/api/handlers/bot_custom_models_test.go`, `cmd/server/main.go`, `cmd/server/custom_provider_test.go`) e docs do plano/spec; nenhum arquivo em `web/admin/`, nenhuma migration, nenhum `go.mod`/`go.sum`.
+Expected: somente os arquivos em **File Structure** e docs do plano/spec; nenhum arquivo em `web/admin/`, nenhuma migration, nenhum `go.mod`/`go.sum`.
 
 - [ ] **Step 4 (opcional, manual): cenário da issue**
 
