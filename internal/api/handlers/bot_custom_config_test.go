@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -328,4 +329,130 @@ func TestBotHandler_Update_LegacyAliasKeyTreatedAsUnknownField(t *testing.T) {
 			})
 		}
 	}
+}
+
+func seedCustomBotHeadersJSON(t *testing.T, repo *preservingBotRepository, headers map[string]string) {
+	t.Helper()
+	payload := map[string]any{
+		"id": "bot-1", "tenant_id": "tenant-1", "name": "Custom Bot", "type": "ai",
+		"provider": "custom", "model": "modelo-1", "status": "inactive",
+		"config": map[string]any{
+			"system_prompt": "", "custom_base_url": "https://api.exemplo.com/v1",
+			"custom_api_key": "sk-stored", "custom_headers": headers,
+		},
+	}
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	var bot entity.Bot
+	require.NoError(t, json.Unmarshal(raw, &bot))
+	repo.Bots["bot-1"] = &bot
+}
+
+func storedBotConfigHeaders(t *testing.T, bot *entity.Bot) any {
+	t.Helper()
+	raw, err := json.Marshal(bot)
+	require.NoError(t, err)
+	var decoded struct {
+		Config map[string]any `json:"config"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	return decoded.Config["custom_headers"]
+}
+
+func newSeededCustomHeadersHandler(t *testing.T) (*BotHandler, *preservingBotRepository) {
+	t.Helper()
+	handler, repo := setupPreservingBotHandler(t)
+	seedCustomBotHeadersJSON(t, repo, map[string]string{"x-opencode-session": "sess-saved"})
+	return handler, repo
+}
+
+func TestBotHandler_CustomHeaders_CreateAndUpdate(t *testing.T) {
+	t.Run("create stores and returns headers in clear", func(t *testing.T) {
+		handler, repo := setupPreservingBotHandler(t)
+		body := map[string]any{
+			"name": "Custom Bot", "type": string(entity.BotTypeAI), "provider": string(entity.AIProviderCustom),
+			"model": "modelo-1", "custom_base_url": "https://api.exemplo.com/v1",
+			"custom_headers": map[string]string{"x-opencode-session": "sess-created"},
+		}
+		w, c := newTestContext(http.MethodPost, "/bots", body)
+		c.Set("tenant_id", "tenant-1")
+		handler.Create(c)
+		require.Equal(t, http.StatusCreated, w.Code)
+		var stored *entity.Bot
+		for _, b := range repo.Bots {
+			stored = b
+		}
+		require.NotNil(t, stored)
+		assert.Equal(t, map[string]any{"x-opencode-session": "sess-created"}, storedBotConfigHeaders(t, stored))
+		assert.Contains(t, w.Body.String(), "sess-created")
+	})
+
+	t.Run("create rejects invalid headers", func(t *testing.T) {
+		handler, repo := setupPreservingBotHandler(t)
+		body := map[string]any{
+			"name": "Custom Bot", "type": string(entity.BotTypeAI), "provider": string(entity.AIProviderCustom),
+			"model": "modelo-1", "custom_base_url": "https://api.exemplo.com/v1",
+			"custom_headers": map[string]string{"hOsT": "elsewhere.example"},
+		}
+		w, c := newTestContext(http.MethodPost, "/bots", body)
+		c.Set("tenant_id", "tenant-1")
+		handler.Create(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set host")
+		assert.Empty(t, repo.Bots)
+	})
+
+	t.Run("update preserves absent key and explicit null", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body map[string]any
+		}{
+			{name: "absent key", body: map[string]any{"name": "Renamed"}},
+			{name: "explicit null", body: map[string]any{"custom_headers": nil}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handler, repo := newSeededCustomHeadersHandler(t)
+				w, c := newTestContext(http.MethodPut, "/bots/bot-1", tc.body)
+				c.Set("tenant_id", "tenant-1")
+				c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+				handler.Update(c)
+				require.Equal(t, http.StatusOK, w.Code)
+				assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+			})
+		}
+	})
+
+	t.Run("update replaces with map and clears with empty map", func(t *testing.T) {
+		handler, repo := newSeededCustomHeadersHandler(t)
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1", map[string]any{
+			"custom_headers": map[string]string{"x-other": "value-2"},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.Update(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, map[string]any{"x-other": "value-2"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+
+		w, c = newTestContext(http.MethodPut, "/bots/bot-1", map[string]any{
+			"custom_headers": map[string]string{},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.Update(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Nil(t, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+	})
+
+	t.Run("update rejects invalid headers without changing stored map", func(t *testing.T) {
+		handler, repo := newSeededCustomHeadersHandler(t)
+		w, c := newTestContext(http.MethodPut, "/bots/bot-1", map[string]any{
+			"custom_headers": map[string]string{"TRANSFER-Encoding": "chunked"},
+		})
+		c.Set("tenant_id", "tenant-1")
+		c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+		handler.Update(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "custom_headers must not set transfer-encoding")
+		assert.Equal(t, map[string]any{"x-opencode-session": "sess-saved"}, storedBotConfigHeaders(t, repo.Bots["bot-1"]))
+	})
 }
