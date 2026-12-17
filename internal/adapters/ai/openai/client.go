@@ -29,6 +29,7 @@ type Client struct {
 	orgID          string
 	rateLimiter    *rate.Limiter
 	customEndpoint bool
+	customHeaders  map[string]string
 	mu             sync.RWMutex
 }
 
@@ -42,6 +43,7 @@ type ClientConfig struct {
 	RateLimit           int // requests per minute
 	CustomEndpoint      bool
 	AllowLocalEndpoints bool
+	CustomHeaders       map[string]string
 }
 
 // NewClient creates a new OpenAI client
@@ -76,6 +78,7 @@ func NewClient(config *ClientConfig) *Client {
 		orgID:          config.OrgID,
 		rateLimiter:    rate.NewLimiter(rate.Every(time.Minute/time.Duration(rateLimit)), 1),
 		customEndpoint: config.CustomEndpoint,
+		customHeaders:  config.CustomHeaders,
 	}
 }
 
@@ -384,11 +387,18 @@ func checkCustomResponse(respBody []byte, apiKey string) error {
 	}
 }
 
-// setHeaders sets the required headers for API requests
+// setHeaders sets the required headers for API requests. Custom headers (only
+// populated for custom endpoints) go first so the fixed client headers always
+// win a collision.
 func (c *Client) setHeaders(req *http.Request) {
+	egress.SetCustomHeaders(req.Header, c.customHeaders)
 	req.Header.Set("Content-Type", "application/json")
 	if !c.customEndpoint || c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	} else {
+		// A tokenless custom endpoint never sends Authorization, even if a
+		// caller tried to supply one as a custom header.
+		req.Header.Del("Authorization")
 	}
 	if c.orgID != "" {
 		req.Header.Set("OpenAI-Organization", c.orgID)
