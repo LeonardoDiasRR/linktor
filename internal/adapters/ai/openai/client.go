@@ -319,7 +319,10 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return &CustomAPIError{StatusCode: resp.StatusCode, Body: c.customErrorBody(resp.Body)}
+		return &CustomAPIError{
+			StatusCode: resp.StatusCode,
+			Body:       c.customErrorBody(resp.Header.Get("Content-Type"), resp.Body),
+		}
 	}
 	respBody, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
 	if err != nil {
@@ -336,9 +339,9 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	return nil
 }
 
-// customErrorBody discards an uncertain read or incomplete JSON before
+// customErrorBody discards an uncertain read or unverifiable JSON before
 // publishing the body: redacting a full credential cannot hide a fragment.
-func (c *Client) customErrorBody(r io.Reader) string {
+func (c *Client) customErrorBody(contentType string, r io.Reader) string {
 	data, err := io.ReadAll(io.LimitReader(r, maxCustomErrorBodyBytes))
 	// At the cap, LimitReader cannot tell whether the upstream body ended.
 	if err != nil || len(data) == maxCustomErrorBodyBytes {
@@ -348,7 +351,7 @@ func (c *Client) customErrorBody(r io.Reader) string {
 	if c.apiKey != "" {
 		msg = strings.ReplaceAll(msg, c.apiKey, redactedCredential)
 	}
-	found, ok := scanJSONStringsForCredential(msg, c.apiKey)
+	found, ok := scanJSONStringsForCredential(msg, c.apiKey, isJSONMediaType(contentType))
 	if !ok || found {
 		return redactedCredential
 	}
@@ -358,16 +361,30 @@ func (c *Client) customErrorBody(r io.Reader) string {
 	return msg
 }
 
-// scanJSONStringsForCredential decodes every JSON string value in msg and
-// reports whether any of them contains apiKey after unescaping. ok is false
-// when msg looks like JSON but cannot be decoded completely (malformed or
-// truncated), so the caller can fall back to a fixed placeholder.
-func scanJSONStringsForCredential(msg, apiKey string) (found, ok bool) {
+// isJSONMediaType reports whether contentType declares a JSON media type
+// (a */json type or a structured +json suffix), ignoring parameters.
+func isJSONMediaType(contentType string) bool {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	return strings.HasSuffix(mediaType, "/json") || strings.HasSuffix(mediaType, "+json")
+}
+
+// scanJSONStringsForCredential decodes every JSON string token in msg (object
+// keys included) and reports whether any of them contains apiKey after
+// unescaping. A body is treated as JSON when the response declares a JSON
+// media type or when, after trimming spaces and an optional UTF-8 BOM, its
+// first byte starts a JSON object, array or string; ok is false when such a
+// body is not a complete JSON document (malformed, truncated or carrying a
+// BOM), so the caller falls back to a fixed placeholder.
+func scanJSONStringsForCredential(msg, apiKey string, jsonDeclared bool) (found, ok bool) {
 	trimmed := strings.TrimSpace(msg)
-	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[' && trimmed[0] != '"') {
+	trimmed = strings.TrimPrefix(trimmed, "\xef\xbb\xbf")
+	trimmed = strings.TrimSpace(trimmed)
+	looksJSON := trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"')
+	if !jsonDeclared && !looksJSON {
 		return false, true
 	}
-	// Token may end with EOF even with unclosed objects or arrays.
+	// Token may end with EOF even with unclosed objects or arrays; a BOM is
+	// rejected here even when the media type declares JSON.
 	if !json.Valid([]byte(msg)) {
 		return false, false
 	}
