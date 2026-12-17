@@ -587,3 +587,81 @@ func TestBotHandler_CustomModels_BotIDDoesNotRevalidateLegacyShortToken(t *testi
 	require.Len(t, models, 1)
 	assert.Equal(t, "modelo-1", models[0].ID)
 }
+
+func seedDiscoveryBotJSON(t *testing.T, repo *mockBotRepository, baseURL, apiKey string, headers map[string]string) {
+	t.Helper()
+	payload := map[string]any{
+		"id": "bot-1", "tenant_id": "tenant-1", "provider": "custom",
+		"config": map[string]any{
+			"custom_base_url": baseURL,
+			"custom_api_key":  apiKey,
+			"custom_headers":  headers,
+		},
+	}
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	var bot entity.Bot
+	require.NoError(t, json.Unmarshal(raw, &bot))
+	repo.Bots["bot-1"] = &bot
+}
+
+func newDiscoveryCaptureServer(t *testing.T) (*httptest.Server, chan http.Header) {
+	t.Helper()
+	headersCh := make(chan http.Header, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headersCh <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, headersCh
+}
+
+func TestBotHandler_CustomModels_SendsExplicitCustomHeaders(t *testing.T) {
+	srv, headersCh := newDiscoveryCaptureServer(t)
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+		"base_url": srv.URL,
+		"api_key":  "sk-test-key",
+		"custom_headers": map[string]string{
+			"X-Opencode-Session": "sess-uppercase",
+			"x-opencode-session": "sess-explicit",
+		},
+	})
+	c.Set("tenant_id", "tenant-1")
+	handler.CustomModels(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	got := <-headersCh
+	assert.Equal(t, []string{"sess-explicit"}, got.Values("x-opencode-session"))
+}
+
+func TestBotHandler_CustomModels_RejectsInvalidCustomHeaders(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer srv.Close()
+
+	for name, want := range map[string]string{
+		"Authorization":  "authorization",
+		"cOnTeNt-LeNgTh": "content-length",
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler, _ := setupCustomModelsTest(t)
+			before := hits.Load()
+			w, c := newTestContext(http.MethodPost, "/ai/custom-models", map[string]any{
+				"base_url":       srv.URL,
+				"custom_headers": map[string]string{name: "1"},
+			})
+			c.Set("tenant_id", "tenant-1")
+			handler.CustomModels(c)
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), "custom_headers must not set "+want)
+			assert.Equal(t, before, hits.Load())
+		})
+	}
+}
