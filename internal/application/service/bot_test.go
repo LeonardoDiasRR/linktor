@@ -1844,3 +1844,75 @@ func TestBotService_CustomHeaders_CreateUpdateAndUpdateConfig(t *testing.T) {
 		assertConfigHeaders(t, botRepo.Bots["bot-1"], nil)
 	})
 }
+
+type customDiagnosticError struct {
+	diagnostic string
+}
+
+func (e *customDiagnosticError) Error() string                       { return e.diagnostic }
+func (e *customDiagnosticError) SanitizedUpstreamDiagnostic() string { return e.diagnostic }
+
+type testBotErrorProvider struct {
+	err error
+}
+
+func (p *testBotErrorProvider) Name() entity.AIProviderType { return entity.AIProviderCustom }
+func (p *testBotErrorProvider) Models() []string            { return nil }
+func (p *testBotErrorProvider) DefaultModel() string        { return "" }
+func (p *testBotErrorProvider) Complete(context.Context, *CompletionRequest) (*CompletionResponse, error) {
+	return nil, p.err
+}
+func (p *testBotErrorProvider) Embed(context.Context, *EmbeddingRequest) (*EmbeddingResponse, error) {
+	return nil, nil
+}
+func (p *testBotErrorProvider) ClassifyIntent(context.Context, *IntentClassificationRequest) (*entity.IntentResult, error) {
+	return nil, nil
+}
+func (p *testBotErrorProvider) AnalyzeSentiment(context.Context, *SentimentAnalysisRequest) (*entity.SentimentResult, error) {
+	return nil, nil
+}
+func (p *testBotErrorProvider) IsAvailable() bool { return true }
+
+func TestBotService_TestBot_CustomUpstreamDiagnostic(t *testing.T) {
+	ctx := context.Background()
+	newSvc := func(t *testing.T, providerErr error) *BotServiceImpl {
+		t.Helper()
+		botRepo := NewMockBotRepository()
+		bot := entity.NewBot("tenant-1", "Custom Bot", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
+		bot.ID = "bot-1"
+		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
+		botRepo.Bots["bot-1"] = bot
+		factory := NewAIProviderFactory()
+		svc := newTestBotService(botRepo, nil, factory)
+		SetCustomProviderBuilder(func(*entity.Bot) AIProvider {
+			return &testBotErrorProvider{err: providerErr}
+		})
+		t.Cleanup(func() { SetCustomProviderBuilder(nil) })
+		return svc
+	}
+
+	t.Run("propagates sanitized custom upstream diagnostic", func(t *testing.T) {
+		diagnostic := `API error (400): {"type":"error","error":{"type":"MissingSessionID"}}`
+		svc := newSvc(t, &customDiagnosticError{diagnostic: diagnostic})
+		_, err := svc.TestBot(ctx, "bot-1", "hi")
+		appErr := apperrors.GetAppError(err)
+		if appErr == nil {
+			t.Fatalf("expected AppError, got %v", err)
+		}
+		if appErr.Message != "AI generation failed: "+diagnostic {
+			t.Fatalf("expected diagnostic in message, got %q", appErr.Message)
+		}
+	})
+
+	t.Run("keeps generic errors hidden", func(t *testing.T) {
+		svc := newSvc(t, fmt.Errorf("internal secret detail"))
+		_, err := svc.TestBot(ctx, "bot-1", "hi")
+		appErr := apperrors.GetAppError(err)
+		if appErr == nil {
+			t.Fatalf("expected AppError, got %v", err)
+		}
+		if appErr.Message != "AI generation failed" {
+			t.Fatalf("generic errors must stay hidden, got %q", appErr.Message)
+		}
+	})
+}
