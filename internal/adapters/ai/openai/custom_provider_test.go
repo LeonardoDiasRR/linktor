@@ -301,3 +301,75 @@ func TestProvider_Complete_CustomUpstreamDiagnostic(t *testing.T) {
 	require.True(t, errors.As(err, &upstream))
 	assert.Equal(t, `API error (400): {"error":{"type":"MissingSessionID"}}`, upstream.SanitizedUpstreamDiagnostic())
 }
+
+func TestCustomErrorBodyMediaTypeDeclaredJSONBOMIsRedacted(t *testing.T) {
+	const secret = "sk-bom-secret"
+	escaped := `\u0073` + secret[1:]
+	body := "\xef\xbb\xbf" + `{"error":{"message":"bad key ` + escaped + `"}}`
+
+	for _, contentType := range []string{
+		"application/json",
+		"application/json; charset=utf-8",
+		"application/problem+json",
+	} {
+		t.Run(contentType, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", contentType)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+
+			p := NewProvider(&ProviderConfig{
+				APIKey: secret, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+			})
+			_, err := p.Complete(context.Background(), &service.CompletionRequest{
+				Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+			})
+			require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
+			assert.NotContains(t, err.Error(), secret)
+			assert.NotContains(t, err.Error(), escaped)
+		})
+	}
+}
+
+func TestCustomErrorBodyMediaTypeDeclaredJSONUnparseableIsRedacted(t *testing.T) {
+	const secret = "sk-plain-secret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("gateway unavailable"))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: secret, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
+	assert.NotContains(t, err.Error(), "gateway unavailable")
+}
+
+func TestCustomErrorBodyMediaTypeUndeclaredTextPlainWithBOMIsRedacted(t *testing.T) {
+	const secret = "sk-bom-plain-secret"
+	escaped := `\u0073` + secret[1:]
+	body := "\xef\xbb\xbf" + `{"error":{"message":"bad key ` + escaped + `"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(&ProviderConfig{
+		APIKey: secret, BaseURL: srv.URL, CustomEndpoint: true, AllowLocalEndpoints: true,
+	})
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{
+		Model: "modelo-1", Messages: []service.Message{{Role: "user", Content: "hi"}},
+	})
+	require.EqualError(t, err, "OpenAI completion failed: API error (401): [redacted]")
+	assert.NotContains(t, err.Error(), secret)
+	assert.NotContains(t, err.Error(), escaped)
+}
