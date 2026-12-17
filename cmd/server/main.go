@@ -2341,5 +2341,6 @@ func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AI
 		BaseURL:             bot.Config.CustomBaseURL,
 		CustomEndpoint:      true,
 		AllowLocalEndpoints: allowLocalEndpoints,
+		CustomHeaders:       bot.Config.CustomHeaders,
 	})
 }
