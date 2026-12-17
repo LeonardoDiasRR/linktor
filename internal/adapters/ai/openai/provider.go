@@ -29,6 +29,7 @@ type ProviderConfig struct {
 	RateLimit           int
 	CustomEndpoint      bool
 	AllowLocalEndpoints bool
+	CustomHeaders       map[string]string
 }
 
 // NewProvider creates a new OpenAI provider
@@ -41,6 +42,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 		RateLimit:           config.RateLimit,
 		CustomEndpoint:      config.CustomEndpoint,
 		AllowLocalEndpoints: config.AllowLocalEndpoints,
+		CustomHeaders:       config.CustomHeaders,
 	}
 
 	defaultModel := config.DefaultModel
