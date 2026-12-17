@@ -100,6 +100,10 @@ type BotConfig struct {
 	// encryptor is configured) and redacted from API responses by Bot.MarshalJSON.
 	CustomBaseURL string `json:"custom_base_url,omitempty"`
 	CustomAPIKey  string `json:"custom_api_key,omitempty"`
+	// CustomHeaders are extra HTTP headers sent on custom-provider requests
+	// (e.g. x-opencode-session). Stored and returned in clear text by design;
+	// they only take effect at runtime when provider is "custom".
+	CustomHeaders map[string]string `json:"custom_headers,omitempty"`
 	// ClearCustomAPIKey is a write-only instruction for BotRepository.Update:
 	// when true the stored custom_api_key is removed instead of preserved.
 	// It is never serialized.
