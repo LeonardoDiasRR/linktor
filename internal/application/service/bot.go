@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	stderrors "errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +12,8 @@ import (
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/pkg/errors"
+	"github.com/msgfy/linktor/pkg/logger"
+	"go.uber.org/zap"
 )
 
 // CreateBotInput represents input for creating a bot
@@ -726,6 +729,16 @@ func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*B
 		Temperature: bot.Config.Temperature,
 	})
 	if err != nil {
+		// Only the custom provider's sanitized upstream diagnostic (credential
+		// redacted, truncated) is logged and surfaced in the bot test response.
+		// Generic provider errors keep the generic message so internal details
+		// are not exposed.
+		var upstream interface{ SanitizedUpstreamDiagnostic() string }
+		if stderrors.As(err, &upstream) {
+			diagnostic := upstream.SanitizedUpstreamDiagnostic()
+			logger.Error("custom AI provider request failed", zap.String("bot_id", bot.ID), zap.String("diagnostic", diagnostic))
+			return nil, errors.Wrap(err, errors.ErrCodeInternal, "AI generation failed: "+diagnostic)
+		}
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "AI generation failed")
 	}
 
