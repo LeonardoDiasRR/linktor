@@ -30,8 +30,16 @@ expor a projeção HTTP assinada. É o orquestrador da inferência multimodal.
 - **T33:** `http_output.go` — `HTTPOutput` (cópia assinada).
 - **T34/T35:** teste do contrato HTTP de `POST /ai/generate` + projeção `HTTPOutput` no handler.
 
+**Extensão de escopo autorizada (2026-12-19):** `internal/infrastructure/database/message_repo.go`
+e `internal/infrastructure/database/message_link_test.go` (Tasks 48–49 do plano), exclusivamente
+para `FindMessageConversationID` — a consulta de vínculo antes do `FindByID` exigida pela revisão
+r3c do plano (achado: `FindByID` carrega anexos antes da verificação de vínculo). A interface
+`repository.MessageRepository` permanece intocada; `cmd/server` (V7), adapter (V6), `bot.go` (V1)
+e `ai_provider.go` continuam fora do escopo.
+
 **Fora:** o adapter (V6), o wiring `cmd/server` (V7), o caminho legado (V1). Esta fatia toca
-`internal/application/usecase/*` e o handler `internal/api/handlers/ai.go`.
+`internal/application/usecase/*`, o handler `internal/api/handlers/ai.go` e os dois arquivos
+`database` autorizados acima.
 
 ## Dependências
 
