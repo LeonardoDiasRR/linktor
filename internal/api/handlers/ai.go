@@ -334,13 +334,53 @@ func (h *AIHandler) GenerateResponse(c *gin.Context) {
 		Content:        req.Content,
 	}
 
-	response, err := h.generateResponseUC.Execute(ctx, input)
-	if err != nil {
-		RespondError(c, err)
+	releasePending, ok := acquireAIGeneratePending()
+	if !ok {
+		RespondError(c, errors.New(errors.ErrCodeRateLimited, "AI generation is busy"))
 		return
 	}
-
-	RespondSuccess(c, h.generateResponseUC.HTTPOutput(response))
+	type generated struct {
+		output *usecase.GenerateAIResponseOutput
+		err    error
+	}
+	done := make(chan generated, 1)
+	go func() {
+		var res generated
+		completed := false
+		defer func() {
+			if !completed {
+				// Gin recovery cannot catch a panic in this goroutine.
+				_ = recover()
+				res = generated{err: errors.New(errors.ErrCodeInternal, "An unexpected error occurred")}
+			}
+			releasePending()
+			done <- res
+		}()
+		res.output, res.err = h.generateResponseUC.Execute(ctx, input)
+		completed = true
+	}()
+	respond := func(res generated) {
+		if res.err != nil {
+			RespondError(c, res.err)
+			return
+		}
+		RespondSuccess(c, h.generateResponseUC.HTTPOutput(res.output))
+	}
+	select {
+	case res := <-done:
+		respond(res)
+	case <-ctx.Done():
+		// Native provider credential resolution uses context.Background()
+		// (ai_provider.go), so an in-flight Execute may outlive the HTTP cap:
+		// answer within the WriteTimeout margin and let the canceled call
+		// finish in the background (buffered channel, result discarded).
+		select {
+		case res := <-done:
+			respond(res)
+		default:
+			respondTimeout()
+		}
+	}
 }
 
 // AnalyzeMessage analyzes a message for intent and sentiment
