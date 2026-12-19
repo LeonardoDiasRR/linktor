@@ -485,7 +485,11 @@ test.describe('Bots — custom provider', () => {
       })
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
-      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
+      await expect.poll(() => caps.botPuts).toEqual([{
+        original_custom_base_url: savedBaseUrl,
+        original_custom_api_style: '',
+        custom_api_key_revision: 0,
+      }])
       expect(caps.botPuts[0]).not.toHaveProperty('custom_api_key')
       expect(caps.configPuts).toHaveLength(0)
     })
@@ -605,6 +609,85 @@ test.describe('Bots — custom provider', () => {
       expect(caps.configPuts).toHaveLength(0)
     })
 
+    test('a refetch switching the stored style after a preserve-token probe still 409s with the unchanged revision', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const initial = customBot('https://api.exemplo.com/v1', 'chat_completions')
+      initial.config.custom_api_key_revision = 1
+      const concurrent = customBot('https://api.exemplo.com/v1', 'responses')
+      concurrent.name = 'Bot Custom Atualizado'
+      concurrent.config.custom_api_key_revision = 1
+      let refetched = false
+      let reads = 0
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
+      await page.route('**/api/v1/bots/bot-1', async (route) => {
+        if (route.request().method() === 'GET') {
+          reads += 1
+          await fulfillJson(route, { success: true, data: refetched ? concurrent : initial })
+          return
+        }
+        if (route.request().method() !== 'PUT') {
+          await route.fallback()
+          return
+        }
+        const body = JSON.parse(route.request().postData() ?? '{}') as Body
+        caps.botPuts.push(body)
+        // Backend guard arms only on echoed snapshots; the credential revision
+        // is unchanged (1 on both rows), so only the endpoint snapshots 409.
+        const storedUrl = refetched ? concurrent.config.custom_base_url : initial.config.custom_base_url
+        const storedStyle = refetched ? concurrent.config.custom_api_style : initial.config.custom_api_style
+        if (
+          (body.original_custom_base_url !== undefined && body.original_custom_base_url !== storedUrl) ||
+          (body.original_custom_api_style !== undefined && body.original_custom_api_style !== storedStyle)
+        ) {
+          await fulfillJson(route, {
+            success: false,
+            error: { code: '409', message: 'bot or custom endpoint changed; reload before saving' },
+          }, 409)
+          return
+        }
+        await fulfillJson(route, { success: true, data: refetched ? concurrent : initial })
+      })
+      await page.clock.install()
+      await openBotDetail(page)
+
+      // Explicit Chat Completions draft restored to the saved style, probed
+      // with the stored credential (preserve-token path, no endpoint edit).
+      await page.getByText('Responses', { exact: true }).click()
+      await page.getByText('Chat Completions', { exact: true }).click()
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await validateButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      // Another session switches the bot to Responses without touching the
+      // credential; a focus refetch brings that row in.
+      refetched = true
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('visibilitychange'))
+      })
+      await expect.poll(() => reads, { timeout: 5000 }).toBeGreaterThan(1)
+      await expect(page.getByRole('heading', { level: 1, name: 'Bot Custom Atualizado' })).toBeVisible()
+      await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      await saveChangesButton(page).click()
+      await expect(page.getByText('bot or custom endpoint changed; reload before saving').first()).toBeVisible()
+      expect(caps.botPuts).toEqual([{
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: 'chat_completions',
+        custom_api_key_revision: 1,
+      }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
     test('reconverts an existing custom bot after switching provider away and back, requiring validation', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
@@ -635,7 +718,11 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
+      await expect.poll(() => caps.botPuts).toEqual([{
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: 'responses',
+        custom_api_key_revision: 0,
+      }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -687,7 +774,11 @@ test.describe('Bots — custom provider', () => {
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
+      await expect.poll(() => caps.botPuts).toEqual([{
+        original_custom_base_url: 'https://api.exemplo.com/v1/',
+        original_custom_api_style: '',
+        custom_api_key_revision: 0,
+      }])
       expect(caps.configPuts).toHaveLength(0)
     })
 

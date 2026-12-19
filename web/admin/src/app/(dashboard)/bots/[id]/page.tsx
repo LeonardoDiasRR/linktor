@@ -588,10 +588,12 @@ export default function BotDetailPage() {
       const styleEdited = bot.provider !== 'custom' || activeCustomApiStyle !== baselineStyle
       if (urlEdited) botPayload.custom_base_url = baseUrl
       if (styleEdited) botPayload.custom_api_style = activeCustomApiStyle
-      // Bind endpoint edits and credential changes to the raw snapshots the
-      // probe was bound to, so a concurrent URL/style change is rejected with
-      // 409 instead of pairing the write with unprobed settings.
-      if (urlEdited || styleEdited || customToken || customTokenless) {
+      // Bind the write to the raw snapshots the probe was bound to whenever
+      // Save relies on a successful probe — including the preserve-token path
+      // where the draft matches its settings — so a concurrent URL/style
+      // change is rejected with 409 instead of pairing the write with unprobed
+      // settings.
+      if (urlEdited || styleEdited || customToken || customTokenless || probeSnapshots) {
         botPayload.original_custom_base_url = saveBaseline.baseUrlRaw
         botPayload.original_custom_api_style = saveBaseline.apiStyleRaw
       }
