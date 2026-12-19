@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	mediafetch "github.com/msgfy/linktor/internal/media"
 	"github.com/msgfy/linktor/internal/outbound"
 )
 
@@ -104,8 +105,12 @@ func buildOutboundEmail(ctx context.Context, msg *outbound.Message) *OutboundEma
 		if m.URL == "" {
 			return
 		}
-		data, name, err := outbound.FetchMedia(ctx, m.URL, m.Filename)
+		data, name, err := mediafetch.FetchMedia(ctx, m.URL, m.Filename)
 		if err == nil && len(data) > 0 {
+			name = mediafetch.SafeFilename(name)
+			if name == "" {
+				name = "file"
+			}
 			email.Attachments = append(email.Attachments, &Attachment{
 				Filename:    name,
 				ContentType: tipoDoConteudo(m.MimeType, msg.Meta("mime_type"), name),
