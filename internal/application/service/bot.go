@@ -759,6 +759,12 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	if bot.Provider == entity.AIProviderCustom && (newProviderKey != "" || config.ClearProviderAPIKey) {
 		return errors.New(errors.ErrCodeBadRequest, "provider_api_key is not accepted for the custom provider; use custom_api_key")
 	}
+	// custom_api_style is custom-provider-only: an explicit presence on a
+	// non-custom bot is rejected; omission keeps the dormant stored style.
+	if loaded.Provider != entity.AIProviderCustom && config.CustomAPIStyleSet {
+		return errors.New(errors.ErrCodeBadRequest, "custom_api_style is only supported by the custom provider")
+	}
+	config.CustomAPIStyleSet = false
 	clearProviderKey := config.ClearProviderAPIKey
 	config.ClearProviderAPIKey = false
 	oldProviderKey := loaded.Config.ProviderAPIKey
