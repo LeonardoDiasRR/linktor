@@ -260,6 +260,21 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 		output.EscalateReason = "Low confidence response"
 	}
 
+	// Escalated results are discarded by the NATS callback; do not store output
+	// media for them. Only custom bots process output media.
+	custom := bot.Provider == entity.AIProviderCustom
+	if !output.ShouldEscalate && custom {
+		cleanupParent := callCtx
+		var cancelCleanup context.CancelFunc
+		cleanupParent, cancelCleanup = context.WithDeadline(callCtx, callDeadline.Add(-2*reserve/5))
+		defer cancelCleanup()
+		outputAttachments, outputNotes := uc.processOutputAttachments(
+			ctx, cleanupParent, input, channel, completion.Content, completion.Attachments, completion.AttachmentIssues,
+		)
+		output.Attachments = outputAttachments
+		output.Response = appendResponseNotes(completion.Content, outputNotes)
+	}
+
 	// Add assistant message to context
 	if err := uc.contextService.AddAssistantMessage(ctx, input.ConversationID, output.Response, ""); err != nil {
 		// Log but continue
