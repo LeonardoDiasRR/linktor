@@ -2,13 +2,16 @@ package usecase
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
+	storageLib "github.com/msgfy/linktor/internal/infrastructure/storage"
 	"github.com/msgfy/linktor/pkg/errors"
 )
 
@@ -34,6 +37,7 @@ type GenerateAIResponseOutput struct {
 	QuickReplies   []entity.QuickReply `json:"quick_replies,omitempty"` // Interactive buttons
 	FlowID         string              `json:"flow_id,omitempty"`       // Active flow if any
 	FlowEnded      bool                `json:"flow_ended,omitempty"`    // True if flow just ended
+	Attachments    []*AttachmentInput  `json:"attachments,omitempty"`
 }
 
 // KnowledgeSearchService interface for knowledge base search (optional)
@@ -51,6 +55,11 @@ type GenerateAIResponseUseCase struct {
 	producer         nats.Publisher
 	channelRepo      repository.ChannelRepository
 	conversationRepo repository.ConversationRepository
+	messageRepo      messageLinkReader
+	mediaStore       storageLib.Client
+	mediaSigner      *storageLib.MediaSigner
+	egressPolicy     egress.Policy
+	mediaBase        string
 }
 
 // NewGenerateAIResponseUseCase creates a new generate AI response use case
@@ -74,6 +83,36 @@ func NewGenerateAIResponseUseCase(
 		channelRepo:      channelRepo,
 		conversationRepo: conversationRepo,
 	}
+}
+
+// FindByID loads attachments, so ownership must be checked separately first.
+type messageLinkReader interface {
+	repository.MessageRepository
+	FindMessageConversationID(ctx context.Context, messageID string) (string, error)
+}
+
+// SetMultimodalDeps configures production multimodal inference before work is
+// accepted. The constructor signature stays unchanged for existing callers.
+func (uc *GenerateAIResponseUseCase) SetMultimodalDeps(
+	messageRepo repository.MessageRepository,
+	mediaStore storageLib.Client,
+	mediaSigner *storageLib.MediaSigner,
+	egressPolicy egress.Policy,
+	mediaBase string,
+) error {
+	if messageRepo == nil {
+		return fmt.Errorf("multimodal message repository is required")
+	}
+	linked, ok := messageRepo.(messageLinkReader)
+	if !ok {
+		return fmt.Errorf("multimodal message link lookup is required")
+	}
+	uc.messageRepo = linked
+	uc.mediaStore = mediaStore
+	uc.mediaSigner = mediaSigner
+	uc.egressPolicy = egressPolicy
+	uc.mediaBase = mediaBase
+	return nil
 }
 
 // Execute generates an AI response for a message
