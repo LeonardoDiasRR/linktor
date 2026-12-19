@@ -11,13 +11,13 @@
 
 ## Restrições globais (Global Constraints)
 
-- **Escopo da V4:** apenas `internal/application/usecase/*` e `internal/api/handlers/*` (incluindo o novo `ai_http_budget.go` e testes desses pacotes). **Sem `cmd/server` (V7)**, sem adapter OpenAI/custombody (V6), sem `internal/application/service/bot.go` (V1), sem editar `internal/application/service/ai_provider.go`. O router, a instalação do wrapper no `http.Server` e o prazo NATS são da V7; a V4 cuida da parte do use case/handler e entrega o wrapper + handoff explícito.
+- **Escopo da V4:** `internal/application/usecase/*` e `internal/api/handlers/*`. **Extensão proposta para T20–T22:** incluir exclusivamente `internal/infrastructure/database/message_link_test.go` e `internal/infrastructure/database/message_repo.go` (Tasks 48–49). A spec V4:33–34 ainda não inclui `database`: exigir autorização explícita dessa extensão na spec antes de executar o plano. Sem autorização, bloquear execução e ativação multimodal. Nenhuma mudança em `repository.MessageRepository`, `cmd/server` (V7), adapter (V6), `bot.go` (V1) ou `ai_provider.go`.
 - **Somente bots `Provider == "custom"` encaminham anexos;** demais provedores logam `ai_attachment_not_forwarded_non_custom` e seguem texto-only. Saída (processamento/persistência/auditoria/exposição) também é restrita a `custom`.
 - **Payload texto-only byte a byte idêntico** nos dois estilos custom e provedores nativos — esta fatia não altera request/mapeamento do adapter.
 - **Tetos:** 64 MiB binários por mídia e agregado por direção (a V4 respeita `media.MaxMediaBytes` no agregado de saída e via `media.FetchMediaWithPolicy`); 50 MiB de data URL de áudio em Responses e 88 MiB de corpo JSON são do adapter (V6/V3). Go 1.26 (`go.mod`).
 - **Segurança:** `filename` do provedor sanitizado por `media.SafeFilename` antes de persistir/auditar/encaminhar; URL externa devolvida pela IA é buscada com `egress.Policy` da IA (`uc.egressPolicy`); logs nunca incluem credenciais, bytes binários nem URLs (somente metadados normalizados e motivo).
 - **Um arquivo por task** (um `Create` ou um `Modify` por task); commits somente pelo controller, apenas com o arquivo da task. Antes de **cada commit** o controller atualiza o code graph index (`code-review-graph update`; se o grafo foi construído em outro branch, `build`), conforme `AGENTS.md`.
-- **Verificação Windows:** cada task roda somente os pacotes-alvo (`go test ./internal/application/usecase/...` ou `./internal/api/handlers/...` com `-run` ancorado quando há testes vermelhos de outras tasks no mesmo pacote). A suíte global fica no checkpoint do controller (seção final), com o baseline Windows: `-skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory'` (3 testes pré-existentes de ambiente) e rerun do flake conhecido `internal/adapters/webchat` `TestHandleClientMessage_SameSessionKeepsOneConversation` se falhar sob carga.
+- **Verificação Windows:** cada task testa seu pacote (`usecase`, `handlers` ou `database`) com `-run` ancorado quando há testes vermelhos de outras tasks. O checkpoint global mantém `-skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory'` (3 testes pré-existentes de ambiente) e rerun do flake conhecido `internal/adapters/webchat` `TestHandleClientMessage_SameSessionKeepsOneConversation` se falhar sob carga.
 - **Spec V4 é a fonte primária;** o monólito `docs/superpowers/2026-12-18-231859-ai-multimodal-attachments/plano-ai-multimodal-attachments.md` está **superado** e serve só como detalhe de T15–T35, ajustado pelas decisões abaixo.
 
 ## Contratos consumidos (conferidos no HEAD `b81591a`)
@@ -104,7 +104,7 @@ type Response struct { Success bool; Data interface{}; Error *ErrorResponse; Met
 5. **Auditoria em qualquer provider:** o T32 do monólito logava `ai_response_audit_failed` só quando `custom`; o requisito 4 da spec V4 não restringe, então `saveAudit` (Task 35) loga o aviso sanitizado (`message_id`, `conversation_id`, `channel_type`, `reason=audit_write_failed`; nunca o erro bruto) em qualquer falha de `saveAIResponse`. A ordem do caminho custom (auditoria primeiro, sob contexto de finalize, depois `AddAssistantMessage`, depois publish) e a ordem do não-custom permanecem as do monólito.
 6. **Contrato de `HTTPOutput`:** `func (uc *GenerateAIResponseUseCase) HTTPOutput(result *GenerateAIResponseOutput) *GenerateAIResponseOutput` (Task 37) retorna cópia rasa com `Attachments` copiados e `URL = mediaSigner.SignURL(copy.URL)` (nil-safe); `nil`/sem anexos devolve o próprio resultado; nunca muta o resultado usado para entrega/auditoria. `POST /ai/generate` devolve essa cópia (Task 45); request inalterado.
 7. **`AttachmentInput` real do repositório:** só tem `Type`, `URL`, `Filename`, `MimeType`, `SizeBytes`, `ThumbnailURL` (sem `ID`; o ID de entrada vive em `service.MediaAttachment.ID`). Tags da Task 7 seguem esse conjunto.
-8. **Ordem test-first, um arquivo por task e subtasks:** o harness foi separado por elemento (Tasks 4/5/6: store, fakes, setup); cada arquivo de teste de entrada/saída/auditoria é uma task própria (Tasks 8–12, 18–31); cada ponto de ligação do `Execute` é uma task própria (14 entrada, 17 slot, 34 processamento de saída, 35 finalize/auditoria, 36 `output_attachments`); o wrapper HTTP e seus testes são Tasks 38/39; o handler tem testes separados (Tasks 41–44) e implementação em três subtasks (45 projeção `HTTPOutput`, 46 prazo/leitura/bind, 47 espera limitada + recover). Janelas compile-red sem colisão: Task 1 (compile-red) → Task 2; Task 38 (compile-red em `package handlers`) → Task 39; as demais tasks de teste compilam verdes e ficam runtime-red; Tasks 45–47 fecham em sequência (mesmo arquivo `ai.go`).
+8. **Ordem test-first, um arquivo por task:** harness separado (Tasks 4/5/6: store, fakes, setup); testes de entrada/saída/auditoria (Tasks 8–12, 18–31); ligação do `Execute` (14 entrada, 17 slot, 34 processamento de saída, 35 finalize/auditoria, 36 `output_attachments`); testes HTTP (38, 41–44) e implementação em `ai.go` (45 projeção `HTTPOutput`, 46 prazo/leitura/bind, 47 espera limitada + recover). Falhas iniciais de compilação previstas: 1 → 2 (`usecase`), 38 → 39 (`handlers`) e 48 → 49 (`database`). As Tasks 48–49 preservam a numeração anterior e são independentes das implementações do use case e do handler.
 9. **Saída restrita a `custom`:** `processOutputAttachments` roda somente quando `!output.ShouldEscalate && bot.Provider == entity.AIProviderCustom` (Task 34); provedores não-custom que devolvam `Attachments`/`AttachmentIssues` não processam, não persistem, não referenciam na auditoria nem expõem anexos. Coberto na Task 28 (`TestGenerateAIResponse_OutputNonCustomIgnored`, teste-guarda que passa antes da Task 34 e protege o gate) e na Task 10 (não-custom sem anexos no request).
 10. **Harness extras vs monólito:** arquivos separados `store_helpers` (Task 4: `mmStore`/`mmSnapshot`/`snap`/`newMMStore`), `fakes` (Task 5: `mmMessageRepo`, `mmChannelRepo`, `mmConversationRepo`, `mmResponseRepo` com `failErr`/`last`, `mmContextRepo` com histórico não vazio, `mmProvider`, `mmBot`, `mmInput`) e `setup` (Task 6: `mmSetup`/`mmSetupPolicy`). `mmSetupPolicy` permite `egress.Policy` explícita para o teste de download bloqueado/permitido.
 11. **Achado 1 (r1) — custom texto-only sem setter:** `cmd/server/main.go:487–496` não chama `SetMultimodalDeps`, mas HTTP e NATS passam `MessageID`. Em vez do fail-closed do monólito (`Execute` falhava com `multimodal message repository is not configured`), `prepareInputMessages` (Task 13) loga `ai_attachment_message_repo_unconfigured` e segue texto-only (sem `FindByID`/anexos) quando `uc.messageRepo == nil` em bot custom com `MessageID`. `SetMultimodalDeps(nil, ...)` continua inválido (erro testado na Task 1). A configuração obrigatória em produção fica para a V7. Teste na Task 12.
@@ -115,8 +115,9 @@ type Response struct { Success bool; Data interface{}; Error *ErrorResponse; Met
 16. **Achado 7 (r1) — cobertura adicional de saída/auditoria:** Task 30 verifica que anexo válido é preservado (persistido e em `out.Attachments`) quando a auditoria falha; Task 31 verifica o log `ai_response_audit_failed` sanitizado em custom **e** não-custom (2 ocorrências, sem o texto do erro do repositório). Task 20 cobre download válido (servidor local, `AllowLocal: true`) e bloqueado (mesmo URL com `AllowLocal: false`, sem hit no servidor, nota `"falha ao obter o arquivo"`); Task 22 cobre o teto agregado de 64 MiB (33 MiB + 32 MiB → segundo descartado com nota `"tamanho acima do limite"` no canal `teams`).
 17. **Achado A (r3) — leitura do corpo limitada à janela anterior à margem:** `ShouldBindJSON` lê o corpo sincronamente; o deadline de contexto não a interrompe. O wrapper (Task 39) chama `armAIReadCutoff(w, deadline)` **antes** de `next.ServeHTTP`: agenda um timer que, ao vencer, aplica `SetReadDeadline(time.Now())` (prazo passado), **sem estender** o `ReadTimeout` do servidor — o corte efetivo é o menor entre o orçamento e o `ReadTimeout` restante (cabeçalhos lentos descontam do `ReadTimeout`). O handler (Task 46) chama `armAIReadCutoff(c.Writer, deadline)` como fallback sem wrapper e, se o bind falhar ou terminar com `aiHTTPDeadlineExpired(ctx)`, responde 502 sanitizado. Testes com servidor real: `TestWithAIGenerateWriteBudget_BoundsBodyReadToPreMarginWindow` e `TestWithAIGenerateWriteBudget_PreservesServerReadTimeoutWithSlowHeaders` (Task 38, `ReadTimeout: 1s` ativo + 700 ms de headers + `WriteTimeout: 2s` → corpo cortado pelo restante do `ReadTimeout`, não pelo orçamento de 1,6 s do wrapper) e `TestGenerateResponse_HTTPDeadlineBoundsSlowBodyRead` (Task 43, corpo parcial em TCP que ultrapassa o limite de 800 ms e recebe 502 antes do `WriteTimeout` de 1 s); preserva `recover` local com 500 sanitizado (Tasks 44/47), prazo contado antes do Gin descontando autenticação/bind (Tasks 38/46), teste nativo bloqueante (Task 42) e orçamento NATS intacto.
 18. **Divisão de escopo V4 × V7 (r3):** a V4 **não modifica `cmd/server/main.go`**. A Task 39 entrega `handlers.WithAIGenerateWriteBudget` e a Task 47 entrega o handler final; a instalação `Handler: handlers.WithAIGenerateWriteBudget(router)` no `http.Server` (`cmd/server/main.go:1830`), a preservação de `WriteTimeout`/`ReadTimeout` e a validação da rota no router real são atribuídas à V7 (seção "Handoff para V7"). Os testes da V4 montam rota + wrapper + handler em servidor real (`httptest`/`net.Listen`).
-19. **Achado 2 (r3) — vínculo verificado antes de carregar anexos (`message_repo.go:151-175`):** o `FindByID` do repositório de banco carrega os anexos (`FindAttachmentsByMessage`) antes de devolver a mensagem; validar o vínculo depois dessa chamada ainda consulta anexos alheios (e uma falha nessa consulta de anexos virava erro em vez de degradar). A Task 13 define em `multimodal_input.go` a capability estreita `messageLinkReader { FindMessageConversationID(ctx, messageID) (string, error) }` e a consulta **antes** de `FindByID`: (a) vínculo divergente → log `ai_attachment_message_unlinked` + nota fixa só custom, sem chamar `FindByID`; (b) falha na consulta de vínculo → log `ai_attachment_degraded` (`reason=link_lookup_failed`), degrada com a nota fixa custom, sem erro e sem `FindByID`; (c) `MESSAGE_NOT_FOUND` → log `ai_attachment_message_missing`; (d) vínculo válido → `FindByID` (erro operacional aqui propaga `failed to load inference message`). **Dependência explícita fora do write set da V4:** a implementação de produção do `MessageRepository` (`internal/domain/repository/message.go` + `internal/infrastructure/database/message_repo.go`) precisa expor `FindMessageConversationID(ctx, messageID) (string, error)` (SELECT `conversation_id` por id, sem anexos); a V4 não amplia escopo para editá-la — o método é handoff declarado na seção "Handoff para V7" (item 5). Repositórios sem o método mantêm o fallback legado (`FindByID` + checagem pós-carga). Testes: o fake `mmMessageRepo` (Task 5) implementa `FindMessageConversationID` e registra `order`; Task 8 exige `["link","message"]`; Task 9 exige que vínculo inválido não contenha `"message"`; Task 10 cobre `linkErr` sem erro/nota fixa e `order == ["link"]`; Task 11 verifica os logs distintos (`link_lookup_failed`).
-20. **Achado 3 (r3) — limite de execuções pendentes após o 502:** a resolução de credenciais nativa usa `context.Background()` (`ai_provider.go:265`); não é possível propagar cancelamento sem tocar `ai_provider.go` (fora do escopo da V4), então o handler limita o trabalho pendente por processo: `httpGeneratePendingLimit = 8` em `ai_http_budget.go` (Task 39), `acquireAIGeneratePending` não bloqueante antes de iniciar a goroutine; ao exceder, responde `429 RATE_LIMITED` sanitizado (`"AI generation is busy"`) sem iniciar `Execute`; o slot é liberado no `defer` da goroutine quando `Execute` retorna (inclusive panic). A Task 42 verifica o limite com 9 requisições concorrentes contra o store bloqueante (8×502 + 1×429 rápido) e a devolução dos slots após liberar o store; orçamento NATS inalterado.
+19. **Vínculo antes dos anexos (r3c):** `FindByID` já consulta anexos (`message_repo.go:151–175`). As Tasks 48–49 fornecem a leitura isolada de `conversation_id` no repositório concreto. A Task 2 exige `messageLinkReader` antes de configurar qualquer dependência. A Task 13 só chama `FindByID` após confirmar o vínculo e confere novamente a mensagem retornada. Ausência → `ai_attachment_message_missing`; divergência → `ai_attachment_message_unlinked` e nota fixa só custom; falha operacional em qualquer leitura → `ai_attachment_message_lookup_failed`, erro propagado e nenhum provider. Tasks 8–11 verificam ordem e logs. Sem setter, preservar a guarda texto-only da Task 12.
+20. **Limite de execuções pendentes (r3c):** a resolução nativa usa `context.Background()` (`ai_provider.go:265`). A Task 39 limita a oito execuções por processo; a Task 47 devolve o slot só no retorno de `Execute`, inclusive panic. A Task 42 exige duas rajadas de oito execuções simultaneamente bloqueadas, cada uma seguida de uma nona requisição rejeitada com 429 enquanto as oito anteriores ainda ocupam os slots após o 502. Orçamento NATS inalterado.
+   **HTTP/1:** manter o prazo vencido durante a finalização do corpo. Após EOF, o timer pode atingir a leitura em segundo plano do `net/http` e cancelar o contexto da conexão (`server.go:727–775,809–813`). Nas respostas de timeout, sinalizar `Connection: close` antes de escrever o 502 para impedir que a próxima requisição herde esse cancelamento. Não enviar esse cabeçalho em HTTP/2.
 21. **Achado 4 (r3) — guarda texto-only separada da propagação de `MessageID`:** a Task 12 (sem `SetMultimodalDeps`) verifica apenas que `Execute` sucede com `Response="ok"` e sem anexos no request (verde no baseline, sem `MessageID`); a propagação de `MessageID` é verificada na Task 8 (fecha com o wiring da Task 14), removendo o baseline vermelho indevido da Task 12 e mantendo deps coerentes.
 
 ## Cobertura obrigatória × tasks
@@ -126,7 +127,7 @@ type Response struct { Success bool; Data interface{}; Error *ErrorResponse; Met
 | T15/T16 `SetMultimodalDeps` + `GenerateAIResponseOutput.Attachments` | 1 (teste), 2 (impl) |
 | T17 harness `mm*` (store, fakes, setup) | 4, 5, 6 |
 | T18/T19 tags JSON de `AttachmentInput` | 3 (teste), 7 (impl) |
-| T20–T22 entrada (`FindByID`, vínculo, escopo, assinatura, auditoria durável, não-custom, notas, `MessageID`) | 8–12 (testes), 13 (`multimodal_input.go`), 14 (wire no `Execute`) |
+| T20–T22 entrada (vínculo antes de `FindByID`, escopo, assinatura, auditoria durável, não-custom, notas, `MessageID`) | 1–2 (setter), 8–12 (testes), 13 (`multimodal_input.go`), 14 (`Execute`), 48–49 (consulta PostgreSQL, sujeita à autorização de escopo) |
 | T23–T25 slot/prazo custom (45 s + reserva `min(5s, restante/2)`, `callCtx`, liberação) | 15 (teste), 16 (`multimodal_slot.go`), 17 (wire) |
 | T26–T29 testes de saída (segurança/MIME/filename, orçamento/limpeza, ciclo de vida/escalonamento, URL assinada, egresso, teto agregado, motivos, auditoria) | 18–31 (um arquivo/task) |
 | T30/T31 `output_candidates.go` / `output_upload.go` | 32, 33 |
@@ -143,7 +144,7 @@ A V4 **não edita `cmd/server/main.go`** (reservado à V7 na spec V4 e nas restr
 2. **Rota real:** manter `POST /api/v1/ai/generate-response` (`protected.Group("/ai")` + `/generate-response`, `cmd/server/main.go:1248,1545,1556`) e validar no router/servidor real que a rota+a wrapper respondem conforme os testes das Tasks 38, 41–44.
 3. **Dependências multimodais:** chamar `generateAIResponseUC.SetMultimodalDeps(messageRepo, mediaStore, mediaSigner, aiEgressPolicy, mediaPublicBaseURL())` no boot (falha fatal em erro) — já previsto no wiring da V7.
 4. **Orçamento NATS intacto:** o callback de `SubscribeBotResponse` (50 s < `AckWait` 60 s) continua chamando `Execute` diretamente com o próprio `context.WithTimeout`, **sem** o wrapper HTTP; as constantes `customGenerationTimeout = 45 s` / `postGenerationReserve = 5 s` (Task 16) não são alteradas pela V4.
-5. **Capability de vínculo no repositório de produção (dependência declarada, fora do write set da V4):** adicionar `FindMessageConversationID(ctx context.Context, messageID string) (string, error)` ao `MessageRepository` (`internal/domain/repository/message.go`) e implementá-lo em `internal/infrastructure/database/message_repo.go` como um SELECT de `conversation_id` por `id` (sem tocar `message_attachments`; `MESSAGE_NOT_FOUND` para ausente). Sem esse método o use case cai no fallback legado (`FindByID`, que carrega anexos antes da checagem); com ele, o vínculo é validado antes de qualquer leitura de anexos (Task 13). Incluir também o método nos fakes de repositório da V7, se houver.
+5. **Verificação no boot:** usar o repositório concreto entregue pela Task 49. Se `SetMultimodalDeps` rejeitar a ausência de `FindMessageConversationID`, abortar antes de aceitar tráfego HTTP/NATS. A V7 não implementa métodos de persistência.
 6. **Wrapper HTTP e `ReadTimeout`:** a instalação deve preservar `WriteTimeout: 15 * time.Second` e `ReadTimeout: 15 * time.Second`; o wrapper usa `armAIReadCutoff` (timer que força prazo passado ao vencer) em vez de `SetReadDeadline` futuro, então não estende o `ReadTimeout` do servidor — o corte efetivo da leitura do corpo é o menor entre o orçamento do wrapper e o `ReadTimeout` restante. Validar com os testes das Tasks 38, 41–44.
 
 ## Baseline verificado neste worktree (`b81591a`, branch `feat/ai-multimodal-v4-use-case`)
@@ -163,7 +164,67 @@ Arquivos existentes em `internal/application/usecase/`: `analyze_message.go`, `e
 
 ## Phase 1: Nível 1 do grafo
 
-> **Execution:** non-blocking — level 1 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 2 tasks, one subagent each, dispatched as they become available.
+> **Execution:** non-blocking — level 1 of the dependency graph. 3 tasks, one subagent each, dispatched as they become available.
+
+### Task 48: Testar a leitura isolada do vínculo em PostgreSQL
+
+**Depends on:** []
+
+**Files:**
+- Create: `internal/infrastructure/database/message_link_test.go`
+
+**Verify:** `go test ./internal/infrastructure/database -run '^TestFindMessageConversationID$' -count=1 -v` com `TEST_DATABASE_URL` apontando para PostgreSQL de teste. Sem essa variável, bloquear a validação, mesmo que o Go reporte SKIP.
+
+**Commit (controller only):** deixar apenas o teste sem commit para o controller.
+
+- [ ] Criar o teste. A conexão única mantém a tabela temporária entre consultas; a tabela só possui as duas colunas necessárias.
+
+```go
+package database
+
+import (
+	"context"
+	"os"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	apperrors "github.com/msgfy/linktor/pkg/errors"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFindMessageConversationID(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("requires TEST_DATABASE_URL")
+	}
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+	_, err = pool.Exec(ctx, `CREATE TEMP TABLE messages (id text PRIMARY KEY, conversation_id text NOT NULL)`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO pg_temp.messages VALUES ('m','c')`)
+	require.NoError(t, err)
+	repo := NewMessageRepository(&PostgresDB{Pool: pool})
+	id, err := repo.FindMessageConversationID(ctx, "m")
+	require.NoError(t, err)
+	require.Equal(t, "c", id)
+	_, err = repo.FindMessageConversationID(ctx, "missing")
+	var appErr *apperrors.AppError
+	require.ErrorAs(t, err, &appErr)
+	require.Equal(t, apperrors.ErrCodeMessageNotFound, appErr.Code)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = repo.FindMessageConversationID(canceled, "m")
+	require.ErrorAs(t, err, &appErr)
+	require.Equal(t, apperrors.ErrCodeInternal, appErr.Code)
+}
+```
+
+- [ ] Rodar **Verify**: falha de compilação por método ausente até a Task 49.
 
 ### Task 1: Teste do contrato de API multimodal do use case (`SetMultimodalDeps` + `Attachments`)
 
@@ -178,7 +239,7 @@ Arquivos existentes em `internal/application/usecase/`: `analyze_message.go`, `e
 
 **Interfaces:**
 - Consumes: `usecase.NewGenerateAIResponseUseCase` (8 args), `repository.MessageRepository`, `egress.Policy`.
-- Produces: teste do setter (`SetMultimodalDeps` exige `messageRepo`; sucesso com repo) e do campo `GenerateAIResponseOutput.Attachments` serializado como `attachments` (sem tags de `AttachmentInput`, testadas nas Tasks 3/7).
+- Produces: teste do setter (exige repositório com consulta de vínculo) e do campo `GenerateAIResponseOutput.Attachments` serializado como `attachments` (tags de `AttachmentInput` nas Tasks 3/7).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -188,6 +249,7 @@ Criar `internal/application/usecase/generate_ai_response_multimodal_api_test.go`
 package usecase_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -199,11 +261,17 @@ import (
 )
 
 type apiMessageRepo struct{ repository.MessageRepository }
+type apiLinkedRepo struct{ apiMessageRepo }
+
+func (*apiLinkedRepo) FindMessageConversationID(context.Context, string) (string, error) {
+	return "conv-1", nil
+}
 
 func TestMultimodalAPI_SetterAndOutputField(t *testing.T) {
 	uc := usecase.NewGenerateAIResponseUseCase(nil, nil, nil, nil, nil, nil, nil, nil)
 	require.Error(t, uc.SetMultimodalDeps(nil, nil, nil, egress.Policy{}, ""))
-	require.NoError(t, uc.SetMultimodalDeps(&apiMessageRepo{}, nil, nil, egress.Policy{}, ""))
+	require.ErrorContains(t, uc.SetMultimodalDeps(&apiMessageRepo{}, nil, nil, egress.Policy{}, ""), "message link lookup is required")
+	require.NoError(t, uc.SetMultimodalDeps(&apiLinkedRepo{}, nil, nil, egress.Policy{}, ""))
 
 	b, err := json.Marshal(usecase.GenerateAIResponseOutput{Response: "ok"})
 	require.NoError(t, err)
@@ -261,6 +329,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Test-only observation point for the external handlers_test package (Task 42).
+func PendingAIGenerationsForTest() int { return len(httpGeneratePending) }
+
 func TestWithAIGenerateWriteBudget_BoundsBodyReadToPreMarginWindow(t *testing.T) {
 	readErr := make(chan error, 1)
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -268,6 +339,7 @@ func TestWithAIGenerateWriteBudget_BoundsBodyReadToPreMarginWindow(t *testing.T)
 		readErr <- err
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "body timeout")
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -290,7 +362,10 @@ func TestWithAIGenerateWriteBudget_BoundsBodyReadToPreMarginWindow(t *testing.T)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err, "slow body must be cut at the pre-margin deadline")
 	defer resp.Body.Close()
-	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	require.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "body timeout", string(body))
 	assert.Less(t, time.Since(start), time.Second, "the reserve margin must remain for the response")
 	select {
 	case err := <-readErr:
@@ -356,7 +431,9 @@ func TestWithAIGenerateWriteBudget_PreservesServerReadTimeoutWithSlowHeaders(t *
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err, "server ReadTimeout must abort the body before the wrapper budget")
 	defer resp.Body.Close()
-	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	require.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
 	assert.Less(t, time.Since(start), 1500*time.Millisecond, "body must be cut by the remaining ReadTimeout, not extended past it")
 	select {
 	case err := <-readErr:
@@ -376,7 +453,36 @@ Expected: FAIL [build failed] — `undefined: WithAIGenerateWriteBudget`.
 
 ## Phase 2: Nível 2 do grafo
 
-> **Execution:** non-blocking — level 2 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 2 tasks, one subagent each, dispatched as they become available.
+> **Execution:** non-blocking — level 2 of the dependency graph. 3 tasks, one subagent each, dispatched as they become available.
+
+### Task 49: Consultar apenas a conversa da mensagem no repositório concreto
+
+**Depends on:** [48]
+
+**Files:**
+- Modify: `internal/infrastructure/database/message_repo.go` — antes de `FindByID`.
+
+**Verify:** `go test ./internal/infrastructure/database -run '^TestFindMessageConversationID$' -count=1 -v` com `TEST_DATABASE_URL` configurada. Exigir PASS do teste individual, sem SKIP.
+
+**Commit (controller only):** deixar apenas a implementação sem commit para o controller.
+
+- [ ] Confirmar a falha de compilação da Task 48 e inserir o método usando os imports já presentes:
+
+```go
+func (r *MessageRepository) FindMessageConversationID(ctx context.Context, messageID string) (string, error) {
+	var id string
+	err := r.db.Pool.QueryRow(ctx, `SELECT conversation_id FROM messages WHERE id = $1`, messageID).Scan(&id)
+	if err == pgx.ErrNoRows {
+		return "", errors.New(errors.ErrCodeMessageNotFound, "message not found")
+	}
+	if err != nil {
+		return "", errors.Wrap(err, errors.ErrCodeInternal, "failed to find message conversation")
+	}
+	return id, nil
+}
+```
+
+- [ ] Repetir **Verify**. Conferir que a única consulta lê `conversation_id` e que não há chamada a `FindByID` nem a `FindAttachmentsByMessage`.
 
 ### Task 2: Adicionar dependências, setter e campo `Attachments` em `generate_ai_response.go`
 
@@ -423,7 +529,7 @@ Adicionar em `GenerateAIResponseOutput`, após `FlowEnded`:
 Adicionar em `GenerateAIResponseUseCase`, após `conversationRepo`:
 
 ```go
-	messageRepo      repository.MessageRepository
+	messageRepo      messageLinkReader
 	mediaStore       storageLib.Client
 	mediaSigner      *storageLib.MediaSigner
 	egressPolicy     egress.Policy
@@ -433,6 +539,12 @@ Adicionar em `GenerateAIResponseUseCase`, após `conversationRepo`:
 Após `NewGenerateAIResponseUseCase`, adicionar:
 
 ```go
+// FindByID loads attachments, so ownership must be checked separately first.
+type messageLinkReader interface {
+	repository.MessageRepository
+	FindMessageConversationID(ctx context.Context, messageID string) (string, error)
+}
+
 // SetMultimodalDeps configures production multimodal inference before work is
 // accepted. The constructor signature stays unchanged for existing callers.
 func (uc *GenerateAIResponseUseCase) SetMultimodalDeps(
@@ -445,7 +557,11 @@ func (uc *GenerateAIResponseUseCase) SetMultimodalDeps(
 	if messageRepo == nil {
 		return fmt.Errorf("multimodal message repository is required")
 	}
-	uc.messageRepo = messageRepo
+	linked, ok := messageRepo.(messageLinkReader)
+	if !ok {
+		return fmt.Errorf("multimodal message link lookup is required")
+	}
+	uc.messageRepo = linked
 	uc.mediaStore = mediaStore
 	uc.mediaSigner = mediaSigner
 	uc.egressPolicy = egressPolicy
@@ -474,7 +590,7 @@ Expected: PASS.
 
 **Interfaces:**
 - Consumes: Task 38 (teste), `http.ServerContextKey`, `http.ResponseController`.
-- Produces: `const httpGenerateResponseTimeout = 12 * time.Second`; `const httpGeneratePendingLimit = 8`; `var httpGeneratePending = make(chan struct{}, httpGeneratePendingLimit)`; `func acquireAIGeneratePending() (release func(), ok bool)` (não bloqueante; `ok=false` quando 8 execuções pendentes estão em andamento); `func armAIReadCutoff(w http.ResponseWriter, cutoff time.Time) func()` (agenda um timer que, ao vencer, aplica `SetReadDeadline(time.Now())` — nunca estende o `ReadTimeout` do servidor; o menor cutoff entre orçamento e `ReadTimeout` restante prevalece; `stop()` cancela/limpa com segurança); `func WithAIGenerateWriteBudget(next http.Handler) http.Handler` — para `POST /api/v1/ai/generate-response`, calcula `budget = min(12s, WriteTimeout - min(3s, WriteTimeout/5))` a partir da entrada em `ServeHTTP`, deriva `context.WithDeadline` e arma `armAIReadCutoff(w, deadline)` antes de `next.ServeHTTP`; outras rotas passam inalteradas; `func aiHTTPDeadlineExpired(ctx context.Context) bool`.
+- Produces: `httpGenerateResponseTimeout` (12 s), `httpGeneratePendingLimit` (8), canal `httpGeneratePending`, `acquireAIGeneratePending() (func(), bool)` não bloqueante, `WithAIGenerateWriteBudget`, `aiHTTPDeadlineExpired` e `armAIReadCutoff`. No wrapper e no handler (Task 46), `stopRead` apenas cancela o timer pendente ou aguarda o callback já iniciado. Nunca remover o prazo aplicado: `net/http` ainda pode drenar o corpo antes de enviar a resposta (`server.go:1456–1474,1718–1728`). O servidor controla os prazos da próxima requisição.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -531,8 +647,8 @@ func armAIReadCutoff(w http.ResponseWriter, cutoff time.Time) func() {
 		if timer.Stop() {
 			return
 		}
+		// Keep the expired deadline through net/http's drain and flush.
 		<-fired
-		_ = rc.SetReadDeadline(time.Time{})
 	}
 }
 
@@ -1031,6 +1147,10 @@ func (r hgaBotRepo) FindByChannel(context.Context, string) (*entity.Bot, error) 
 
 type hgaMessageRepo struct{ repository.MessageRepository }
 
+func (hgaMessageRepo) FindMessageConversationID(context.Context, string) (string, error) {
+	return "conv-1", nil
+}
+
 func (hgaMessageRepo) FindByID(context.Context, string) (*entity.Message, error) { return nil, nil }
 
 type hgaChannelRepo struct {
@@ -1179,11 +1299,14 @@ func dlError(t *testing.T, resp *http.Response, status int, code, message string
 type dlBlockingCredentialStore struct {
 	block   chan struct{}
 	entered chan struct{}
-	once    sync.Once
 }
 
 func (s *dlBlockingCredentialStore) GetGlobalCredential(context.Context, entity.AIProviderType) (service.GlobalCredential, error) {
-	s.once.Do(func() { close(s.entered) })
+	select {
+	case s.entered <- struct{}{}:
+	case <-s.block:
+		return service.GlobalCredential{}, errors.New("store unavailable")
+	}
 	<-s.block
 	return service.GlobalCredential{}, errors.New("store unavailable")
 }
@@ -1404,7 +1527,7 @@ Expected: PASS (teste-guarda).
 
 **Interfaces:**
 - Consumes: Task 40 (`dlProvider`, `dlSlowBody`, `dlServer`, `dlBlockingCredentialStore`, `dlPost`, `dlError`), Task 39 (`WithAIGenerateWriteBudget`), `ai_provider.go:265` (resolução nativa com `context.Background()`).
-- Produces: três testes em `handlers_test` com servidor real (`WriteTimeout: 1s`, wrapper, rota real): (a) provider custom que bloqueia até `ctx.Done()` → 200 com fallback `should_escalate:true` e deadline observado `< 800ms` (margem de finalize + escrita preservada); (b) provider nativo OpenAI com store de credencial que bloqueia ignorando `ctx` → `502 BAD_GATEWAY` sanitizado (`"AI generation timed out or was canceled"`), tanto sem bind lento quanto com 600 ms de bind (descontados do prazo, `window_already_consumed_in_bind`); (c) limite de execuções pendentes (`httpGeneratePendingLimit = 8`): 9 requisições concorrentes contra o store bloqueante → 8 respondem 502 no prazo, a 9ª responde imediatamente `429 RATE_LIMITED` sanitizado (`"AI generation is busy"`) e, após liberar o store, os slots são devolvidos quando `Execute` retorna (nova rajada de 8 não recebe 429).
+- Produces: três testes em `handlers_test` com servidor real (`WriteTimeout: 1s`, wrapper, rota real): (a) custom retorna 200 com `should_escalate:true` e prazo `< 800ms`; (b) resolução nativa bloqueada retorna `502 BAD_GATEWAY` sanitizado com e sem 600 ms de bind; (c) duas rajadas independentes, cada uma com oito entradas bloqueadas simultaneamente e oito respostas 502 completas. Após os 502, a nona requisição ainda recebe 429 rápido. Só liberar o store após as asserções, e aguardar o contador da Task 38 zerar antes de repetir.
 
 - [ ] **Step 1: Write the tests**
 
@@ -1417,12 +1540,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
+	"errors"
 	"net/http"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/msgfy/linktor/internal/api/handlers"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/stretchr/testify/assert"
@@ -1436,8 +1560,10 @@ func TestGenerateResponse_HTTPDeadlineLeavesWriteMargin(t *testing.T) {
 			if deadline, ok := ctx.Deadline(); ok {
 				deadlineCh <- time.Until(deadline)
 			}
-			<-ctx.Done()
-			return nil, ctx.Err()
+			// Fail before the 800ms cap: blocking until ctx.Done() races the
+			// handler's select, which may answer 502 before the fallback lands.
+			time.Sleep(600 * time.Millisecond)
+			return nil, errors.New("provider failed")
 		}}
 	})
 	t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
@@ -1468,7 +1594,7 @@ func TestGenerateResponse_HTTPDeadlineNativeResolutionIgnoringContext(t *testing
 		slowBind bool
 	}{{"native_resolution", false}, {"window_already_consumed_in_bind", true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			block, entered := make(chan struct{}), make(chan struct{})
+			block, entered := make(chan struct{}), make(chan struct{}, 1)
 			defer close(block)
 			factory := service.NewAIProviderFactory()
 			factory.SetCredentialStore(&dlBlockingCredentialStore{block: block, entered: entered})
@@ -1489,90 +1615,51 @@ func TestGenerateResponse_HTTPDeadlineNativeResolutionIgnoringContext(t *testing
 }
 
 func TestGenerateResponse_HTTPDeadlineNativeResolutionPendingLimit(t *testing.T) {
-	const pendingLimit = 8 // mirrors handlers.httpGeneratePendingLimit
-	block, entered := make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(block) })
-	defer unblock()
-	factory := service.NewAIProviderFactory()
-	factory.SetCredentialStore(&dlBlockingCredentialStore{block: block, entered: entered})
-	factory.RegisterBuilder(entity.AIProviderOpenAI, func(service.ProviderBuildInput) service.AIProvider { return dlProvider{} })
-	srv := dlServer(t, factory, entity.AIProviderOpenAI, false)
-	body := []byte(`{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":"analise"}`)
+	const limit = 8
 	type result struct {
-		status  int
-		elapsed time.Duration
-		body    []byte
-		err     error
+		resp *http.Response
+		err  error
 	}
-	results := make(chan result, pendingLimit+1)
-	start := make(chan struct{})
-	for i := 0; i < pendingLimit+1; i++ {
-		go func() {
-			<-start
-			begin := time.Now()
-			resp, err := srv.Client().Post(srv.URL+"/api/v1/ai/generate-response", "application/json", bytes.NewReader(body))
-			if err != nil {
-				results <- result{err: err}
-				return
-			}
-			defer resp.Body.Close()
-			b, _ := io.ReadAll(resp.Body)
-			results <- result{status: resp.StatusCode, elapsed: time.Since(begin), body: b}
-		}()
+	waitIdle := func() {
+		require.Eventually(t, func() bool {
+			return handlers.PendingAIGenerationsForTest() == 0
+		}, 3*time.Second, 10*time.Millisecond)
 	}
-	close(start)
-
-	counts := map[int]int{}
-	var limited result
-	for i := 0; i < pendingLimit+1; i++ {
-		res := <-results
-		require.NoError(t, res.err)
-		counts[res.status]++
-		if res.status == http.StatusTooManyRequests {
-			limited = res
-		}
-	}
-	assert.Equal(t, pendingLimit, counts[http.StatusBadGateway], "each pending slot must answer the sanitized 502")
-	assert.Equal(t, 1, counts[http.StatusTooManyRequests], "the request beyond the pending limit must be rejected")
-	var envelope struct {
-		Success bool `json:"success"`
-		Error   struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(limited.body, &envelope))
-	assert.False(t, envelope.Success)
-	assert.Equal(t, "RATE_LIMITED", envelope.Error.Code)
-	assert.Equal(t, "AI generation is busy", envelope.Error.Message)
-	assert.Less(t, limited.elapsed, 500*time.Millisecond, "capacity rejection must not wait for the HTTP budget")
-
-	unblock()
-	require.Eventually(t, func() bool {
-		statuses := make(chan int, pendingLimit)
-		var wg sync.WaitGroup
-		for i := 0; i < pendingLimit; i++ {
-			wg.Add(1)
+	waitIdle()
+	for range 2 {
+		block, entered := make(chan struct{}), make(chan struct{}, limit+1)
+		unblock := sync.OnceFunc(func() { close(block) })
+		defer unblock()
+		factory := service.NewAIProviderFactory()
+		factory.SetCredentialStore(&dlBlockingCredentialStore{block: block, entered: entered})
+		factory.RegisterBuilder(entity.AIProviderOpenAI, func(service.ProviderBuildInput) service.AIProvider { return dlProvider{} })
+		srv := dlServer(t, factory, entity.AIProviderOpenAI, false)
+		body := []byte(`{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":"analise"}`)
+		results := make(chan result, limit)
+		for range limit {
 			go func() {
-				defer wg.Done()
 				resp, err := srv.Client().Post(srv.URL+"/api/v1/ai/generate-response", "application/json", bytes.NewReader(body))
-				if err != nil {
-					statuses <- 0
-					return
-				}
-				resp.Body.Close()
-				statuses <- resp.StatusCode
+				results <- result{resp, err}
 			}()
 		}
-		wg.Wait()
-		close(statuses)
-		for st := range statuses {
-			if st == http.StatusTooManyRequests {
-				return false
-			}
+		for range limit {
+			res := <-results
+			require.NoError(t, res.err)
+			defer res.resp.Body.Close()
+			dlError(t, res.resp, http.StatusBadGateway, "BAD_GATEWAY", "AI generation timed out or was canceled")
+			require.True(t, res.resp.Close, "HTTP/1 timeout must prevent connection reuse")
 		}
-		return true
-	}, 3*time.Second, 20*time.Millisecond, "pending slots must be released when Execute returns")
+		// No execution can leave the store until unblock, even after the 502s.
+		require.Len(t, entered, limit)
+		require.Equal(t, limit, handlers.PendingAIGenerationsForTest())
+		start := time.Now()
+		limited := dlPost(t, srv, "analise")
+		dlError(t, limited, http.StatusTooManyRequests, "RATE_LIMITED", "AI generation is busy")
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+		require.Len(t, entered, limit)
+		unblock()
+		waitIdle()
+	}
 }
 ```
 
@@ -1644,6 +1731,7 @@ func TestGenerateResponse_HTTPDeadlineBoundsSlowBodyRead(t *testing.T) {
 	require.NoError(t, err, "the handler must answer before the server WriteTimeout")
 	defer resp.Body.Close()
 	_ = dlError(t, resp, http.StatusBadGateway, "BAD_GATEWAY", "AI generation timed out or was canceled")
+	require.True(t, resp.Close)
 	assert.Less(t, time.Since(start), time.Second)
 }
 ```
@@ -1884,7 +1972,7 @@ Expected: FAIL at runtime — falta a nota fixa no custom / prompt não-custom i
 
 **Interfaces:**
 - Consumes: Tasks 4/5/6, Task 2.
-- Produces: teste de erro operacional de lookup (`failed to load inference message` sem chamar provider — o vínculo é validado antes e `FindByID` falha depois), falha na consulta de vínculo (`linkErr`) degradando com a nota fixa custom, sem erro e sem chamar `FindByID` (`order == ["link"]`), três URLs fora do escopo (`attachments/other`, `inbound/webchat/other`, host estrangeiro) degradando com nota `"fora do escopo"` sem aparecer na auditoria, e não-custom sem anexos no request.
+- Produces: teste de erro operacional em cada consulta (`failed to load inference message`, sem provider; `linkErr` impede `FindByID`, `order == ["link"]`), três URLs fora do escopo (`attachments/other`, `inbound/webchat/other`, host estrangeiro) degradando com nota `"fora do escopo"` sem aparecer na auditoria, e não-custom sem anexos no request.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1918,18 +2006,15 @@ func TestGenerateAIResponse_MultimodalInput_LookupFailureScopeAndNonCustom(t *te
 	require.Nil(t, p.lastReq)
 	assert.Equal(t, []string{"link", "message"}, linkedForFailure.order)
 
-	// A link lookup failure degrades with the fixed note instead of erroring
-	// and never reaches FindByID (which would load attachments).
+	// An operational failure must stop before attachment loading or inference.
 	linkFailing := &mmMessageRepo{linkErr: errors.New("db down"), msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-1", Type: "image", URL: "https://api.test/api/v1/media/attachments/tenant-1/a.png"}}}}}
 	lp := &mmProvider{out: &service.CompletionResponse{Content: "ok"}}
 	lc, _ := mmSetup(t, "webchat", linkFailing, lp, newMMStore(), nil)
 	li := mmInput()
 	li.Bot = mmBot(entity.AIProviderCustom)
 	_, err = lc.Execute(context.Background(), li)
-	require.NoError(t, err)
-	lastLink := lp.lastReq.Messages[len(lp.lastReq.Messages)-1]
-	assert.Empty(t, lastLink.Attachments)
-	assert.Contains(t, lastLink.Content, "não pertence à conversa atual")
+	require.ErrorContains(t, err, "failed to load inference message")
+	require.Nil(t, lp.lastReq)
 	assert.Equal(t, []string{"link"}, linkFailing.order, "link lookup failure must not trigger FindByID/attachment load")
 
 	for _, raw := range []string{
@@ -1986,7 +2071,7 @@ Expected: FAIL at runtime — erro de lookup não propaga / anexos não filtrado
 
 **Interfaces:**
 - Consumes: Tasks 4/5/6, Task 2, `logger.Init("warn","json")`.
-- Produces: teste child-process que verifica `ai_attachment_message_lookup_failed` (FindByID após vínculo válido), `ai_attachment_message_missing`, `ai_attachment_message_unlinked`, `ai_attachment_degraded` (`reason=media_out_of_scope` e `reason=link_lookup_failed`), `ai_attachment_not_forwarded_non_custom` (`provider=openai`), sem erro bruto (`db-secret`/`db-link-secret`) nem URL fora do escopo.
+- Produces: teste child-process que verifica `ai_attachment_message_lookup_failed` nas duas leituras (`reason=link_lookup_failed` na primeira), `ai_attachment_message_missing`, `ai_attachment_message_unlinked`, `ai_attachment_degraded` (`reason=media_out_of_scope`), `ai_attachment_not_forwarded_non_custom` (`provider=openai`), sem erro bruto (`db-secret`/`db-link-secret`) nem URL fora do escopo.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2081,14 +2166,15 @@ func TestGenerateAIResponse_MultimodalInput_Logs(t *testing.T) {
 	_, err = uc5.Execute(context.Background(), in5)
 	require.NoError(t, err)
 
-	// Link lookup failure degrades with the fixed note and never loads attachments.
+	// Link lookup failure propagates without loading attachments.
 	p6 := &mmProvider{out: &service.CompletionResponse{Content: "ok"}}
 	linkFail := &mmMessageRepo{linkErr: errors.New("db-link-secret"), msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-4", Type: "image", URL: "https://api.test/api/v1/media/attachments/tenant-1/x.png"}}}}}
 	uc6, _ := mmSetup(t, "webchat", linkFail, p6, newMMStore(), nil)
 	in6 := mmInput()
 	in6.Bot = mmBot(entity.AIProviderCustom)
 	_, err = uc6.Execute(context.Background(), in6)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "failed to load inference message")
+	require.Nil(t, p6.lastReq)
 	require.Equal(t, []string{"link"}, linkFail.order)
 }
 ```
@@ -2117,7 +2203,8 @@ Expected: FAIL at runtime — logs distintos ausentes.
 
 **Interfaces:**
 - Consumes: `service.MediaAttachment`/`service.Message`, `media.ScopedInputURL`, `errors.AppError`/`ErrCodeMessageNotFound`, `logger`, `zap`.
-- Produces: `type preparedInput struct { auditMessages, requestMessages []service.Message }`; `type messageLinkReader interface { FindMessageConversationID(ctx, messageID) (string, error) }` (pré-checagem de vínculo antes de `FindByID`, que carrega anexos); `func (uc *GenerateAIResponseUseCase) prepareInputMessages(ctx, input, conversation, channel, bot, messages) (preparedInput, error)`; `func appendResponseNotes(base string, notes []string) string`. Logs distintos: `ai_attachment_message_lookup_failed` (erro operacional de `FindByID` após vínculo válido propaga `failed to load inference message`), `ai_attachment_message_missing` (ausência), `ai_attachment_message_unlinked` (vínculo inválido detectado antes de `FindByID`: sem consultar anexos, nota fixa só para custom), `ai_attachment_degraded` (`reason=media_out_of_scope` para fora do escopo; `reason=link_lookup_failed` quando a checagem de vínculo falha — degrada com a nota fixa custom, sem erro e sem `FindByID`), `ai_attachment_not_forwarded_non_custom` (não-custom), `ai_attachment_message_repo_unconfigured` (custom com `MessageID` sem `SetMultimodalDeps`: segue texto-only, sem erro). Repos sem `messageLinkReader` mantêm o fallback legado (`FindByID` + checagem pós-carga); a dependência de implementar `FindMessageConversationID` no repositório de produção está declarada nas decisões 19 e no Handoff V7. `SetMultimodalDeps(nil, ...)` continua inválido (Task 1).
+- Consumes: `messageLinkReader` da Task 2, exercitado pelo fake da Task 5. A implementação PostgreSQL (Task 49) é obrigatória para integrar a V4.
+- Produces: `preparedInput`, `prepareInputMessages` e `appendResponseNotes`. Aplicar a decisão 19: ausência e divergência são casos distintos; erros operacionais das duas consultas interrompem a geração. Preservar `ai_attachment_degraded` para mídia fora do escopo, `ai_attachment_not_forwarded_non_custom` para não-custom e `ai_attachment_message_repo_unconfigured` para custom sem setter.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -2142,16 +2229,6 @@ import (
 type preparedInput struct {
 	auditMessages   []service.Message
 	requestMessages []service.Message
-}
-
-// messageLinkReader is the narrow repository capability needed to validate the
-// triggering message's ownership before loading attachments: the database
-// FindByID eagerly loads attachments in the same call
-// (internal/infrastructure/database/message_repo.go:151-175). Repositories
-// without it keep the legacy post-load check (declared dependency, decisions
-// 19 and Handoff V7).
-type messageLinkReader interface {
-	FindMessageConversationID(ctx context.Context, messageID string) (string, error)
 }
 
 // prepareInputMessages loads only the triggering message's attachments, checks
@@ -2183,28 +2260,17 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 				rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: mensagem não pertence à conversa atual.]")
 			}
 		}
-		loadAttachments := true
-		if linkReader, ok := uc.messageRepo.(messageLinkReader); ok {
-			convID, linkErr := linkReader.FindMessageConversationID(ctx, input.MessageID)
-			switch {
-			case linkErr == nil && convID != conversation.ID:
-				unlinked()
-				loadAttachments = false
-			case linkErr != nil:
-				var linkAppErr *errors.AppError
-				if stderrors.As(linkErr, &linkAppErr) && linkAppErr.Code == errors.ErrCodeMessageNotFound {
-					logger.Warn("ai_attachment_message_missing", fields...)
-				} else {
-					logger.Warn("ai_attachment_degraded", append(fields, zap.String("reason", "link_lookup_failed"))...)
-					if bot.Provider == entity.AIProviderCustom {
-						rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: mensagem não pertence à conversa atual.]")
-					}
-				}
-				loadAttachments = false
-			}
-		}
 		var msg *entity.Message
-		if loadAttachments {
+		convID, linkErr := uc.messageRepo.FindMessageConversationID(ctx, input.MessageID)
+		switch {
+		case linkErr != nil && stderrors.As(linkErr, &appErr) && appErr.Code == errors.ErrCodeMessageNotFound:
+			logger.Warn("ai_attachment_message_missing", fields...)
+		case linkErr != nil:
+			logger.Error("ai_attachment_message_lookup_failed", append(fields, zap.String("reason", "link_lookup_failed"))...)
+			return preparedInput{}, errors.Wrap(linkErr, errors.ErrCodeInternal, "failed to load inference message")
+		case convID != conversation.ID:
+			unlinked()
+		default:
 			var mErr error
 			msg, mErr = uc.messageRepo.FindByID(ctx, input.MessageID)
 			switch {
@@ -4762,11 +4828,19 @@ por:
 	// this cap is the fallback when the handler is mounted without it.
 	ctx, cancel := context.WithTimeout(c.Request.Context(), httpGenerateResponseTimeout)
 	defer cancel()
+	respondTimeout := func() {
+		// The expired read deadline can cancel the HTTP/1 connection context.
+		if c.Request.ProtoMajor == 1 {
+			c.Header("Connection", "close")
+		}
+		RespondError(c, errors.New(errors.ErrCodeBadGateway, "AI generation timed out or was canceled"))
+	}
 	// Context deadlines do not interrupt ShouldBindJSON's synchronous body
 	// read: arm a cutoff that never extends the server's ReadTimeout (the
 	// smaller of the budget and the remaining ReadTimeout prevails).
 	if deadline, ok := ctx.Deadline(); ok {
 		stopRead := armAIReadCutoff(c.Writer, deadline)
+		// Join the timer without clearing a deadline needed during body drain.
 		defer stopRead()
 	}
 
@@ -4778,14 +4852,14 @@ por:
 	var req GenerateResponseRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		if aiHTTPDeadlineExpired(ctx) {
-			RespondError(c, errors.New(errors.ErrCodeBadGateway, "AI generation timed out or was canceled"))
+			respondTimeout()
 			return
 		}
 		RespondValidationError(c, "Invalid request body", nil)
 		return
 	}
 	if aiHTTPDeadlineExpired(ctx) {
-		RespondError(c, errors.New(errors.ErrCodeBadGateway, "AI generation timed out or was canceled"))
+		respondTimeout()
 		return
 	}
 ```
@@ -4825,8 +4899,8 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 42 (testes de prazo custom/nativo/limite de pendências), Task 44 (teste de panic), Task 46 (`ctx` e checagem de bind), Task 37 (`HTTPOutput`), Task 39 (`acquireAIGeneratePending`, `httpGeneratePending`).
-- Produces: `respondTimeout` (`errors.New(errors.ErrCodeBadGateway, "AI generation timed out or was canceled")`); antes de iniciar a goroutine, `releasePending, ok := acquireAIGeneratePending()` — se `!ok` (8 execuções pendentes), responde `errors.New(errors.ErrCodeRateLimited, "AI generation is busy")` (429 sanitizado) sem iniciar `Execute`; `releasePending()` roda no `defer` da goroutine (após `Execute` retornar, inclusive panic, antes de enviar `done`), limitando o trabalho pendente que sobrevive ao 502; `generated{output, err}`; `done` bufferizado (1); `defer` que captura panic (`completed=false` → `_ = recover()` e `res = generated{err: errors.New(errors.ErrCodeInternal, "An unexpected error occurred")}`), libera o slot e envia o resultado; `respond` responde erro ou `RespondSuccess(c, h.generateResponseUC.HTTPOutput(res.output))`; `select` entre `done` e `ctx.Done()` (se `done` já pronto, responde; senão `respondTimeout()`), descartando o resultado tardio sem bloquear a goroutine. Request e orçamento NATS inalterados; `ai_provider.go` não é tocado.
+- Consumes: Task 42 (testes de prazo custom/nativo/limite de pendências), Task 44 (teste de panic), Task 46 (`ctx`, `respondTimeout` e checagem de bind), Task 37 (`HTTPOutput`), Task 39 (`acquireAIGeneratePending`, `httpGeneratePending`).
+- Produces: admissão não bloqueante antes de `Execute` (oito pendências → 429 `RATE_LIMITED`), espera limitada pelo contexto e `recover` local com 500 sanitizado. Liberar o slot no `defer` da goroutine após `Execute` terminar, inclusive panic, antes de enviar o resultado ao canal de capacidade 1. Ao expirar, entregar o resultado já pronto ou chamar `respondTimeout()` da Task 46. Request e orçamento NATS inalterados; `ai_provider.go` intocado.
 
 - [ ] **Step 1: Replace the synchronous Execute block**
 
@@ -4845,9 +4919,6 @@ Em `internal/api/handlers/ai.go`, em `GenerateResponse`, substituir o bloco:
 por:
 
 ```go
-	respondTimeout := func() {
-		RespondError(c, errors.New(errors.ErrCodeBadGateway, "AI generation timed out or was canceled"))
-	}
 	releasePending, ok := acquireAIGeneratePending()
 	if !ok {
 		RespondError(c, errors.New(errors.ErrCodeRateLimited, "AI generation is busy"))
@@ -4907,7 +4978,7 @@ Expected: PASS.
 ## Checkpoint de verificação global (controller)
 
 - **Antes de cada commit de task:** atualizar o code graph index (`code-review-graph update`; se o tool reportar grafo construído em outro branch, `code-review-graph build`), conforme `AGENTS.md`. Commits somente com o arquivo listado em `Files:` da task.
-- Após a Task 47 aprovada e commitada, no SHA final da branch `feat/ai-multimodal-v4-use-case`:
+- Após todas as 49 tasks aprovadas e commitadas, no SHA final da branch `feat/ai-multimodal-v4-use-case`, exigir autorização registrada na spec e repetir **Verify** da Task 49 com PostgreSQL (SKIP bloqueia a integração):
 
 1. `go build ./...` — Expected: exit 0.
 2. Pacotes-alvo da V4 (sem cache):
@@ -4929,7 +5000,7 @@ go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMi
 
 ## Critérios de aceite da spec V4 (verificação)
 
-- [ ] Entrada: anexo vinculado e no escopo chega ao provider assinado; vínculo é verificado **antes** de `FindByID`/carregamento de anexos (`FindMessageConversationID`; vínculo inválido não chama `FindByID`, falha na checagem degrada com nota fixa custom sem erro, `FindByID` só roda com vínculo válido); fora do escopo/outra conversa/ausência têm logs distintos; vínculo inválido gera nota fixa só para custom e não muda o prompt não-custom; requisições com e sem anexos alheios são idênticas; não-custom loga `ai_attachment_not_forwarded_non_custom` para anexos vinculados e segue texto-only; histórico não vazio permanece texto puro; custom sem `SetMultimodalDeps` segue texto-only sem erro (guarda da Task 12 sem `MessageID`; propagação de `MessageID` verificada na Task 8 após a Task 14) (Tasks 5, 8–14; dependência do método de repositório declarada nas decisões 19 e Handoff V7).
+- [ ] Entrada (Tasks 1–2, 5, 8–14, 48–49): setter recusa repositório sem `FindMessageConversationID`. Somente vínculo confirmado permite `FindByID`; erro operacional propaga sem chamar provider. Ausência, divergência e mídia fora do escopo têm logs distintos. Divergência gera nota fixa só custom, independente de anexos alheios. Anexo válido chega assinado; não-custom loga `ai_attachment_not_forwarded_non_custom` e segue texto puro, assim como o histórico. Sem setter, preservar o teste texto-only da Task 12; propagação de `MessageID` na Task 8 após a Task 14.
 - [ ] Saída: processamento/persistência/auditoria/exposição só para bots `custom`; escalado não grava objetos nem `output_attachments`; aceito grava exatamente os objetos válidos sob `attachments/<tenantID>/ai/<uuid><ext>`, referenciados na auditoria (`promptData["output_attachments"]`, sem `Data`) e no output; rejeições individuais com log e nota visível; `OutputAttachmentIssue.Reason` normalizado ao conjunto fechado `invalid_media|undetectable_mime|invalid_part`; download de URL de saída respeita `egress.Policy` (permitido/bloqueado); teto agregado de 64 MiB respeitado; toda chave descartada recebe tentativa limitada de remoção (Tasks 18–36).
 - [ ] Achado 4: objeto descartado tardiamente é removido **inclusive quando `Upload` retorna erro**, sem bloquear a finalização; teste de escrita parcial + erro após o prazo e antes do prazo (Tasks 26 e 33).
 - [ ] Auditoria: falha de `saveAIResponse` preserva a saída válida (texto e anexo válido persistido/exposto) e emite `ai_response_audit_failed` sanitizado em custom e não-custom (Tasks 30, 31 e 35).
