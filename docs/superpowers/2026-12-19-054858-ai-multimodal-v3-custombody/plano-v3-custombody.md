@@ -93,11 +93,11 @@ func (c ResponsesContentItem) FormatMIME() string
    - `status == "completed"` com `result` ausente/nulo/vazio, ou qualquer outro status (inclusive `""`, `"queued"`, ou `status` de tipo errado que decodifica como `""`): item malformado → `MediaDiscard{Reason: "invalid_media"}`, consumindo índice.
    - Resposta só com `failed`/`in_progress` e sem texto: `ErrInvalidResponse`, `files` vazio e `discarded` vazio (sem nota/issue).
    - **Expectativa corrigida do teste do monólito:** o teste T61 do monólito (`TestOutputResponses_Extraction`, no pacote `openai`, V6) esperava `len(AttachmentIssues) == 4` (contando `failed` e `in_progress` como `invalid_media`). Com o achado 6, a expectativa correta passa a ser **2** issues: `invalid_media` (`completed` com `"!!not-base64!!"`) e `undetectable_mime` (24 bytes nulos). A V3 fixa essa expectativa no nível de `custombody` (`TestValidateResponsesAndMedia_MixedResponseCorrectedMonolithT61`, descartes nos índices 6 e 7); a V6 deve adotar 2 issues ao escrever seu plano/teste (a V3 não toca `internal/adapters/ai/openai`).
-2. **`status` de tipo errado via JSON:** `ResponsesOutputItem.UnmarshalJSON` retorna erro ao decodificar `status` não-string; `ResponsesResponse.UnmarshalJSON` isola o item `image_generation_call` malformado reduzindo-o a `{Type: "image_generation_call"}` (status `""`), que a validação classifica como `invalid_media`. Assim o texto e as demais mídias válidas do mesmo `output[]` sobrevivem (é o caso `status: 123` do teste misto T61, issue no índice 3).
+2. **`status` de tipo errado via JSON:** `ResponsesOutputItem.UnmarshalJSON` retorna imediatamente o erro de decode de `status`, antes de interpretar `result` ou `content`. Assim, mesmo quando `content` contém `output_text` malformado, `ResponsesResponse.UnmarshalJSON` recebe o erro de `status` e reduz o item a `{Type: "image_generation_call"}`. A validação gera um único `invalid_media` (índice 1 no subteste `malformed_status_via_json_decode_is_invalid_media_and_keeps_valid_siblings`), preservando o texto e a mídia dos irmãos válidos.
 3. **Isolamento de `output[]`, ordem status→content e texto estrito:** `ResponsesResponse.UnmarshalJSON` decodifica item a item. `ResponsesOutputItem.UnmarshalJSON` lê `type` e `status` **antes** de interpretar `content` (que entra como `json.RawMessage`); para `image_generation_call` com `status == "failed"` ou `"in_progress"`, retorna cedo com `Type`/`Status` preenchidos e ignora `content` (mesmo de tipo incorreto ou com partes malformadas) — a validação então ignora o item sem `invalid_media`, sem `MediaDiscard` e sem consumir índice. Para os demais itens, `content[]` é decodificado por parte via `json.RawMessage`: parte `output_text` decodifica **somente** `text` (`*string`, estrito: `text` de tipo errado → `ErrInvalidResponse`) e ignora campos de mídia na mesma parte (compatível com o decoder atual, `custombody.go:156–162`, que apenas não tinha esses campos); parte de mídia com campo de tipo errado vira `{Type: <tipo>}` sem payload (descartada individualmente na validação). No nível de `output[]`, item `image_generation_call` com erro de decode (ex.: `status` de tipo errado) vira `{Type}` (→ `invalid_media` na validação); item `message` com erro de decode propaga o erro (derruba a resposta, conforme #16); outros tipos com erro são ignorados; entrada de `output[]` não-objeto é ignorada.
 4. **`URLValue`:** aceita string JSON ou objeto com `url` string; qualquer outra forma (número, booleano, array, objeto com `url` não-string, `null`) vira `""` sem erro de decode. `ResponsesContentItem.FormatMIME()` lê `format` como string JSON ou objeto `{"type": string}`; qualquer outra forma vira `""`.
 5. **Índice de `MediaDiscard`:** 1-based, na ordem de aparição em `resp.Output`, contando **todo candidato de mídia** passado por `add` (aceito ou descartado): partes de mídia conhecidas em `content[]` e `image_generation_call` avaliados. Partes não-mídia (texto, citações/anotações) e `image_generation_call` ignorados (`failed`/`in_progress`) não consomem índice. `OutputMedia`/`MediaDiscard` não são usados para alinhar anexos a itens no downstream (o índice só nomeia a nota/log `anexo-<n>`); ainda assim a regra fica fixada pelo teste misto.
-6. **Alternativas e validade inline:** ordem das alternativas: URLs do tipo da parte (campo específico, depois `url`), depois dados inline (`data`, depois `file_data`). Alternativa `data:` é decodificada por `media.ParseBase64DataURL`; alternativa sem prefixo `data:` é tratada como base64 canônico por `media.DecodeBase64`. Ambas usam o limite restante agregado (`remaining`, inicial `media.MaxMediaBytes`); só bytes aceitos debitam `remaining`. A URL http(s) só é aceita com `Scheme` http/https, `Hostname()` não vazio, sem userinfo e sem fragmento. Para bytes inline, `MIME` final = `media.ResolveInlineMIME(declarado(data URL/mime_type), data)`; para URL, `MIME` = MIME normalizado concreto (`media.NormalizeMIME(p.MimeType)`) ou `""` — nunca o valor cru, nunca `application/octet-stream` (normalização vazia, só espaços, vazia após trim ou `application/octet-stream` viram `""`) —, e `Format` = `FormatMIME()` é sempre preservado (o adapter V6 faz o fallback `Format`→MIME). Se nenhuma alternativa vence: `reason = "invalid_media"`, ou `"undetectable_mime"` se alguma alternativa chegou a decodificar bytes e falhou no MIME detectável.
+6. **Alternativas e validade inline:** ordem das alternativas: URLs do tipo da parte (campo específico, depois `url`), depois dados inline (`data`, depois `file_data`). Alternativa `data:` é decodificada por `media.ParseBase64DataURL`; alternativa sem prefixo `data:` é tratada como base64 canônico por `media.DecodeBase64`. Ambas usam o limite restante agregado (`remaining`, inicial `media.MaxMediaBytes`); só bytes aceitos debitam `remaining`. A URL http(s) só é aceita com `Scheme` http/https, `Hostname()` não vazio, sem userinfo e sem fragmento. Para bytes inline, `MIME` final = `media.ResolveInlineMIME(declarado(data URL/mime_type), data)`; para URL, `MIME` só preserva `mime_type` após normalização e validação local como `tipo/subtipo` sem curingas, excluindo `application/octet-stream`. Declaração vazia ou inválida vira `""` sem descartar a URL ou apagar `Format` = `FormatMIME()` (o adapter V6 faz o fallback `Format`→MIME). Se nenhuma alternativa vence: `reason = "invalid_media"`, ou `"undetectable_mime"` se alguma alternativa chegou a decodificar bytes e falhou no MIME detectável.
 7. **Teto de áudio por data URL:** para qualquer parte de mídia com `Kind == "audio"` (`input_audio`, `output_audio`, `audio_url`), uma alternativa que começa com `data:` (após `TrimSpace`) e tem `len(raw) > media.ResponsesAudioMaxBytes` (50 MiB) é rejeitada **antes do decode** e sem consumir `remaining`; uma alternativa válida posterior no mesmo item preserva o anexo. Para tipos não-áudio, data URLs continuam limitadas apenas por `remaining` (≤64 MiB).
 8. **Ordem de validação:** `failed`/`resp.Error != nil` → `ErrResponseFailed`; parte `output_text` com `Text == nil` → `ErrInvalidResponse` (vence a checagem de credencial); credencial em `resp.Text()` (texto concatenado) → `ErrCredentialLeak`; extração; sem texto (`output_text`/top-level) e sem mídia válida → `ErrInvalidResponse` devolvendo os descartes já coletados (para log na V6). `incomplete` com texto ou mídia válida é aceito.
 9. **`ValidateResponses`:** delega uma única vez a `ValidateResponsesAndMedia` (`_, _, err := ...; return err`), preservando assinatura e sentinelas; `openai.Client.CreateResponse` e o probe em `internal/api/handlers/bot.go` passam a aceitar mídia só reconhecível e continuam rejeitando `failed`/`error`/texto null/credencial.
@@ -134,6 +134,7 @@ Arquivos existentes hoje em `internal/adapters/ai/custombody/`: apenas `custombo
 - `ResponsesOutputItem` expõe `Status` e `Result *string` (string vira ponteiro; `null`/não-string deixa nil) e `ResponsesContentItem` expõe `VideoURL` e demais campos de mídia.
 - `UnmarshalJSON` de `ResponsesOutputItem` isola parte de mídia malformada (`{Type}` sem payload, sem erro); em parte `output_text` decodifica só `text` — campos de mídia malformados na mesma parte são ignorados e apenas `text` de tipo errado retorna `ErrInvalidResponse`.
 - `status` é lido antes de `content`: `image_generation_call` `failed`/`in_progress` com `content` de tipo incorreto ou partes malformadas decodifica com `Status` preservado e sem erro.
+- `image_generation_call` com `status: 123` e `content` com `output_text.text: 123` é reduzido a `{Type}`, sem erro no decode da resposta.
 - `UnmarshalJSON` de `ResponsesResponse` isola item `image_generation_call` malformado (`{Type}`), preserva texto e itens válidos, e ainda derruba a resposta quando `output_text.text` tem tipo errado.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
@@ -233,15 +234,13 @@ func TestResponsesUnmarshalJSON_IsolatesParts(t *testing.T) {
 	var resp ResponsesResponse
 	require.NoError(t, json.Unmarshal([]byte(`{"status":"completed","output":[
 		{"type":"message","content":[{"type":"output_text","text":"ok"}]},
-		{"type":"image_generation_call","status":123,"result":"AAAA"},
+		{"type":"image_generation_call","status":123,"result":"AAAA","content":[{"type":"output_text","text":123}]},
 		{"type":"reasoning","content":[{"type":"summary_text","text":123}]}
 	]}`), &resp))
 	require.Len(t, resp.Output, 3)
 	require.Equal(t, "ok", resp.Text())
 	require.Equal(t, "message", resp.Output[0].Type)
-	require.Equal(t, "image_generation_call", resp.Output[1].Type)
-	require.Equal(t, "", resp.Output[1].Status)
-	require.Nil(t, resp.Output[1].Result)
+	require.Equal(t, ResponsesOutputItem{Type: "image_generation_call"}, resp.Output[1])
 
 	var badResp ResponsesResponse
 	err = json.Unmarshal([]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":123}]}]}`), &badResp)
@@ -307,7 +306,7 @@ Expected: FAIL [build failed] — `undefined: URLValue` / `part.VideoURL` / `ite
 
 **Acceptance criteria:**
 - Bloco dos tipos substituído exatamente com tags/assinaturas do contrato; `URLValue.UnmarshalJSON` nunca falha; `FormatMIME` cobre string e `{"type":...}`.
-- `ResponsesOutputItem.UnmarshalJSON` lê `type`/`status` antes de `content` (`json.RawMessage`): `image_generation_call` `failed`/`in_progress` retorna antes de interpretar `content`/`result` (ignora mesmo `content` de tipo incorreto ou partes malformadas); nos demais, decodifica `content[]` por parte — `output_text` decodifica só `text` (estrito: tipo errado → `ErrInvalidResponse`) e ignora campos de mídia; parte de mídia malformada vira `{Type}` sem payload.
+- `ResponsesOutputItem.UnmarshalJSON` lê `type`/`status` antes de `content` (`json.RawMessage`): em `image_generation_call`, retorna imediatamente o erro de decode de `status`; `failed`/`in_progress` retornam sem erro antes de interpretar `content`/`result`. Nos demais casos, decodifica `content[]` por parte — `output_text` decodifica só `text` (estrito: tipo errado → `ErrInvalidResponse`) e ignora campos de mídia; parte de mídia malformada vira `{Type}` sem payload.
 - `ResponsesResponse.UnmarshalJSON` preserva os demais campos via alias, isola erro de decode de `image_generation_call` reduzindo a `{Type}`, propaga erro de item `message`, ignora outros tipos com erro e entradas não-objeto.
 - Nenhuma outra parte do arquivo muda (`ScanJSON`/`ScanLegacyJSON`/`ValidateResponses`/`Text` intactos nesta task).
 
@@ -455,13 +454,13 @@ func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*o = ResponsesOutputItem{Type: wire.Type}
-	var statusErr error
 	if wire.Type == "image_generation_call" && len(wire.Status) > 0 {
-		statusErr = json.Unmarshal(wire.Status, &o.Status)
-	}
-	if wire.Type == "image_generation_call" && statusErr == nil &&
-		(o.Status == "failed" || o.Status == "in_progress") {
-		return nil
+		if err := json.Unmarshal(wire.Status, &o.Status); err != nil {
+			return err
+		}
+		if o.Status == "failed" || o.Status == "in_progress" {
+			return nil
+		}
 	}
 	if len(wire.Result) > 0 && string(wire.Result) != "null" {
 		var result string
@@ -496,7 +495,7 @@ func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
 		}
 		o.Content = append(o.Content, part)
 	}
-	return statusErr
+	return nil
 }
 ```
 
@@ -525,9 +524,9 @@ Expected: PASS.
 - Partes conhecidas (`output_image`, `input_image`, `output_file`, `output_audio`, `input_file`, `video_url`) aceitas; alternativa URL inválida→válida; `video_url` lido do campo.
 - `failed`/`error`, `output_text` null, credencial e `incomplete` preservados.
 - Data URL de áudio em `audio_url` com exatamente 50 MiB aceita; com 4 bytes a mais rejeitada antes do decode (`invalid_media`), preservando URL alternativa válida no mesmo item.
-- **Achado 6:** `failed` e `in_progress` em `image_generation_call` não geram anexo, `MediaDiscard` nem índice (inclusive via JSON com `content` de tipo incorreto ou partes malformadas); malformados (`completed` inválido/vazio, status ausente/errado/desconhecido) geram `invalid_media`; resposta mista corrigida (equivalente ao T61 do monólito) retorna 5 mídias e só 2 descartes (`invalid_media` índice 6, `undetectable_mime` índice 7).
+- **Achado 6:** `failed` e `in_progress` em `image_generation_call` não geram anexo, `MediaDiscard` nem índice (inclusive via JSON com `content` de tipo incorreto ou partes malformadas); malformados (`completed` inválido/vazio, status ausente/errado/desconhecido) geram `invalid_media`. `status: 123` combinado com `output_text.text: 123` no mesmo item gera exatamente um `invalid_media`, sem perder os irmãos válidos. A resposta mista corrigida (equivalente ao T61 do monólito) retorna 5 mídias e só 2 descartes (`invalid_media` índice 6, `undetectable_mime` índice 7).
 - **Compatibilidade de texto:** parte `output_text` com campo de mídia malformado (`data:123`, `filename:123`, `image_url:123`) é decodificada e preserva o texto; só `text` inválido derruba o decode.
-- **Metadados de URL:** ramo de URL devolve MIME normalizado concreto (`Image/PNG`→`image/png`) ou `""` (vazio, em branco e `application/octet-stream`), preservando `Format` para o fallback da V6.
+- **Metadados de URL:** ramo de URL devolve MIME normalizado concreto (`Image/PNG`→`image/png`) ou `""` (vazio, em branco, `application/octet-stream`, `garbage`, sintaxe inválida ou curinga), preservando `Format` para o fallback da V6.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -666,28 +665,23 @@ func TestValidateResponsesAndMedia_URLMIMEMetadata(t *testing.T) {
 		{"empty", "", ""},
 		{"octet_stream", "application/octet-stream", ""},
 		{"blank", "   ", ""},
+		{"bare_token", "garbage", ""},
+		{"missing_subtype", "image/", ""},
+		{"invalid_subtype", "image/p ng", ""},
+		{"wildcard", "image/*", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := &ResponsesResponse{Output: []ResponsesOutputItem{{Type: "message", Content: []ResponsesContentItem{
-				{Type: "output_image", ImageURL: URLValue("https://cdn.example/a.png"), MimeType: tc.mimeType},
+				{Type: "output_image", ImageURL: URLValue("https://cdn.example/a.png"), MimeType: tc.mimeType, Format: json.RawMessage(`{"type":"image/png"}`)},
 			}}}}
 			files, discarded, err := ValidateResponsesAndMedia(resp, "")
 			require.NoError(t, err)
 			require.Empty(t, discarded)
 			require.Len(t, files, 1)
 			require.Equal(t, tc.wantMIME, files[0].MIME)
+			require.Equal(t, "image/png", files[0].Format)
 		})
 	}
-
-	formatFallback := &ResponsesResponse{Output: []ResponsesOutputItem{{Type: "message", Content: []ResponsesContentItem{
-		{Type: "output_audio", AudioURL: URLValue("https://cdn.example/a.wav"), MimeType: "application/octet-stream", Format: json.RawMessage(`{"type":"audio/wav"}`)},
-	}}}}
-	files, discarded, err := ValidateResponsesAndMedia(formatFallback, "")
-	require.NoError(t, err)
-	require.Empty(t, discarded)
-	require.Len(t, files, 1)
-	require.Equal(t, "", files[0].MIME)
-	require.Equal(t, "audio/wav", files[0].Format)
 }
 
 func TestValidateResponsesAndMedia_IgnoresNonCompletedImageGeneration(t *testing.T) {
@@ -736,12 +730,14 @@ func TestValidateResponsesAndMedia_IgnoresNonCompletedImageGeneration(t *testing
 	t.Run("malformed_status_via_json_decode_is_invalid_media_and_keeps_valid_siblings", func(t *testing.T) {
 		raw := `{"status":"completed","output":[
 			{"type":"message","content":[{"type":"output_text","text":"ok"}]},
-			{"type":"image_generation_call","status":123,"result":"` + validateMediaPNG + `"},
+			{"type":"image_generation_call","status":123,"result":"` + validateMediaPNG + `","content":[{"type":"output_text","text":123}]},
 			{"type":"image_generation_call","status":"failed","result":"` + validateMediaPNG + `"},
 			{"type":"image_generation_call","status":"completed","result":"` + validateMediaPNG + `"}
 		]}`
 		var resp ResponsesResponse
 		require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+		require.Equal(t, "ok", resp.Text())
+		require.Equal(t, ResponsesOutputItem{Type: "image_generation_call"}, resp.Output[1])
 		files, discarded, err := ValidateResponsesAndMedia(&resp, "")
 		require.NoError(t, err)
 		require.Len(t, files, 1)
@@ -877,7 +873,7 @@ Expected: FAIL [build failed] — `undefined: ValidateResponsesAndMedia`.
 **Acceptance criteria:**
 - Contrato exato: `OutputMedia{Kind, URL, MIME, Format, Filename string; Data []byte}`, `MediaDiscard{Index int; Reason string}`, `ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]OutputMedia, []MediaDiscard, error)`.
 - Mesma decisão de validade do extrator Chat (`media.ResolveInlineMIME`); alternativas URL/data em ordem; motivos `invalid_media`/`undetectable_mime`; URL só http/https sem host vazio/userinfo/fragmento.
-- Ramo de URL: `MIME` é o MIME normalizado concreto (`media.NormalizeMIME`) ou `""` — nunca o valor cru nem `application/octet-stream` (vazio/branco/octeto viram `""`); `Format` = `FormatMIME()` preservado para o fallback da V6.
+- Ramo de URL: `MIME` é o MIME normalizado e validado localmente como `tipo/subtipo` sem curingas ou `""` — vazio, octeto genérico e declarações inválidas não afetam a URL nem `Format` = `FormatMIME()`. `NormalizeMIME` de F0 não valida sintaxe (`internal/media/mime.go:12–26`); `ResolveInlineMIME` exige bytes. Use `mime.ParseMediaType` (já usado em `internal/api/handlers/attachment.go:120`) com checagem explícita de `/`, pois o parser também aceita tokens isolados. F0 e a regra inline não mudam.
 - Teto de áudio (`media.ResponsesAudioMaxBytes`) checado sobre a data URL codificada (após trim) antes do decode, sem descartar o item se outra alternativa for válida.
 - **Achado 6:** `image_generation_call` com `status` `failed`/`in_progress` é ignorado (sem anexo, sem descarte, sem índice); `completed` com `result` não vazio tenta inline; demais estados/result ausente/vazio = item malformado (`invalid_media`, consome índice); `undetectable_mime` quando houve bytes decodificados sem MIME detectável.
 - Sem texto (`output_text`/top-level) e sem mídia válida → `ErrInvalidResponse` retornando `discarded`; ordem de validação preserva `ErrResponseFailed`, `ErrInvalidResponse` de `output_text` null e `ErrCredentialLeak`.
@@ -896,6 +892,7 @@ Criar `internal/adapters/ai/custombody/media.go`:
 package custombody
 
 import (
+	"mime"
 	"net/url"
 	"strings"
 
@@ -946,10 +943,6 @@ func ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]Output
 	add := func(meta OutputMedia, urls, datas []string) {
 		index++
 		declared := media.NormalizeMIME(meta.MIME)
-		urlMIME := declared
-		if urlMIME == "application/octet-stream" {
-			urlMIME = ""
-		}
 		undetectable := false
 		tryInline := func(raw string) bool {
 			raw = strings.TrimSpace(raw)
@@ -1001,7 +994,12 @@ func ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]Output
 			}
 			cand := meta
 			cand.URL = raw
-			cand.MIME = urlMIME
+			cand.MIME = ""
+			if parsedMIME, _, err := mime.ParseMediaType(declared); err == nil &&
+				strings.Contains(parsedMIME, "/") && !strings.Contains(parsedMIME, "*") &&
+				parsedMIME != "application/octet-stream" {
+				cand.MIME = parsedMIME
+			}
 			files = append(files, cand)
 			return
 		}
