@@ -10,13 +10,13 @@
 
 ## Global Constraints
 
-- **Gate #16 (Task 1):** nada é implementado antes de confirmar que o merge `52d4a65` (`feat/bot-custom-api-style`, PR #18) está em `origin/main` e em `HEAD`, revalidar os contratos da #16 no `HEAD` (`EffectiveCustomAPIStyle`, `CreateResponse`, `ResponsesRequest`, `ResponsesResponse`, `ValidateResponses`, `postCustomWithScan`, `customAPIStyle string`, `ResponsesMinOutputTokens`, `ScanJSON`, `ScanLegacyJSON`), e rodar `go build ./...` e `go test ./...`. Sem stub nem duplicação de contratos da #16. Task 1 é a única task sem arquivo/commit (gate de verificação, sem diff).
-- **Contrato canônico aditivo:** campos novos com `omitempty` ou `json:"-"`; mensagens sem anexos continuam produzindo payloads **byte a byte idênticos** aos atuais (texto-only nos dois estilos custom e provedores nativos). `MediaAttachment.Data` de saída nunca serializa (`json:"-"`); `CompletionRequest.MessageID` e `CompletionResponse.AttachmentIssues` nunca serializam (`json:"-"`).
+- **Gate #16 (Task 1):** nada é implementado antes de confirmar que o merge `52d4a65` (`feat/bot-custom-api-style`, PR #18) está em `origin/main` e em `HEAD`, revalidar os contratos da #16 no `HEAD` (`EffectiveCustomAPIStyle`, `CreateResponse`, `ResponsesRequest`, `ResponsesResponse`, `ValidateResponses`, `postCustomWithScan`, `customAPIStyle string`, `ResponsesMinOutputTokens`, `ScanJSON`, `ScanLegacyJSON`), rodar `go build ./...` e a suíte com `go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...`. O `-skip` exclui somente três testes pré-existentes que falham/travam deterministicamente neste ambiente Windows (fora do escopo da F0, não editados): `TestAdapterTestSuite/TestDescarteSaiNoLog` (`internal/adapters/whatsapp/adapter_test.go:804-844`; aponta `os.Stderr` para a ponta de escrita de um `os.Pipe` e chama `logger.Sync()` antes de drenar o pipe → `FlushFileBuffers` bloqueia até o timeout de 10 min do pacote), `TestInferMimeType/.aac_extension` (`internal/adapters/whatsapp_official/media_test.go:131`; o registro MIME do Windows devolve `audio/vnd.dlna.adts` para `.aac`, fora da lista aceita pelo teste) e `TestLocalClient_Upload_InvalidDirectory` (`internal/infrastructure/storage/storage_test.go:117-123`; usa `/dev/null/impossible`, que no Windows vira um path criável e o teste segue para nil pointer). Registrar esses testes/causas como baseline de ambiente no Step 2; `go test ./...` sem filtro permanece requisito de CI/Linux. Sem stub nem duplicação de contratos da #16. Task 1 é a única task sem arquivo/commit (gate de verificação, sem diff).
+- **Contrato canônico aditivo:** campos novos opcionais com `omitempty` e obrigatórios explícitos (`MediaAttachment.Type` é `json:"type"`, sem `omitempty`); campos internos/de saída com `json:"-"`; mensagens sem anexos continuam produzindo payloads **byte a byte idênticos** aos atuais (texto-only nos dois estilos custom e provedores nativos). `MediaAttachment.Data` de saída nunca serializa (`json:"-"`); `CompletionRequest.MessageID` e `CompletionResponse.AttachmentIssues` nunca serializam (`json:"-"`).
 - **Tetos:** `media.MaxMediaBytes = 64 << 20` (64 MiB); `media.ResponsesAudioMaxBytes = 50 << 20` (50 MiB, data URL de áudio Responses). `FitsBase64` confere o tamanho decodificado (padding incluído) antes de alocar; `ParseBase64DataURL` lê metadados por busca direta (`IndexByte`/sufixo `;base64`) sem alocação proporcional a separadores e checa o teto antes do decode. O teto de 88 MiB de corpo JSON custom fica nas verticais (F0 não altera limites de request/response).
 - **MIME e WebM (achado 5):** `ValidateOutputMedia` exige MIME concreto detectável, valida declarado vs detectado e aplica allowlist não ativa (PNG/JPEG/GIF/WebP; WAV/MP3/MP4/OGG/WebM áudio; MP4/WebM/QuickTime vídeo; texto puro), rejeitando HTML/SVG/PDF/desconhecido. WebM áudio (sem faixa de vídeo) é `audio/webm`; WebM com faixa de vídeo é `video/webm`; coberto por fixtures reais (`testdata/webm-audio.webm`, `testdata/webm-video.webm`).
 - **Filename seguro:** `SafeFilename` substitui controles C0/C1, CR/LF, aspas (simples e duplas), `;`, `/` e `\` por `_`, faz trim de espaços/pontos, limita a 120 runas e devolve `""` quando não sobra nome utilizável.
 - **Escopo de URL de entrada:** `ScopedInputURL` autoriza só a origem configurada ou path local, canonicaliza `/uploads/media/`→`/api/v1/media/`, rejeita `..`, `//`, userinfo, host estranho, query/fragment herdados e chave fora de `attachments/<tenant>/...` ou `inbound/<tipo>/<canal>/...`.
-- **Fetch e logs:** `FetchMedia` (cliente legado, teto 64 MiB) e `FetchMediaWithPolicy` (egresso da IA via `egress.Policy`, honra `ctx`); `ErrorReason` devolve apenas `too_large`/`invalid_url`/`fetch_failed` (ou `""` para `nil`). Logs e erros nunca incluem credenciais, bytes binários nem URLs.
+- **Fetch e logs:** `FetchMedia` (cliente legado, teto 64 MiB) e `FetchMediaWithPolicy` (egresso da IA via `egress.Policy`, honra `ctx`); falhas de transporte retornam o erro sanitizado `media fetch failed` (sentinela interna, sem `%w` de `*url.Error`, que embute URL/query assinada); `ErrorReason` devolve apenas `too_large`/`invalid_url`/`fetch_failed` (ou `""` para `nil`). Logs e erros nunca incluem credenciais, bytes binários nem URLs.
 - **Go/dependências:** `go.mod` já contém `go 1.26.0` e `github.com/gabriel-vasile/mimetype v1.4.2`; nenhuma dependência nova. `internal/egress` e `internal/infrastructure/storage` já existem (`internal/egress/policy.go`; `internal/infrastructure/storage/{storage.go,mediasign.go,mediatype.go}`).
 - **Um arquivo por task; testes e fixtures são tasks próprias:** cada task grava exatamente um arquivo (exceto a Task 1, gate sem diff). Task de teste depende da task de implementação correspondente (logo não há baseline vermelho; o teste passa contra a implementação já commitada). Commits são feitos somente pelo controller, apenas com o arquivo listado em `Files:`, após o implementer reportar; o controller atualiza o índice do grafo antes do commit conforme `AGENTS.md`.
 
@@ -66,8 +66,10 @@ Arquivos do pacote `internal/media`: `dataurl.go`, `webm.go` (helper não export
 
 ### Organização e divergências justificadas
 
-- **Gate sem rebase:** a branch `feat/ai-multimodal-f0-fundacao` já descende de `52d4a65` (`origin/main`), portanto a Task 1 só verifica ancestralidade, contratos, build e suíte (não reescreve histórico nem faz stash). O toolchain instalado é `go1.27.4` (compatível com `go 1.26.0` do `go.mod`); o gate checa a diretiva `go 1.26` no `go.mod` e deixa o `go build` impor a versão mínima, em vez de exigir go1.26 exato.
+- **Gate sem rebase (e sem os testes pré-existentes que falham/travam no Windows):** a branch `feat/ai-multimodal-f0-fundacao` já descende de `52d4a65` (`origin/main`), portanto a Task 1 só verifica ancestralidade, contratos, build e suíte (não reescreve histórico nem faz stash). O toolchain instalado é `go1.27.4` (compatível com `go 1.26.0` do `go.mod`); o gate checa a diretiva `go 1.26` no `go.mod` e deixa o `go build` impor a versão mínima, em vez de exigir go1.26 exato. No Windows, a suíte roda com `-timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory'` para contornar apenas testes pré-existentes de ambiente (fora do escopo da F0, não editados): deadlock de `TestAdapterTestSuite/TestDescarteSaiNoLog` (`internal/adapters/whatsapp/adapter_test.go:804-844`, pipe em `os.Stderr` + `logger.Sync()`→`FlushFileBuffers` antes de drenar), divergência do registro MIME do Windows em `TestInferMimeType/.aac_extension` (`internal/adapters/whatsapp_official/media_test.go:131`, `.aac`→`audio/vnd.dlna.adts`) e `TestLocalClient_Upload_InvalidDirectory` (`internal/infrastructure/storage/storage_test.go:117-123`, path `/dev/null/impossible` criável no Windows). Os três são registrados como baseline de ambiente no Step 2; `go test ./...` sem filtro permanece requisito de CI/Linux.
 - **Task 1 sem arquivo:** exceção explícita do contrato de grafo para task de verificação (apenas comandos + registro no relatório do controller).
+- **Erros de transporte sanitizados:** `FetchMedia`/`FetchMediaWithPolicy` não embrulham mais `*url.Error` (que carrega a URL assinada com `exp`/`sig`); devolvem a sentinela interna `errFetchFailed` (`"media fetch failed"`). `ErrorReason` continua mapeando qualquer erro que não seja `ErrTooLarge`/`ErrInvalidURL` para `fetch_failed`; a restrição "logs/erros sem URL/credencial" vale também para falhas de transporte.
+- **Cobertura pós-revisão:** `TestMediaLimits` (Task 11) afirma `MaxMediaBytes == 64 << 20` e `ResponsesAudioMaxBytes == 50 << 20`; `TestFetchMedia_TransportErrorSanitized` (Task 16) prova que a falha de transporte não expõe URL/query assinada; os testes de contrato (Task 14) fixam `omitempty`/obrigatoriedade campo a campo e a igualdade exata do JSON texto-only.
 - **`webm.go` novo (não listado nas assinaturas):** helper interno para o achado 5. O `mimetype` v1.4.2 detecta WebM apenas pelo DocType e sempre devolve `video/webm` (`audio/webm` é alias que o detector nunca retorna). `DetectMIME` intercepta `video/webm` e refina pelas faixas EBML (`Tracks`→`TrackEntry`→`TrackType`: 1 = vídeo, 2 = áudio). Um WebM só com faixa de áudio vira `audio/webm`; com qualquer faixa de vídeo permanece `video/webm`; sem `Tracks` legível mantém o `video/webm` detectado. A varredura para em `Tracks` (antes de `Cluster`) e não lê payload de mídia.
 - **`CanonicalType` reutiliza `storage.AttachmentTypeFromMime`:** mesma regra já usada por uploads do sistema (DRY); `internal/media` já importa `storage` em `urls.go` (`MediaProxyPath`/`MediaKeyFromURL`).
 - **`NormalizeMIME`/`ExtensionForMIME`:** além dos aliases do monólito (`audio/mp3`→`audio/mpeg`, `audio/x-wav`→`audio/wav`), mapeia `image/jpg`→`image/jpeg` e cobre extensões da allowlist de saída (`video/webm`→`.webm`, `video/quicktime`→`.mov`, `text/plain`→`.txt`) para o fallback `<tipo>-<n>.<ext>`.
@@ -101,13 +103,13 @@ Arquivos do pacote `internal/media`: `dataurl.go`, `webm.go` (helper não export
 **Files:**
 - Nenhum arquivo (task de verificação sem diff; não commitar — exceção do contrato apenas para o gate #16).
 
-**Verify:** rodar o script abaixo no worktree da branch `feat/ai-multimodal-f0-fundacao` — Expected: exit 0, com `sha16`/`origin/main`/`HEAD` registrados, os 10 contratos encontrados no `HEAD`, `go 1.26` e `mimetype v1.4.2` no `go.mod`, `go build ./...` e `go test ./...` verdes. Se o gate falhar, nenhuma outra task pode ser despachada e o controller deve reportar a falha.
+**Verify:** rodar o script abaixo no worktree da branch `feat/ai-multimodal-f0-fundacao` — Expected: exit 0, com `sha16`/`origin/main`/`HEAD` registrados, os 10 contratos encontrados no `HEAD`, `go 1.26` e `mimetype v1.4.2` no `go.mod`, `go build ./...` verde e a suíte `go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...` verde (o `-skip` exclui apenas os três testes pré-existentes de ambiente Windows, registrados como baseline no Step 2; `go test ./...` sem filtro permanece requisito de CI/Linux). Se o gate falhar, nenhuma outra task pode ser despachada e o controller deve reportar a falha.
 
-**Commit (controller only):** sem commit (gate de verificação sem diff). Registrar no relatório do controller `sha16`, `origin/main`, `HEAD`, saída dos greps de contrato, `go version`, build e suíte.
+**Commit (controller only):** sem commit (gate de verificação sem diff). Registrar no relatório do controller `sha16`, `origin/main`, `HEAD`, saída dos greps de contrato, `go version`, build, resultado da suíte com `-skip` e o baseline de ambiente Windows.
 
 **Interfaces:**
 - Consumes: `origin/main` com o merge `52d4a65` (PR #18, `feat/bot-custom-api-style`); `go.mod` (`go 1.26.0`, `github.com/gabriel-vasile/mimetype v1.4.2`).
-- Produces: evidência de que `HEAD` contém o merge da #16 e os contratos `EffectiveCustomAPIStyle`, `CreateResponse`, `ResponsesRequest`, `ResponsesResponse`, `ValidateResponses`, `postCustomWithScan`, `customAPIStyle string`, `ResponsesMinOutputTokens`, `ScanJSON`, `ScanLegacyJSON` compilam e a suíte passa; nenhum arquivo do repositório é alterado.
+- Produces: evidência de que `HEAD` contém o merge da #16 e os contratos `EffectiveCustomAPIStyle`, `CreateResponse`, `ResponsesRequest`, `ResponsesResponse`, `ValidateResponses`, `postCustomWithScan`, `customAPIStyle string`, `ResponsesMinOutputTokens`, `ScanJSON`, `ScanLegacyJSON` compilam e a suíte passa (com o `-skip` dos três testes pré-existentes de ambiente Windows documentados); nenhum arquivo do repositório é alterado.
 
 - [ ] **Step 1: Executar o gate no worktree da F0**
 
@@ -145,14 +147,19 @@ if ($LASTEXITCODE -ne 0) { throw 'go.mod sem mimetype v1.4.2 no HEAD' }
 go version
 go build ./...
 if ($LASTEXITCODE -ne 0) { throw 'go build ./... falhou' }
-go test ./...
-if ($LASTEXITCODE -ne 0) { throw 'go test ./... falhou' }
+go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...
+if ($LASTEXITCODE -ne 0) { throw 'go test (com skip dos três testes pré-existentes de ambiente) falhou' }
 Write-Output "sha16=$sha16 origin/main=$base HEAD=$((git rev-parse HEAD).Trim())"
 ```
 
 - [ ] **Step 2: Registrar a evidência e o resultado**
 
-Reportar `sha16`, `origin/main`, `HEAD`, os 10 achados de contrato, `go version`, resultado de `go build ./...` e de `go test ./...`. Não commitar nada. Nenhuma task 2–16 pode ser despachada antes deste PASS.
+Reportar `sha16`, `origin/main`, `HEAD`, os 10 achados de contrato, `go version`, resultado de `go build ./...` e de `go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...`. Registrar no relatório o baseline de ambiente (testes pré-existentes, fora do escopo da F0 e não editados, pulados apenas no gate Windows):
+- `TestAdapterTestSuite/TestDescarteSaiNoLog` (`internal/adapters/whatsapp/adapter_test.go:804-844`): aponta `os.Stderr` para a ponta de escrita de um `os.Pipe` e chama `logger.Sync()` antes de drenar o pipe; no Windows `Sync`→`FlushFileBuffers` bloqueia até o timeout de 10 min do pacote.
+- `TestInferMimeType/.aac_extension` (`internal/adapters/whatsapp_official/media_test.go:131`): o registro MIME do Windows devolve `audio/vnd.dlna.adts` para `.aac`, fora da lista aceita (`audio/aac`, `audio/x-aac`).
+- `TestLocalClient_Upload_InvalidDirectory` (`internal/infrastructure/storage/storage_test.go:117-123`): usa `/dev/null/impossible`, que no Windows vira um path criável; o `assert.Error` falha e o teste segue para nil pointer.
+
+`go test ./...` sem filtro permanece requisito de CI/Linux. Não commitar nada. Nenhuma task 2–16 pode ser despachada antes deste PASS.
 
 ---
 
@@ -1064,7 +1071,7 @@ Expected: exit 0, sem saída. Reportar o resultado.
 
 **Interfaces:**
 - Consumes: Task 1 (gate); Task 2 (`MaxMediaBytes`); stdlib `context`, `errors`, `fmt`, `io`, `net/http`, `net/url`, `path`, `strings`, `time`; `egress.NewHTTPClient`/`egress.Policy` (`internal/egress/policy.go`).
-- Produces: `media.ErrTooLarge`; `media.ErrInvalidURL`; `media.FetchMedia(ctx context.Context, mediaURL, fallbackName string) ([]byte, string, error)` (cliente legado sem política de egresso, teto 64 MiB, filename do fallback ou último segmento da URL); `media.FetchMediaWithPolicy(ctx context.Context, mediaURL, fallbackName string, policy egress.Policy) ([]byte, string, error)` (cliente de egresso com timeout de 60 s, honra `ctx`); `media.ErrorReason(err error) string` (`""`/`too_large`/`invalid_url`/`fetch_failed`, sem URL/credencial).
+- Produces: `media.ErrTooLarge`; `media.ErrInvalidURL`; `media.FetchMedia(ctx context.Context, mediaURL, fallbackName string) ([]byte, string, error)` (cliente legado sem política de egresso, teto 64 MiB, filename do fallback ou último segmento da URL); `media.FetchMediaWithPolicy(ctx context.Context, mediaURL, fallbackName string, policy egress.Policy) ([]byte, string, error)` (cliente de egresso com timeout de 60 s, honra `ctx`); `media.ErrorReason(err error) string` (`""`/`too_large`/`invalid_url`/`fetch_failed`, sem URL/credencial). Falha de transporte (`Do`) retorna a sentinela interna sanitizada `errFetchFailed` (`"media fetch failed"`) sem embrulhar `*url.Error` (que contém a URL e eventual query assinada `exp`/`sig`).
 
 - [ ] **Step 1: Criar `internal/media/fetch.go`**
 
@@ -1090,6 +1097,9 @@ var (
 	ErrTooLarge = errors.New("media exceeds maximum size")
 	// ErrInvalidURL marks a malformed or non-http(s) media URL.
 	ErrInvalidURL = errors.New("invalid media URL")
+	// errFetchFailed is the sanitized transport error: it never wraps
+	// *url.Error (which embeds the URL and any query signature).
+	errFetchFailed = errors.New("media fetch failed")
 )
 
 // fetchClient is the legacy sender client (no egress policy).
@@ -1104,7 +1114,7 @@ func FetchMedia(ctx context.Context, mediaURL, fallbackName string) ([]byte, str
 	}
 	resp, err := fetchClient.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("media fetch failed: %w", err)
+		return nil, "", errFetchFailed
 	}
 	return readMediaResponse(resp, mediaURL, fallbackName)
 }
@@ -1120,7 +1130,7 @@ func FetchMediaWithPolicy(ctx context.Context, mediaURL, fallbackName string, po
 	client := egress.NewHTTPClient(policy, 60*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("media fetch failed: %w", err)
+		return nil, "", errFetchFailed
 	}
 	return readMediaResponse(resp, mediaURL, fallbackName)
 }
@@ -1193,13 +1203,13 @@ Expected: exit 0, sem saída. Reportar o resultado.
 **Files:**
 - Create: `internal/media/dataurl_test.go`
 
-**Verify:** `go test ./internal/media/... -run 'TestFitsBase64|TestDecodeBase64|TestParseBase64DataURL' -count=1 -v` — Expected: PASS (5 testes: `TestFitsBase64`, `TestDecodeBase64`, `TestParseBase64DataURL`, `TestParseBase64DataURL_LimitBeforeDecode`, `TestParseBase64DataURL_ManySeparatorsNoProportionalAlloc`).
+**Verify:** `go test ./internal/media/... -run 'TestMediaLimits|TestFitsBase64|TestDecodeBase64|TestParseBase64DataURL' -count=1 -v` — Expected: PASS (6 testes: `TestMediaLimits`, `TestFitsBase64`, `TestDecodeBase64`, `TestParseBase64DataURL`, `TestParseBase64DataURL_LimitBeforeDecode`, `TestParseBase64DataURL_ManySeparatorsNoProportionalAlloc`).
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 2 (`FitsBase64`, `DecodeBase64`, `ParseBase64DataURL`).
-- Produces: testes determinísticos de canonicalidade/padding, rejeição de payload acima do limite antes do decode (orçamento de alocação por `runtime.MemStats` << tamanho do payload) e cabeçalho de data URL com 1 Mi separadores com alocação constante.
+- Consumes: Task 2 (`MaxMediaBytes`, `ResponsesAudioMaxBytes`, `FitsBase64`, `DecodeBase64`, `ParseBase64DataURL`).
+- Produces: testes determinísticos dos valores dos tetos (`MaxMediaBytes == 64 << 20`, `ResponsesAudioMaxBytes == 50 << 20`), de canonicalidade/padding, rejeição de payload acima do limite antes do decode (orçamento de alocação por `runtime.MemStats` << tamanho do payload) e cabeçalho de data URL com 1 Mi separadores com alocação constante.
 
 - [ ] **Step 1: Criar `internal/media/dataurl_test.go`**
 
@@ -1215,6 +1225,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMediaLimits(t *testing.T) {
+	require.Equal(t, 64<<20, MaxMediaBytes)
+	require.Equal(t, 50<<20, ResponsesAudioMaxBytes)
+}
 
 func TestFitsBase64(t *testing.T) {
 	require.True(t, FitsBase64("AAAA", 3))
@@ -1302,7 +1317,7 @@ func TestParseBase64DataURL_ManySeparatorsNoProportionalAlloc(t *testing.T) {
 
 - [ ] **Step 2: Rodar os testes**
 
-Run: `go test ./internal/media/... -run 'TestFitsBase64|TestDecodeBase64|TestParseBase64DataURL' -count=1 -v`
+Run: `go test ./internal/media/... -run 'TestMediaLimits|TestFitsBase64|TestDecodeBase64|TestParseBase64DataURL' -count=1 -v`
 Expected: PASS. Reportar a saída.
 
 ---
@@ -1465,7 +1480,7 @@ Expected: PASS. Reportar a saída.
 
 **Interfaces:**
 - Consumes: Task 8 (`MediaAttachment`, `OutputAttachmentIssue`, `Message.Attachments`, `CompletionRequest.MessageID`, `CompletionResponse.Attachments`/`AttachmentIssues`).
-- Produces: testes que fixam `id`/`type`/`mime_type`/`filename`/`url`/`size_bytes` com `omitempty`, `Data` nunca serializado (`json:"-"`), `Attachments` ausente quando vazio (`omitempty`), `MessageID` e `AttachmentIssues` nunca serializados.
+- Produces: testes que fixam o contrato real de tags: `MediaAttachment.Type` é sempre presente (`json:"type"`, sem `omitempty`) e `ID`/`MimeType`/`Filename`/`URL`/`SizeBytes` usam `omitempty` (omitidos quando zero); `Data` nunca serializado (`json:"-"`); `Message.Attachments`/`CompletionResponse.Attachments` com `omitempty`; `CompletionRequest.MessageID` e `CompletionResponse.AttachmentIssues` nunca serializados; igualdade exata do JSON texto-only (sem anexos).
 
 - [ ] **Step 1: Criar `internal/application/service/ai_provider_attachments_test.go`**
 
@@ -1491,11 +1506,7 @@ func TestMessage_WithAttachments(t *testing.T) {
 	}
 	b, err := json.Marshal(msg)
 	require.NoError(t, err)
-	assert.Contains(t, string(b), `"attachments"`)
-	assert.Contains(t, string(b), `"type":"image"`)
-	assert.Contains(t, string(b), `"mime_type":"image/png"`)
-	assert.Contains(t, string(b), `"size_bytes":100`)
-	assert.Contains(t, string(b), `"id":"att-1"`)
+	assert.Equal(t, `{"role":"user","content":"olha isso","attachments":[{"id":"att-1","type":"image","mime_type":"image/png","filename":"a.png","url":"https://cdn/a.png","size_bytes":100}]}`, string(b))
 	assert.NotContains(t, string(b), `"data"`)
 
 	var got Message
@@ -1506,7 +1517,12 @@ func TestMessage_WithAttachments(t *testing.T) {
 
 	plain, err := json.Marshal(Message{Role: "user", Content: "x"})
 	require.NoError(t, err)
+	assert.Equal(t, `{"role":"user","content":"x"}`, string(plain))
 	assert.NotContains(t, string(plain), `"attachments"`)
+
+	minimal, err := json.Marshal(MediaAttachment{Type: "image"})
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"image"}`, string(minimal), "type é sempre presente; id/mime_type/filename/url/size_bytes usam omitempty")
 }
 
 func TestCompletionResponse_WithAttachments(t *testing.T) {
@@ -1517,13 +1533,13 @@ func TestCompletionResponse_WithAttachments(t *testing.T) {
 	}
 	b, err := json.Marshal(resp)
 	require.NoError(t, err)
-	assert.Contains(t, string(b), `"attachments"`)
-	assert.Contains(t, string(b), `"type":"image"`)
+	assert.Equal(t, `{"content":"ok","model":"","tokens_used":0,"prompt_tokens":0,"completion_tokens":0,"finish_reason":"","latency_ms":0,"attachments":[{"type":"image","mime_type":"image/png","size_bytes":3}]}`, string(b))
 	assert.NotContains(t, string(b), `"data"`)
 	assert.NotContains(t, string(b), `"AttachmentIssues"`)
 
 	plain, err := json.Marshal(CompletionResponse{Content: "ok"})
 	require.NoError(t, err)
+	assert.Equal(t, `{"content":"ok","model":"","tokens_used":0,"prompt_tokens":0,"completion_tokens":0,"finish_reason":"","latency_ms":0}`, string(plain))
 	assert.NotContains(t, string(plain), `"attachments"`)
 }
 
@@ -1531,6 +1547,7 @@ func TestCompletionRequest_MessageIDNotSerialized(t *testing.T) {
 	req := CompletionRequest{Model: "m", MessageID: "msg-1", Messages: []Message{{Role: "user", Content: "hi"}}}
 	b, err := json.Marshal(req)
 	require.NoError(t, err)
+	assert.Equal(t, `{"messages":[{"role":"user","content":"hi"}],"model":"m","max_tokens":0,"temperature":0}`, string(b))
 	assert.NotContains(t, string(b), "message_id")
 	assert.NotContains(t, string(b), "msg-1")
 }
@@ -1702,7 +1719,7 @@ Expected: PASS. Reportar a saída.
 
 **Interfaces:**
 - Consumes: Task 10 (`FetchMedia`, `FetchMediaWithPolicy`, `ErrorReason`, `ErrTooLarge`, `ErrInvalidURL`); `egress.Policy`.
-- Produces: testes de teto real 64 MiB (`ErrTooLarge`), bytes/filename (fallback e derivado da URL), non-2xx, URL inválida (`ErrInvalidURL`), política de egresso bloqueando/permitindo localhost, cancelamento de `ctx` em `FetchMediaWithPolicy` e `ErrorReason` sanitizado (`too_large`/`invalid_url`/`fetch_failed`, sem URL).
+- Produces: testes de teto real 64 MiB (`ErrTooLarge`), bytes/filename (fallback e derivado da URL), non-2xx, URL inválida (`ErrInvalidURL`), política de egresso bloqueando/permitindo localhost, cancelamento de `ctx` em `FetchMediaWithPolicy`, erro de transporte sanitizado (`"media fetch failed"` sem URL/query assinada em `FetchMedia` e `FetchMediaWithPolicy`; `ErrorReason` = `fetch_failed`) e `ErrorReason` sanitizado (`too_large`/`invalid_url`/`fetch_failed`, sem URL).
 
 - [ ] **Step 1: Criar `internal/media/fetch_test.go`**
 
@@ -1791,6 +1808,34 @@ func TestFetchMediaWithPolicy_AllowsLocal(t *testing.T) {
 	assert.Equal(t, "ok", string(data))
 }
 
+func TestFetchMedia_TransportErrorSanitized(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	closedURL := srv.URL + "/media/a.png?exp=1&sig=secret"
+	srv.Close()
+
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"legacy", func() error {
+			_, _, err := FetchMedia(context.Background(), closedURL, "")
+			return err
+		}},
+		{"policy", func() error {
+			_, _, err := FetchMediaWithPolicy(context.Background(), closedURL, "", egress.Policy{AllowLocal: true})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			require.Error(t, err)
+			assert.Equal(t, "media fetch failed", err.Error())
+			assert.NotContains(t, err.Error(), "secret")
+			assert.Equal(t, "fetch_failed", ErrorReason(err))
+		})
+	}
+}
+
 func TestFetchMediaWithPolicy_ContextCancel(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -1824,6 +1869,6 @@ Expected: PASS. Reportar a saída.
 
 - `go test ./internal/media/... ./internal/application/service/... -count=1` verde.
 - `go build ./...` verde (payload texto-only inalterado: mudanças são aditivas com `omitempty`/`json:"-"`; nenhum adapter/use case/sender foi modificado).
-- Gate #16 registrado (Task 1) com `sha16=52d4a65a02f828299eb1c7f9624a9e852a6bce04`, `origin/main`, `HEAD`, contratos no `HEAD`, build e suíte verdes.
-- `internal/media` com testes determinísticos para cada função pública (limite antes do decode, canonicalidade, separadores sem alocação proporcional, escopo de URL, filename seguro, `ValidateOutputMedia` rejeitando ativo/divergente/sem MIME, WebM áudio×vídeo por fixtures reais).
-- `service` com teste de tags JSON: sem anexos o campo não aparece; `Data` nunca serializa; `MessageID`/`AttachmentIssues` não serializam.
+- Gate #16 registrado (Task 1) com `sha16=52d4a65a02f828299eb1c7f9624a9e852a6bce04`, `origin/main`, `HEAD`, contratos no `HEAD`, build verde e suíte verde com `-timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory'` (os três testes pré-existentes de ambiente Windows registrados como baseline no Step 2 da Task 1); `go test ./...` sem filtro permanece requisito de CI/Linux.
+- `internal/media` com testes determinísticos para cada função pública (valores dos tetos `MaxMediaBytes`/`ResponsesAudioMaxBytes`, limite antes do decode, canonicalidade, separadores sem alocação proporcional, escopo de URL, filename seguro, `ValidateOutputMedia` rejeitando ativo/divergente/sem MIME, WebM áudio×vídeo por fixtures reais, erro de transporte sanitizado sem URL/query assinada).
+- `service` com teste de tags JSON: `Type` sempre presente e `id`/`mime_type`/`filename`/`url`/`size_bytes` com `omitempty`; sem anexos o campo não aparece; `Data` nunca serializa; `MessageID`/`AttachmentIssues` não serializam; JSON texto-only idêntico byte a byte.
