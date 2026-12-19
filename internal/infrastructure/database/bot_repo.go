@@ -217,7 +217,7 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			type = $2,
 			provider = $3,
 			model = $4,
-			config = CASE
+			config = (CASE
 				WHEN $15::boolean THEN (CASE
 					WHEN $6::boolean THEN ($5::jsonb - 'custom_api_key')
 					WHEN $7::boolean THEN CASE
@@ -245,6 +245,12 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 					END
 					ELSE $5::jsonb
 				END)
+			END - 'custom_api_key_revision') || CASE
+				WHEN $7::boolean AND b.config ->> 'custom_api_key_revision' IS NULL
+					THEN '{}'::jsonb
+				ELSE jsonb_build_object('custom_api_key_revision',
+					COALESCE((b.config ->> 'custom_api_key_revision')::int, 0)
+					+ CASE WHEN $7::boolean THEN 0 ELSE 1 END)
 			END,
 			status = $8,
 			channels = $9,
@@ -252,6 +258,10 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 		WHERE id = $11 AND tenant_id = $12
 			AND (NOT ($7::boolean OR $6::boolean) OR
 				COALESCE(b.config ->> 'custom_base_url', '') = $13)
+			AND (NOT $16::boolean OR COALESCE(b.config ->> 'custom_api_style', '') = $17)
+			AND (NOT $18::boolean OR b.provider = $19)
+			AND (NOT $20::boolean OR COALESCE(b.config ->> 'custom_api_key_revision', '0')::int = $21)
+		RETURNING COALESCE((b.config ->> 'custom_api_key_revision')::int, 0)
 	`
 
 	// tenant_id in the WHERE is defense-in-depth (INV-001): the service already
@@ -282,46 +292,56 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// carries an empty provider_api_key and SQL restores it (preserve, when a key
 	// is stored) or removes it (clear) atomically; on replace $5 carries the fresh
 	// ciphertext, so the computed config already holds the new value.
+	//
+	// $16/$17 guard custom_api_style the same way $13 guards custom_base_url:
+	// they apply only when the caller carries a snapshot (Set flag, or a
+	// non-empty value for no-snapshot callers). The RETURNING clause hands back
+	// the revision actually committed — the first PUT to the admin, including on
+	// a partial retry — because the SET recomputes it on the current row after
+	// any wait on a concurrent writer.
 	expectedURL := bot.Config.CustomBaseURL
 	if bot.Config.OriginalCustomBaseURLSet || bot.Config.OriginalCustomBaseURL != "" {
 		expectedURL = bot.Config.OriginalCustomBaseURL
 	}
 
-	result, err := r.db.Pool.Exec(ctx, query,
-		bot.Name,
-		string(bot.Type),
-		string(bot.Provider),
-		bot.Model,
-		config,
-		clearToken,
-		preserveToken,
-		string(bot.Status),
-		pq.Array(bot.Channels),
-		bot.UpdatedAt,
-		bot.ID,
-		bot.TenantID,
-		expectedURL,
-		preserveProviderKey,
-		clearProviderKey,
-	)
-
-	if err != nil {
-		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update bot")
+	expectedStyle := bot.Config.CustomAPIStyle
+	styleGuard := bot.Config.OriginalCustomAPIStyleSet || bot.Config.OriginalCustomAPIStyle != ""
+	if styleGuard {
+		expectedStyle = bot.Config.OriginalCustomAPIStyle
 	}
 
-	if result.RowsAffected() == 0 {
-		// A guard ran (preserve/clear) and the caller knew the destination: an
-		// OriginalCustomBaseURLSet snapshot (even when empty) means the bot was
-		// loaded, so a miss can only be the guard rejecting a concurrent
-		// destination change; a non-empty CustomBaseURL is the no-snapshot
-		// caller's intended destination. A caller with neither only ever missed
-		// a nonexistent bot, so it stays not-found.
-		if (preserveToken || clearToken) && (bot.Config.OriginalCustomBaseURLSet || bot.Config.CustomBaseURL != "") {
+	// $18/$19 guard the provider read so a stale write cannot restore the old
+	// provider after a concurrent conversion while URL and style stayed dormant.
+	expectedProvider := string(bot.Provider)
+	providerGuard := bot.Config.OriginalProviderSet || bot.Config.OriginalProvider != ""
+	if providerGuard {
+		expectedProvider = bot.Config.OriginalProvider
+	}
+
+	// $20/$21 guard the stored credential revision, but only while this write
+	// preserves the stored credential: a save that keeps the token assumes the
+	// probed one is still stored, and a cross-session replacement must 409.
+	// A write that replaces or clears the credential needs no revision guard.
+	expectedRevision := bot.Config.OriginalCustomAPIKeyRevision
+	revisionGuard := bot.Config.OriginalCustomAPIKeyRevisionSet && preserveToken && !clearToken
+
+	err = r.db.Pool.QueryRow(ctx, query,
+		bot.Name, string(bot.Type), string(bot.Provider), bot.Model, config,
+		clearToken, preserveToken, string(bot.Status), pq.Array(bot.Channels),
+		bot.UpdatedAt, bot.ID, bot.TenantID, expectedURL, preserveProviderKey,
+		clearProviderKey, styleGuard, expectedStyle, providerGuard, expectedProvider,
+		revisionGuard, expectedRevision,
+	).Scan(&bot.Config.CustomAPIKeyRevision)
+	if err == pgx.ErrNoRows {
+		urlGuardByCaller := (preserveToken || clearToken) && (bot.Config.OriginalCustomBaseURLSet || bot.Config.CustomBaseURL != "")
+		if urlGuardByCaller || styleGuard || providerGuard || revisionGuard {
 			return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 		}
 		return errors.New(errors.ErrCodeNotFound, "bot not found")
 	}
-
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update bot")
+	}
 	return nil
 }
 
