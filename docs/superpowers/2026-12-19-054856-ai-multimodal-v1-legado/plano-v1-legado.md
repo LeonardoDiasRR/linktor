@@ -31,7 +31,8 @@
 - **Import sem alias:** `bot.go` usa `"github.com/msgfy/linktor/internal/infrastructure/storage"` como `storage` (não há conflito de nome no arquivo; o monólito usava alias `storageLib` sem necessidade).
 - **`MessageID` incondicional:** preenchido em todo `CompletionRequest` de `processAIMessage` (custom e não-custom), via helper `messageID(message)`; o campo tem `json:"-"` (F0), então o payload texto-only permanece byte a byte igual.
 - **Anexos todos degradados:** `atts` é slice vazio (`make(..., 0, n)`), atribuído à mensagem; `attachments,omitempty` omite slice vazio no JSON, mantendo o payload texto-only idêntico.
-- **Verificação vs checkpoint (divergência de ambiente):** o aceite local da V1 é `go test ./internal/application/service/...` no worktree (Windows). O checkpoint final do `subagent-driven-development` deve registrar essa validação no SHA final commitado; a suíte global `go test ./...` é validada pelo caminho CI/Linux — não exigir `go test ./...` sem filtro no Windows.
+- **Captura isolada de logs:** mantém `logger.Init("warn", "json")` e captura de stderr, como nos testes de `internal/adapters/ai/openrouter/provider_test.go` e `internal/adapters/ai/opencode/provider_test.go`. Diverge no isolamento: `pkg/logger` mantém um ponteiro privado e não oferece API para reinstalar o logger anterior; reexecutar só o teste em subprocesso com `os/exec` preserva intactos o logger anterior e `os.Stderr` do processo pai, sem mudar a API de produção. `Cmd.Run` drena e fecha ambas as pontas do pipe de stderr, inclusive se uma asserção abortar no filho; as asserções do pai só começam após `Run`.
+- **Verificação vs checkpoint (divergência de ambiente):** o aceite local é `go test ./internal/application/service/...`. Não há runner Linux neste fluxo de verticais: o controller valida a suíte global no SHA final de cada vertical no Windows, com os três skips e a regra de rerun do baseline dos ledgers (Step 4). Como o PR V1→F0 não tem `main` como base, o gate obrigatório da suíte global sem filtro em Linux é o CI do PR final F0→`main`.
 
 ---
 
@@ -52,7 +53,7 @@
 
 **Interfaces:**
 - Consumes: `service.MediaAttachment`, `Message`, `CompletionRequest` (F0, `internal/application/service/ai_provider.go`); `entity.Message`/`entity.MessageAttachment`; `storage.NewMediaSigner` (`internal/infrastructure/storage/mediasign.go`); `logger.Init`/`logger.Warn` (`pkg/logger/logger.go`); helpers `newTestBotService`, `mockAIProvider`, `NewMockBotRepository` de `internal/application/service/bot_test.go`; `NewAIProviderFactory`, `SetCustomProviderBuilder` de `internal/application/service/ai_provider.go`.
-- Produces: testes `TestProcessAIMessage_Multimodal_LegacyCustomGetsSignedAttachments`, `TestProcessAIMessage_Multimodal_LegacyNonCustomDoesNotForward`, `TestProcessAIMessage_Multimodal_LegacyUnlinkedConversationDegrades`, `TestProcessAIMessage_Multimodal_LegacyOutOfScopeDegrades`, `TestProcessAIMessage_Multimodal_TextOnlyPayloadByteIdentical`; ajudantes `legacyCustomBot`, `legacyValidAttachment`, `legacyConversation`, `captureWarnLogs`, `legacyBaselineJSON`; constantes `legacyNoteUnlinked`, `legacyNoteOutOfScope`, `legacyValidMediaURL`.
+- Produces: testes `TestProcessAIMessage_Multimodal_LegacyCustomGetsSignedAttachments`, `TestProcessAIMessage_Multimodal_LegacyNonCustomDoesNotForward`, `TestProcessAIMessage_Multimodal_LegacyUnlinkedConversationDegrades`, `TestProcessAIMessage_Multimodal_LegacyOutOfScopeDegrades`, `TestProcessAIMessage_Multimodal_TextOnlyPayloadByteIdentical`; ajudantes `legacyCustomBot`, `legacyValidAttachment`, `legacyConversation`, `captureWarnLogs`, `assertLegacyDegradationLogs`, `legacyBaselineJSON`; constantes `legacyNoteUnlinked`, `legacyNoteOutOfScope`, `legacyValidMediaURL`.
 
 - [ ] **Step 1: Write the test file**
 
@@ -62,11 +63,13 @@ Criar `internal/application/service/bot_multimodal_test.go`:
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"os"
-	"strings"
+	"os/exec"
+	"regexp"
 	"testing"
 	"time"
 
@@ -103,23 +106,57 @@ func legacyValidAttachment() *entity.MessageAttachment {
 	}
 }
 
-func captureWarnLogs(t *testing.T, fn func()) string {
+// captureWarnLogs returns events in the parent; only the child runs the scenario.
+func captureWarnLogs(t *testing.T) (events []map[string]any, inParent bool) {
 	t.Helper()
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	oldStderr := os.Stderr
-	os.Stderr = w
-	defer func() {
-		os.Stderr = oldStderr
-		_ = logger.Init("error", "console")
-	}()
-	require.NoError(t, logger.Init("warn", "json"))
-	fn()
-	require.NoError(t, w.Close())
-	out, err := io.ReadAll(r)
-	require.NoError(t, err)
-	require.NoError(t, r.Close())
-	return string(out)
+	const childEnv = "LINKTOR_TEST_V1_WARN_CHILD"
+	if os.Getenv(childEnv) == t.Name() {
+		require.NoError(t, logger.Init("warn", "json"))
+		return nil, false
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.timeout=30s")
+	cmd.Env = append(cmd.Environ(), childEnv+"="+t.Name())
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	require.NoError(t, err, "child stdout:\n%s\nchild stderr:\n%s", stdout.String(), stderr.String())
+
+	dec := json.NewDecoder(&stderr)
+	for {
+		var event map[string]any
+		err := dec.Decode(&event)
+		if err == io.EOF {
+			return events, true
+		}
+		require.NoError(t, err)
+		require.NotNil(t, event)
+		delete(event, "ts")
+		delete(event, "caller")
+		events = append(events, event)
+	}
+}
+
+func assertLegacyDegradationLogs(t *testing.T, events []map[string]any, conversationID, reason string, attachmentIDs ...string) {
+	t.Helper()
+	require.Len(t, events, len(attachmentIDs))
+	pending := make(map[string]bool, len(attachmentIDs))
+	for _, id := range attachmentIDs {
+		pending[id] = true
+	}
+	for _, event := range events {
+		id, _ := event["attachment_id"].(string)
+		require.Contains(t, pending, id, "unexpected or duplicate attachment_id")
+		assert.Equal(t, map[string]any{
+			"level":           "warn",
+			"msg":             "ai_attachment_degraded",
+			"reason":          reason,
+			"attachment_id":   id,
+			"message_id":      "msg-1",
+			"conversation_id": conversationID,
+		}, event, "attachment_id=%s", id)
+		delete(pending, id)
+	}
 }
 
 func legacyBaselineJSON(t *testing.T, svc *BotServiceImpl, bot *entity.Bot, conversationID, content string) []byte {
@@ -169,6 +206,18 @@ func TestProcessAIMessage_Multimodal_LegacyCustomGetsSignedAttachments(t *testin
 }
 
 func TestProcessAIMessage_Multimodal_LegacyNonCustomDoesNotForward(t *testing.T) {
+	if events, inParent := captureWarnLogs(t); inParent {
+		require.Len(t, events, 1)
+		assert.Equal(t, map[string]any{
+			"level":           "warn",
+			"msg":             "ai_attachment_not_forwarded_non_custom",
+			"provider":        "openai",
+			"message_id":      "msg-1",
+			"conversation_id": "conv-1",
+			"attachments":     float64(1),
+		}, events[0])
+		return
+	}
 	ctx := context.Background()
 	factory := NewAIProviderFactory()
 	mock := &mockAIProvider{name: entity.AIProviderOpenAI, available: true}
@@ -181,29 +230,20 @@ func TestProcessAIMessage_Multimodal_LegacyNonCustomDoesNotForward(t *testing.T)
 		ID: "msg-1", ConversationID: "conv-1", Content: "hi",
 		Attachments: []*entity.MessageAttachment{legacyValidAttachment()},
 	}
-	var err error
-	logs := captureWarnLogs(t, func() {
-		_, err = svc.processAIMessage(ctx, message, legacyConversation("conv-1"), bot, &entity.ConversationContext{})
-	})
+	_, err := svc.processAIMessage(ctx, message, legacyConversation("conv-1"), bot, &entity.ConversationContext{})
 	require.NoError(t, err)
 	require.NotNil(t, mock.lastReq)
 	assert.Equal(t, "msg-1", mock.lastReq.MessageID)
 	for _, m := range mock.lastReq.Messages {
 		assert.Empty(t, m.Attachments)
 	}
-	for _, want := range []string{
-		`"msg":"ai_attachment_not_forwarded_non_custom"`,
-		`"provider":"openai"`,
-		`"message_id":"msg-1"`,
-		`"conversation_id":"conv-1"`,
-		`"attachments":1`,
-	} {
-		assert.Contains(t, logs, want)
-	}
-	assert.NotContains(t, logs, "api.test")
 }
 
 func TestProcessAIMessage_Multimodal_LegacyUnlinkedConversationDegrades(t *testing.T) {
+	if events, inParent := captureWarnLogs(t); inParent {
+		assertLegacyDegradationLogs(t, events, "other-conv", "message_unlinked", "att-1")
+		return
+	}
 	ctx := context.Background()
 	factory := NewAIProviderFactory()
 	mock := &mockAIProvider{name: entity.AIProviderCustom, available: true}
@@ -217,26 +257,20 @@ func TestProcessAIMessage_Multimodal_LegacyUnlinkedConversationDegrades(t *testi
 		ID: "msg-1", ConversationID: "conv-1", Content: "hi",
 		Attachments: []*entity.MessageAttachment{legacyValidAttachment()},
 	}
-	var err error
-	logs := captureWarnLogs(t, func() {
-		_, err = svc.processAIMessage(ctx, message, legacyConversation("other-conv"), legacyCustomBot(), &entity.ConversationContext{})
-	})
+	_, err := svc.processAIMessage(ctx, message, legacyConversation("other-conv"), legacyCustomBot(), &entity.ConversationContext{})
 	require.NoError(t, err)
 	require.NotNil(t, mock.lastReq)
 	last := mock.lastReq.Messages[len(mock.lastReq.Messages)-1]
 	assert.Empty(t, last.Attachments)
 	assert.Equal(t, "hi"+legacyNoteUnlinked, last.Content)
 	assert.NotContains(t, last.Content, "https://")
-	assert.Contains(t, logs, `"msg":"ai_attachment_degraded"`)
-	assert.Contains(t, logs, `"reason":"message_unlinked"`)
-	assert.Contains(t, logs, `"attachment_id":"att-1"`)
-	assert.Contains(t, logs, `"message_id":"msg-1"`)
-	assert.Contains(t, logs, `"conversation_id":"other-conv"`)
-	assert.NotContains(t, logs, "media_out_of_scope")
-	assert.NotContains(t, logs, "api.test")
 }
 
 func TestProcessAIMessage_Multimodal_LegacyOutOfScopeDegrades(t *testing.T) {
+	if events, inParent := captureWarnLogs(t); inParent {
+		assertLegacyDegradationLogs(t, events, "conv-1", "media_out_of_scope", "att-1", "att-2")
+		return
+	}
 	ctx := context.Background()
 	factory := NewAIProviderFactory()
 	mock := &mockAIProvider{name: entity.AIProviderCustom, available: true}
@@ -252,24 +286,12 @@ func TestProcessAIMessage_Multimodal_LegacyOutOfScopeDegrades(t *testing.T) {
 			{ID: "att-2", Type: "image", MimeType: "image/png", Filename: "b.png", URL: "https://evil.example/api/v1/media/attachments/tenant-1/b.png", SizeBytes: 11},
 		},
 	}
-	var err error
-	logs := captureWarnLogs(t, func() {
-		_, err = svc.processAIMessage(ctx, message, legacyConversation("conv-1"), legacyCustomBot(), &entity.ConversationContext{})
-	})
+	_, err := svc.processAIMessage(ctx, message, legacyConversation("conv-1"), legacyCustomBot(), &entity.ConversationContext{})
 	require.NoError(t, err)
 	require.NotNil(t, mock.lastReq)
 	last := mock.lastReq.Messages[len(mock.lastReq.Messages)-1]
 	assert.Empty(t, last.Attachments)
 	assert.Equal(t, "hi"+legacyNoteOutOfScope+legacyNoteOutOfScope, last.Content)
-	assert.Equal(t, 2, strings.Count(logs, `"msg":"ai_attachment_degraded"`))
-	assert.Contains(t, logs, `"reason":"media_out_of_scope"`)
-	assert.Contains(t, logs, `"attachment_id":"att-1"`)
-	assert.Contains(t, logs, `"attachment_id":"att-2"`)
-	assert.Contains(t, logs, `"message_id":"msg-1"`)
-	assert.Contains(t, logs, `"conversation_id":"conv-1"`)
-	assert.NotContains(t, logs, "message_unlinked")
-	assert.NotContains(t, logs, "evil.example")
-	assert.NotContains(t, logs, "sig=")
 }
 
 func TestProcessAIMessage_Multimodal_TextOnlyPayloadByteIdentical(t *testing.T) {
@@ -343,7 +365,7 @@ Expected: FAIL [build failed] — `svc.SetMediaSigner undefined`.
 **Files:**
 - Modify: `internal/application/service/bot.go` — imports (linhas 3–17); campos de `BotServiceImpl` (linhas 76–84) e `SetMediaSigner` junto de `SetVREService` (linhas 105–108); `processAIMessage` (linhas 537–569) e helper `messageID` logo após `processAIMessage` (linha 623).
 
-**Verify:** `go test ./internal/application/service/...` — Expected: PASS (aceite local da V1 no worktree; inclui os cinco `TestProcessAIMessage_Multimodal_*` da Task 1 e a suíte existente do pacote). Checkpoint final do `subagent-driven-development`: registrar a validação desse comando no SHA final commitado; a suíte global `go test ./...` é validada via CI/Linux — não exigir `go test ./...` sem filtro no Windows.
+**Verify:** `go test ./internal/application/service/...` — Expected: PASS (aceite local da V1; inclui os cinco `TestProcessAIMessage_Multimodal_*` da Task 1 e a suíte existente do pacote). A validação global no SHA final é responsabilidade do controller (Step 4), separada do aceite local.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -502,4 +524,14 @@ Expected: PASS (`ok github.com/msgfy/linktor/internal/application/service`), inc
 
 - [ ] **Step 4: Record the checkpoint at the final committed SHA**
 
-Após o commit do controller (somente `internal/application/service/bot.go`), rodar novamente `go test ./internal/application/service/...` no SHA final e registrar o resultado PASS como aceite local da V1; a suíte global `go test ./...` segue pelo caminho CI/Linux (não exigir `go test ./...` sem filtro no Windows).
+Após o commit do controller (somente `internal/application/service/bot.go`), o controller roda `go test ./internal/application/service/...` no SHA final e registra o resultado como aceite local da V1.
+
+Separadamente, como em cada vertical, o controller roda a suíte global no mesmo SHA final no Windows e registra comando, SHA e resultado no ledger:
+
+```powershell
+go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...
+```
+
+O `-skip` cobre somente os três testes determinísticos pré-existentes do baseline Windows. Se `internal/adapters/webchat` falhar em `TestHandleClientMessage_SameSessionKeepsOneConversation` sob carga, repetir a suíte global no mesmo SHA antes de tratar a falha como regressão e registrar ambos os resultados, conforme `.superpowers/sdd/plano-f0-fundacao/progress.md` (checkpoints 1–3b); não incluir esse flake no `-skip`.
+
+No passo final da decomposição, após integrar todas as verticais na F0, o PR F0→`main` dispara `.github/workflows/ci.yml` para Linux (`ubuntu-latest`). A execução global de `go test ./...` sem filtro (no workflow: `go test -race -count=1 ./...`) é gate de merge da F0. O PR V1→F0 não dispara esse CI padrão; não exigir uma execução sem filtro no Windows.
