@@ -166,9 +166,10 @@ test.describe('Bots — custom provider', () => {
     }
 
     // The modal has two comboboxes (Bot type and AI provider); the provider
-    // trigger is identified by the label it currently shows.
+    // trigger is identified by the label it currently shows. The match is
+    // anchored so "Custom" does not also hit "Customer Service" (Bot type).
     async function pickProvider(page: Page, dialog: Locator, current: string, target: string) {
-      await dialog.getByRole('combobox').filter({ hasText: current }).click()
+      await dialog.getByRole('combobox').filter({ hasText: new RegExp(`^${current}$`) }).click()
       await page.getByRole('option', { name: target, exact: true }).click()
     }
 
@@ -197,7 +198,7 @@ test.describe('Bots — custom provider', () => {
 
       // Radix RadioGroup: Tab from the provider trigger focuses the checked
       // radio (visible focus ring on the label) and ArrowLeft selects Chat.
-      await dialog.getByRole('combobox').filter({ hasText: 'Custom' }).focus()
+      await dialog.getByRole('combobox').filter({ hasText: /^Custom$/ }).focus()
       await page.keyboard.press('Tab')
       await expect(dialog.getByRole('radio', { name: 'Responses' })).toBeFocused()
       const responsesLabel = dialog.locator('label').filter({ hasText: 'Responses' })
