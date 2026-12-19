@@ -15,45 +15,59 @@
 - **Só `bot.response` paraleliza:** análise e escalonamento permanecem com o laço serial original (`subscribe`).
 - **Capacidade antes do pull:** no máximo `workers = max(1, cfg.MaxAckPending)` entregas em andamento; um worker ocupado não faz novo pull; excedente permanece pendente no servidor (`consumer.Info().NumPending`).
 - **FIFO por conversa (achado 3, correção obrigatória):** exclusão mútua simples não garante ordem porque cada `Fetch` tem inbox/buffer próprios e o worker que recebeu antes pode chamar `acquire` depois. A reserva FIFO por `[tenant, conversation]` deve ocorrer **na ordem de entrega**, dentro do gate que serializa `Fetch(1)` + `reserve`, antes de liberar o gate; a espera (que pode bloquear) acontece fora do gate. O teste obrigatório publica **duas entregas já pendentes no broker antes da primeira aquisição do slot** (Task 3).
-- **Prazo desde a entrega:** cada entrega recebe `deliveryCtx, cancel := context.WithTimeout(ctx, botResponseBudget(cfg.AckWait))` no instante da entrega; a espera pela conversa consome esse mesmo prazo. `botResponseBudget` = `AckWait` menos reserva de 10 s limitada a `AckWait/6` (para `AckWait` 60 s → **50 s**; para `AckWait` curto de teste → `5/6` do valor). Vale para todos os provedores: o consumer não filtra por provider.
-- **ACK (requisito 5):** `err == nil` → `msg.Ack()` **sempre** (inclusive com `ctx` da inscrição cancelado); `err != nil` e `ctx.Err() != nil` (shutdown) → **sem ACK e sem Nak**, para redelivery após `AckWait`; `err != nil` com `ctx` vivo → `deliveryExhausted(msg, cfg.MaxDeliver)` ? `deadLetter(ctx, c.client, cfg.Name, msg, err)` : `msg.NakWithDelay(5 * time.Second)`.
+- **Prazo desde a entrega:** iniciar `deliveryCtx` imediatamente ao receber `msg` em `batch.Messages()`, não ao retornar de `Fetch` nem após adquirir o slot. Decodificação, espera e callback consomem o mesmo prazo. `botResponseBudget` = `AckWait` menos reserva de 10 s limitada a `AckWait/6` (para `AckWait` 60 s → **50 s**; para `AckWait` curto de teste → `5/6` do valor). Vale para todos os provedores: o consumer não filtra por provider.
+- **ACK (requisito 5):** sucesso do handler ou publicação confirmada na DLQ → ACK **sempre**, mesmo em shutdown. Erro interrompido pelo shutdown → **sem ACK e sem Nak**. Com inscrição viva, `deliveryExhausted` decide entre `deadLetter` e Nak de 5 s; falha no publish da DLQ mantém Nak de 30 s só se a inscrição continuar viva na decisão de Nak (Task 6).
 - **Sem lock distribuído:** `botResponseSlots` é local à inscrição (um mapa no escopo de `subscribeResponses`); não ordena entre réplicas nem produtores externos ao consumer de resposta. Registrar isso em comentário no tipo.
 - **Um arquivo por task** (um `Create` ou um `Modify` por task); commits somente pelo controller, apenas com o arquivo da task, após atualizar o code graph index (`code-review-graph update`; se o grafo foi construído em outro branch, `build`), conforme `AGENTS.md`.
 - **Gate JetStream descartável:** testes de integração leem `AI_MULTIMODAL_TEST_NATS_URL`; sem a variável, `t.Skip("AI_MULTIMODAL_TEST_NATS_URL não definido")`; com a variável, conectam a um `nats-server -js` descartável **iniciado e descartado pelo comando de verificação** (fora dos testes), com subjects/consumers/tenants únicos por teste/rodada e cleanup explícito (cancelar inscrição, deletar consumer, purge do subject, fechar cliente). Os testes **não** iniciam `nats-server` nem usam `t.Parallel()`.
 - **Verificação por pacote (Windows):** rodar `go test ./internal/infrastructure/nats/... -count=1 -timeout 90s` sem a variável e `-timeout 120s -v` com a variável. **Não** usar `go test ./...` como gate desta fatia: há skips/falhas pré-existentes fora do pacote `nats` no Windows. Baseline medido neste worktree (`8f4fdcc`, sem `AI_MULTIMODAL_TEST_NATS_URL`): `go test ./internal/infrastructure/nats/... -count=1 -timeout 90s` → `ok github.com/msgfy/linktor/internal/infrastructure/nats 4.256s`.
 
-### Comando de verificação com JetStream descartável (vale para todas as tasks após a Task 6)
+### Comando de verificação com JetStream descartável (Tasks 3–7; trocar apenas a linha Go para testes focados)
 
 ```powershell
 $nats = (Get-Command nats-server -ErrorAction SilentlyContinue).Source
 if (-not $nats) { $nats = Join-Path $HOME 'go\bin\nats-server.exe' }
-$dir = Join-Path $env:TEMP ("ai-nats-v5-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $dir | Out-Null
-$srv = Start-Process -FilePath $nats -ArgumentList @('-js','-p','14223','-sd',$dir) -PassThru -WindowStyle Hidden
+$name = "ai-nats-v5-" + [guid]::NewGuid()
+$dir = Join-Path $env:TEMP $name
+New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+$srv = $null
 try {
-    $ready = $false
+    $srv = Start-Process -FilePath $nats -ArgumentList "-js -a 127.0.0.1 -p -1 -n $name -sd `"$dir`" --ports_file_dir `"$dir`"" -PassThru -WindowStyle Hidden -ErrorAction Stop
+    $ports = Join-Path $dir "nats-server.exe_$($srv.Id).ports"
+    $endpoint = $null
     for ($i = 0; $i -lt 50; $i++) {
+        if ($srv.HasExited) { throw "nats-server saiu: $($srv.ExitCode)" }
+        $c = [System.Net.Sockets.TcpClient]::new()
         try {
-            $c = [System.Net.Sockets.TcpClient]::new(); $c.Connect('127.0.0.1', 14223); $c.Close()
-            $ready = $true; break
-        } catch { Start-Sleep -Milliseconds 100 }
+            $url = (Get-Content $ports -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).nats[0]
+            if ($url -notmatch '^nats://127\.0\.0\.1:(\d+)$') { throw 'endpoint invalido' }
+            $c.Connect('127.0.0.1', [int]$Matches[1])
+            $c.ReceiveTimeout = 500
+            $line = [IO.StreamReader]::new($c.GetStream()).ReadLine()
+            if ($line -notmatch '^INFO (.+)$') { throw 'sem INFO' }
+            $info = $Matches[1] | ConvertFrom-Json -ErrorAction Stop
+            if ($info.server_name -eq $name -and $info.jetstream) { $endpoint = $url; break }
+        } catch { Start-Sleep -Milliseconds 100 } finally { $c.Dispose() }
     }
-    if (-not $ready) { throw 'nats-server nao aceitou conexao em 127.0.0.1:14223' }
-    $env:AI_MULTIMODAL_TEST_NATS_URL = 'nats://127.0.0.1:14223'
+    if (-not $endpoint -or $srv.HasExited) { throw 'JetStream do PID iniciado nao confirmado' }
+    $env:AI_MULTIMODAL_TEST_NATS_URL = $endpoint
     go test ./internal/infrastructure/nats/... -count=1 -timeout 120s -v
+    if ($srv.HasExited) { throw 'nats-server encerrou durante o teste' }
     if ($LASTEXITCODE -ne 0) { throw 'testes nats falharam' }
 } finally {
     Remove-Item Env:AI_MULTIMODAL_TEST_NATS_URL -ErrorAction SilentlyContinue
-    if ($srv -and -not $srv.HasExited) { Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Milliseconds 200
-    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    if ($srv -and -not $srv.HasExited) { $srv.Kill(); $srv.WaitForExit() }
+    Remove-Item -Recurse -Force $dir -ErrorAction Stop
 }
 ```
 
 Sem a variável (inclui `t.Skip` dos testes de integração e roda os testes unitários):
 
 ```powershell
+Remove-Item Env:AI_MULTIMODAL_TEST_NATS_URL -ErrorAction SilentlyContinue
+if (Test-Path Env:AI_MULTIMODAL_TEST_NATS_URL) { throw 'URL herdada nao removida' }
 go test ./internal/infrastructure/nats/... -count=1 -timeout 90s
+if ($LASTEXITCODE -ne 0) { throw 'testes nats sem broker falharam' }
 ```
 
 ## Contratos consumidos (conferidos no HEAD `8f4fdcc`)
@@ -143,6 +157,11 @@ type botResponseDeliveryHandler func(ctx context.Context, msg jetstream.Msg, req
 // Cada worker livre faz Fetch(1), faz unmarshal de BotResponseRequest e reserve sob o gate,
 // então libera o gate e aguarda o slot com o deliveryCtx criado na entrega.
 func (c *AIConsumer) subscribeResponses(ctx context.Context, cfg ConsumerConfig, handler botResponseDeliveryHandler) error
+// Um worker; a inscrição compartilha gate e slots entre todos. Permite decorar Fetch no teste.
+func (c *AIConsumer) responseWorker(ctx context.Context, cfg ConsumerConfig, consumer jetstream.Consumer, gate chan struct{}, slots *botResponseSlots, handler botResponseDeliveryHandler)
+func (c *AIConsumer) completeResponse(ctx context.Context, cfg ConsumerConfig, msg jetstream.Msg, err error)
+type responseMsg struct { jetstream.Msg; ctx context.Context }
+func (m responseMsg) NakWithDelay(delay time.Duration) error
 
 // createConsumer extrai a criação/registro do consumer usada por subscribe e subscribeResponses.
 func (c *AIConsumer) createConsumer(ctx context.Context, cfg ConsumerConfig) (jetstream.Consumer, error)
@@ -152,9 +171,9 @@ func (c *AIConsumer) createConsumer(ctx context.Context, cfg ConsumerConfig) (je
 
 1. **Achado 3 — por que gate de pull + `reserve`/`wait`:** o plano superado usava `Fetch(1)` concorrente por worker chamando `acquire(ctx, key)`; a fila FIFO do slot ordenava apenas a ordem das chamadas a `acquire`, não a ordem de entrega — dois workers podiam receber mensagens já pendentes e o que recebeu a segunda podia chamar `acquire` primeiro. A correção mantém uma única porta ordenada: cada worker, ao ficar livre, adquire o gate (`chan struct{}` de capacidade 1), faz `Fetch(1)` + unmarshal + `reserve(key)` na conversa **enquanto segura o gate**, e só então libera. Como só existe um `Fetch(1)` em voo por vez, o broker entrega na ordem do stream e as reservas são criadas nessa mesma ordem; a espera e o handler ocorrem fora do gate, preservando concorrência entre conversas/tenants diferentes. `acquire(ctx, key)` é mantido exatamente como contrato da spec, implementado como `reserve` + `wait`, e testado na Task 2.
 2. **Workers = `max(1, MaxAckPending)` com `Fetch(1)`:** cada worker só volta ao gate depois de terminar seu handler (capacidade antes do pull; worker ocupado não faz novo pull). Como cada worker carrega no máximo uma entrega, o máximo de entregas em voo é `MaxAckPending` e o excedente fica `NumPending` no servidor. O gate de pull adiciona um round-trip por entrega e nunca serializa handlers de conversas diferentes.
-3. **Prazo desde a entrega com `AckWait` curto de teste:** `botResponseBudget` usa 10 s de reserva limitada a `AckWait/6` para que `AckWait` 60 s produza exatamente os 50 s da spec e `AckWait` curto (ex.: 6 s no teste de prazo) produza um orçamento proporcional que permita exercitar a expiração da espera sem esperar 50 s. O `deliveryCtx` é criado logo após o `Fetch` retornar, antes de liberar o gate; `ticket.wait(deliveryCtx)` e `handler(deliveryCtx, ...)` compartilham o mesmo prazo. O caminho de erro usa o `ctx` da inscrição (não o `deliveryCtx`) para distinguir prazo vencido em operação normal (→ Nak/dead-letter) de shutdown (→ sem ACK).
-4. **ACK em shutdown:** `complete` verifica sucesso antes de verificar `ctx.Err()`; assim um handler que concluiu com nil (outbound já publicado) sempre recebe `Ack`, mesmo que o `ctx` da inscrição tenha sido cancelado durante o handler. Só erro com `ctx` cancelado fica sem ACK/Nak (redelivery após `AckWait`).
-5. **Formato dos testes:** os testes de integração chamam `subscribeResponses` diretamente com `cfg` enxuto (`AckWait` 2 s/6 s, `MaxAckPending` 5/2, consumer com nome único), pois `SubscribeBotResponse` fixa `AckWait` 60 s/`MaxAckPending` 50 e não permitiria observar a janela contra `AckWait` nem saturação em tempo razoável. `SubscribeBotResponse` passa a ser um wrapper fino com os mesmos valores de configuração e o mesmo `BotResponseHandler` público. Os testes usam handler interno `func(ctx, msg, req) error` para exigir `msg.Metadata()` sem depender do handler público.
+3. **Prazo desde a entrega:** `Fetch` devolve um batch assíncrono (`nats.go` v1.32.0, `jetstream/pull.go:787–861`). Criar `deliveryCtx` na leitura efetiva de `batch.Messages()`, antes do decode. `ticket.wait`, handler interno e callback público recebem esse mesmo contexto; só a conclusão usa o pai para distinguir timeout de shutdown.
+4. **ACK em shutdown:** `completeResponse` verifica sucesso antes de `ctx.Err()` e o adaptador local não intercepta `Ack`. Uma publicação DLQ confirmada conclui o trabalho; uma falha durante cancelamento não deve disparar o Nak do helper. Ausência de ACK/Nak não estende `MaxDeliver`: na última tentativa não há garantia de nova entrega automática.
+5. **Formato dos testes:** usar `subscribeResponses` com cfg curta para saturação, expiração e metadados; `responseWorker` real para a barreira FIFO e `SubscribeBotResponse` público para propagação e cancelamento dos 50 s. Sem consumidores sobrepostos no stream WorkQueue; cada caso faz cleanup antes do próximo.
 
 ## Cobertura: requisitos/critérios da spec → tasks
 
@@ -164,8 +183,8 @@ func (c *AIConsumer) createConsumer(ctx context.Context, cfg ConsumerConfig) (je
 | Req. 2 — capacidade antes do pull, excedente no servidor, worker ocupado não faz pull | 5 (`TestAIConsumerBurst`: `NumAckPending==5`, `NumPending==2`), 6 |
 | Req. 3 / achado 3 — FIFO por `[tenant, conversation]` com reserva na ordem de entrega; teste com duas entregas já pendentes antes da 1ª aquisição | 2 (unit FIFO/cancel/handoff), 3 (`TestBotResponseFIFOPendingDeliveries`), 6 |
 | Critério: conversas/tenants diferentes não bloqueiam entre si | 3 (`TestBotResponseDifferentConversationsDoNotBlock`) |
-| Req. 4 — prazo desde a entrega cobre a espera pela conversa (50 s @ `AckWait` 60 s), todos os provedores | 2 (`TestBotResponseBudget`), 4 (`TestBotResponseSlotWaitCountsAgainstDeliveryDeadline`), 6 |
-| Req. 5 — sucesso sempre ACKado (mesmo em shutdown); interrompido em shutdown sem ACK; erros seguem Ack/Nak/dead-letter | 4 (wait timeout → dead-letter + sucesso ackado), 5 (`cancel_success_acks`, `cancel_incomplete`, `TestBotResponseErrorDeadLetters`), 6 |
+| Req. 4 — prazo desde a entrega cobre a espera pela conversa (50 s @ `AckWait` 60 s), todos os provedores | 2 (`TestBotResponseBudget`), 4 (`TestBotResponseSlotWaitCountsAgainstDeliveryDeadline*`, inclusive callback público), 6 |
+| Req. 5 — sucesso sempre ACKado (mesmo em shutdown); interrompido em shutdown sem ACK; erros seguem Ack/Nak/dead-letter | 4 (wait timeout → dead-letter + sucesso ackado), 5 (`cancel_success_acks`, `cancel_incomplete`, `TestBotResponseErrorRetries`, `TestBotResponseErrorDeadLetters*`), 6 |
 | Req. 6 — sem lock distribuído (local à inscrição) | 6 (comentário no tipo e escopo local de `subscribeResponses`) |
 | Critério T83 — rajada 7 msgs/5 workers contra `AckWait` real: prazo comum < `AckWait`, metadados/ACKs via `AckFloor`, sem redelivery em janela ≥ `AckWait`, saturação e cancelamento | 5, 6 |
 | Critério `go test ./internal/infrastructure/nats/...` verde com e sem `AI_MULTIMODAL_TEST_NATS_URL` | 6, 7 (verificação final nas duas formas) |
@@ -260,24 +279,24 @@ Expected: FAIL [build failed] com `undefined: botResponseSlots`/`botResponseBudg
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 1 (`newTestNATSClient`, `uniqueTestID`, `uniqueTestConsumer`, `publishTestMessage`, `cleanupTestConsumer`); Task 6 (`subscribeResponses(ctx, cfg, handler)` com `cfg` de `ConsumerConfig` e handler interno `func(ctx context.Context, msg jetstream.Msg, req *BotResponseRequest) error`); `BotResponseRequest`, `SubjectBotResponse`, `StreamAI`.
+- Consumes: Task 1 (`newTestNATSClient`, `uniqueTestID`, `uniqueTestConsumer`, `publishTestMessage`, `cleanupTestConsumer`); contratos da Task 6 (`createConsumer`, `responseWorker`, `botResponseSlots`, `subscribeResponses(ctx, cfg, handler)` com `cfg` de `ConsumerConfig` e handler interno `func(ctx context.Context, msg jetstream.Msg, req *BotResponseRequest) error`); `BotResponseRequest`, `SubjectBotResponse`, `StreamAI`.
 - Produces: prova de que duas entregas da mesma conversa/tenant, já pendentes antes da primeira aquisição do slot, são processadas na ordem de chegada; prova de que chaves diferentes não se bloqueiam e de que a chave inclui tenant **e** conversation.
 
 - [ ] **Step 1: Escrever `TestBotResponseFIFOPendingDeliveries` (achado 3):**
   - `client, ai := newTestNATSClient(t)` (gate + skip). `ctx` com timeout 25 s. `defer cancel`.
-  - Constantes: `rounds = 10`, `workers = 5`. Cada rodada é um subteste `t.Run(fmt.Sprintf("round-%02d", r), ...)`, o que garante cancelamento e cleanup isolados por rodada (defers do subteste rodam antes dos `t.Cleanup` do subteste):
-    - `tenant := uniqueTestID("fifo")`; `subject := SubjectBotResponse(tenant)`; `name := uniqueTestConsumer("fifo")`; `consumeCtx, cancelConsume := context.WithCancel(ctx)`; `t.Cleanup` do subteste chama `cleanupTestConsumer(t, client, name, subject)` (registrado depois de `require.NoError` no `subscribeResponses`, com `cancelConsume` em `defer` para rodar antes).
-    - Config: `ConsumerConfig{Stream: StreamAI, Name: name, FilterSubject: subject, MaxDeliver: 3, AckWait: 2 * time.Second, MaxAckPending: workers}`.
+   - Subteste `before_reserve`, `workers = 2`, com JetStream real e os mesmos `createConsumer` e `responseWorker` da Task 6 (não duplicar o laço). Usar `AckWait: 10s` neste subteste; limitar a prova a 3 s, sem redelivery.
+     - `tenant := uniqueTestID("fifo")`; `subject := SubjectBotResponse(tenant)`; `name := uniqueTestConsumer("fifo")`; `consumeCtx, cancelConsume := context.WithTimeout(ctx, 3*time.Second)`; registrar `cleanupTestConsumer(t, client, name, subject)` após criar o consumer; em defer cancelar, destravar barreiras e aguardar workers antes do cleanup.
+     - Config: `ConsumerConfig{Stream: StreamAI, Name: name, FilterSubject: subject, MaxDeliver: 3, AckWait: 10 * time.Second, MaxAckPending: workers}`.
     - **Antes de qualquer subscribe:** publicar `BotResponseRequest{MessageID: "m1", TenantID: tenant, ConversationID: "conv-1"}` e depois `BotResponseRequest{MessageID: "m2", TenantID: tenant, ConversationID: "conv-1"}` via `publishTestMessage` aguardando cada `PubAck` (registrar as sequências; `seq1 < seq2`). As duas entregas estão pendentes no broker antes da primeira aquisição do slot.
-    - Iniciar `ai.subscribeResponses(consumeCtx, cfg, handler)`; `require.NoError`. Handler envia `req.MessageID` para um canal `seen` (buffer 2) e retorna nil (sem chamar `t.FailNow` na goroutine do handler).
-    - Ler exatamente 2 IDs de `seen` com timeout do `ctx`; asserir `[]string{"m1","m2"}` (ordem de chegada/publicação preservada em todas as 10 rodadas).
-  - Subteste adicional `serial_blocked_first`: mesma preparação (duas entregas pendentes da mesma chave antes de assinar); handler sinaliza o início do `m1` e bloqueia em `release` (select também em `<-consumeCtx.Done()`); o `m2` apenas envia seu ID para outro canal. Após iniciar a inscrição, aguardar `m1` iniciado e asserir que `m2` **não** inicia enquanto `m1` está bloqueado (select com janela de 100 ms); fechar `release`; asserir que `m2` inicia depois e a ordem observada é `m1` então `m2`; cleanup com `sync.Once` para fechar `release` e cancelar também em falha.
+     - Decorar só o primeiro worker por embedding de `jetstream.Consumer`: delegar `Fetch(batch int, opts ...jetstream.FetchOpt) (jetstream.MessageBatch, error)` ao consumer real e envolver o batch por embedding, sobrescrevendo `Messages() <-chan jetstream.Msg` (repassar em canal buffer 1, fechar ao fim). Para `Sequence.Stream == seq1` envolver `jetstream.Msg`: em `Data()` sinalizar `paused` uma vez e aguardar `resume` ou cancelamento antes de devolver os bytes reais. Reportar erros de metadata por canal. Assim `m1` já foi entregue e ainda não foi decodificada nem reservada.
+     - Iniciar só o primeiro `responseWorker` com `gate := make(chan struct{}, 1)`, `slots := &botResponseSlots{}`; handler registra ID em `seen` (buffer 2) e retorna `deliveryCtx.Err()`. Ao receber `paused`, **antes de iniciar o segundo worker**, registrar `held := len(gate) == 1` (único worker parado, ninguém mais altera o gate). Iniciar o segundo com o consumer real, mesmos gate/slots/handler. Se `!held`, manter `m1` parada até receber o primeiro ID em `seen` (guardar na sequência observada): no mutante será `m2`. Se `held`, o segundo não pode fazer pull; não esperar por evento impossível. Abrir `resume`, completar a leitura dos dois IDs e exigir `["m1","m2"]` e `held`. Todo bloqueio limitado por `consumeCtx`; timeout é falha, nunca prova de exclusão.
+   - Subteste adicional `serial_blocked_first` via `ai.subscribeResponses`: mesma preparação (duas entregas pendentes da mesma chave antes de assinar); handler sinaliza o início do `m1` e bloqueia em `release` ou `deliveryCtx.Done()`; o `m2` envia seu ID para outro canal. Após iniciar a inscrição, aguardar `m1` iniciado e asserir que `m2` **não** inicia enquanto `m1` está bloqueado (janela de 100 ms apenas para exclusão, não para ordem); fechar `release`; asserir ordem `m1` então `m2`; cleanup com `sync.Once` para fechar `release` e cancelar também em falha.
 
 - [ ] **Step 2: Escrever `TestBotResponseDifferentConversationsDoNotBlock`:**
   - `client, ai := newTestNATSClient(t)`; `ctx` timeout 20 s.
   - `tenantA := uniqueTestID("tenant-a")`, `tenantB := uniqueTestID("tenant-b")`; `name := uniqueTestConsumer("keys")`; filtro `FilterSubject: SubjectBotResponseAll` (cobre os dois tenants; o consumer tem nome único e o cleanup purge os subjects dos dois tenants).
   - **Antes de assinar:** publicar `m1` em `SubjectBotResponse(tenantA)` (`TenantID: tenantA, ConversationID: "same-conv"`), `m2` em `SubjectBotResponse(tenantB)` (`TenantID: tenantB, ConversationID: "same-conv"` — mesmo id de conversa, tenant diferente) e `m3` em `SubjectBotResponse(tenantA)` (`TenantID: tenantA, ConversationID: "other-conv"`), aguardando cada `PubAck`.
-  - Handler: para `m1`, sinaliza início e bloqueia em `release` (select com `<-consumeCtx.Done()`); para `m2`/`m3`, envia o ID para canal `others` e retorna nil.
+   - Handler: para `m1`, sinaliza início e bloqueia em `release` ou `deliveryCtx.Done()`; para `m2`/`m3`, envia o ID para canal `others` e retorna `deliveryCtx.Err()`.
   - Iniciar `subscribeResponses` com `MaxAckPending: 5`, `AckWait: 2s`; aguardar `m1` iniciado; asserir que `m2` e `m3` chegam em `others` enquanto `m1` continua bloqueado (timeout 2 s) — conversas/tenants diferentes não bloqueiam entre si e a chave do slot é o par `[tenant, conversation]` (mesmo `ConversationID` em tenant diferente não espera). Fechar `release`; aguardar os acks dos 3 via `require.Eventually` em `consumer.Info` (`AckFloor.Consumer == 3 && NumAckPending == 0`). Cleanup com contexto fresco (`context.Background()` + 5 s): `stream := client.JetStream().Stream(cleanupCtx, StreamAI)`; `require.NoError(t, stream.DeleteConsumer(cleanupCtx, name))`; `require.NoError(t, stream.Purge(cleanupCtx, jetstream.WithPurgeSubject(SubjectBotResponse(tenantA))))`; `require.NoError(t, stream.Purge(cleanupCtx, jetstream.WithPurgeSubject(SubjectBotResponse(tenantB))))`; cancelar `consumeCtx` em `defer` (roda antes dos `t.Cleanup`).
 
 - [ ] **Step 3: Rodar e registrar o baseline vermelho**
@@ -299,7 +318,7 @@ Expected: FAIL [build failed] `undefined: subscribeResponses` (red desta task; f
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 1 (`newTestNATSClient`, `uniqueTestID`, `uniqueTestConsumer`, `publishTestMessage`, `newTestDLQConsumer`, `cleanupTestConsumer`); Task 6 (`subscribeResponses`, `botResponseBudget` indiretamente via `cfg.AckWait = 6s` → orçamento 5 s); `StreamAI`, `StreamDLQ`, `SubjectDLQ`, `deliveryExhausted`, `deadLetter`.
+- Consumes: Task 1 (`newTestNATSClient`, `uniqueTestID`, `uniqueTestConsumer`, `publishTestMessage`, `newTestDLQConsumer`, `cleanupTestConsumer`); Task 6 (`SubscribeBotResponse`, `subscribeResponses`, `botResponseBudget` indiretamente via `cfg.AckWait = 6s` → orçamento 5 s); `StreamAI`, `StreamDLQ`, `SubjectDLQ`, `deliveryExhausted`, `deadLetter`.
 - Produces: prova de que uma entrega enfileirada na mesma conversa expira o prazo de entrega enquanto aguarda o slot (sem invocar o handler e seguindo `dead-letter` normal), e que o handler que conclui com sucesso depois do prazo ainda recebe ACK.
 
 - [ ] **Step 1: Escrever o teste:**
@@ -308,7 +327,7 @@ Expected: FAIL [build failed] `undefined: subscribeResponses` (red desta task; f
   - `dlq := newTestDLQConsumer(t, ctx, client, name)` **antes** de iniciar a inscrição (captura `SubjectDLQ(name)` no `StreamDLQ`).
   - **Antes de assinar:** publicar `m1` e `m2` (`TenantID: tenant, ConversationID: "conv-1"`, IDs `"m1"`/`"m2"`) aguardando cada `PubAck`.
   - `consumeCtx, cancelConsume := context.WithCancel(ctx)`; `release := make(chan struct{})` com `sync.Once` para fechar em cleanup.
-  - Handler: no `m1`, sinaliza `m1Started` e bloqueia em `select { case <-release: return nil; case <-consumeCtx.Done(): return consumeCtx.Err() }` — ignora deliberadamente `ctx` recebido (simula provedor que não honra cancelamento); no `m2`, envia `"m2"` para `m2Seen` e retorna nil (não deve ocorrer).
+   - Handler: no `m1`, informar `deliveryCtx.Deadline()` e instante de entrada em `m1Started`; exigir prazo presente, restante entre 4 e 5 s. Aguardar `deliveryCtx.Done()`, reportar `deliveryCtx.Err()` (exigir `context.DeadlineExceeded`), então aguardar `release` ou shutdown para simular sucesso tardio; no `m2`, enviar `"m2"` para `m2Seen` e retornar `deliveryCtx.Err()` (não deve ocorrer).
   - Iniciar `subscribeResponses(consumeCtx, cfg, handler)`; aguardar `m1Started`.
   - Ler 1 mensagem de `dlq.Fetch(1, jetstream.FetchMaxWait(7*time.Second))` (ou iterar `Messages()` com timeout do `ctx`): deve chegar dentro de ~5 s (orçamento desde a entrega) com payload JSON decodificando `BotResponseRequest.MessageID == "m2"`; isso prova que `ticket.wait(deliveryCtx)` expirou durante a espera (se o prazo só começasse após adquirir o slot, nada chegaria enquanto `m1` bloqueia) e que o erro seguiu o caminho normal (`deliveryExhausted` → `deadLetter` + Ack).
   - Asserir que `m2Seen` está vazio (handler de `m2` nunca foi invocado).
@@ -316,9 +335,14 @@ Expected: FAIL [build failed] `undefined: subscribeResponses` (red desta task; f
   - Cleanup registrado antes das asserções: fechar `release` via `sync.Once`, `cancelConsume()`, `cleanupTestConsumer(t, client, name, subject)`; cleanup do DLQ já registrado pelo helper.
   - Evitar `t.FailNow` na goroutine do handler; usar canais e `require` apenas na goroutine do teste.
 
+- [ ] **Step 1a: `TestBotResponseSlotWaitCountsAgainstDeliveryDeadlinePublic` via `ai.SubscribeBotResponse`**, mesmo arquivo, tenant exclusivo, `ConsumerAIResponder`, cleanup do consumer e subject. Pai `context.WithCancel(context.Background())` **sem deadline**; limite de teste separado de 10 s para canais, publish e Info. Registrar cancelamento e liberação também em falha.
+   - Assinar antes de publicar. Callback envia por canal bufferizado ID, instante de entrada, `ctx.Deadline()` (valor e bool) e `ctx.Done()` do argumento. Publicar `m1`, exigir entrada com deadline entre `antesDoPublish1+50s` e `entrada1+50s`, `Done` não nil; manter `m1` bloqueada em `release` ou `ctx.Done()`.
+   - Enquanto `m1` ocupa a chave, registrar `antesDoPublish2`, publicar `m2` na mesma chave e depois `marker` em outra conversa. Esperar entrada do marker (retorna `ctx.Err()`): pela reserva sob o gate isso limita superiormente o recebimento de `m2`. Exigir que `m2` ainda não entrou; manter `m1` bloqueada por mais 1 s contado da entrada do marker, falhar se `m2` entrar nesse intervalo. Liberar `m1` (retorna nil).
+   - Em `m2` exigir deadline presente em `[antesDoPublish2+50s, entradaMarker+50s]`, restante positivo e ≤49 s, `Done` não nil e ainda aberto. Cancelar o pai **com o callback em execução**; o callback sinaliza `ctx.Err()` após `<-ctx.Done()` e retorna esse erro. Exigir `context.Canceled` em até 1 s. Sem `require` nos workers. Falhar se worker/wrapper passar o pai, descartar cancelamento ou renovar o prazo após FIFO.
+
 - [ ] **Step 2: Rodar e registrar o baseline vermelho**
 
-Run: `go test ./internal/infrastructure/nats/... -run 'TestBotResponseSlotWaitCountsAgainstDeliveryDeadline' -count=1 -v` (com o bloco de JetStream descartável)
+Run: `go test ./internal/infrastructure/nats/... -run 'TestBotResponseSlotWaitCountsAgainstDeliveryDeadline' -count=1 -v` (com o bloco de JetStream descartável; inclui `Public`)
 Expected: FAIL [build failed] `undefined: subscribeResponses` (red desta task; fechada pela Task 6).
 
 ---
@@ -330,39 +354,44 @@ Expected: FAIL [build failed] `undefined: subscribeResponses` (red desta task; f
 **Files:**
 - Create: `internal/infrastructure/nats/ai_consumer_burst_test.go`
 
-**Verify:** `go test ./internal/infrastructure/nats/... -run 'TestAIConsumerBurst|TestBotResponseErrorDeadLetters' -count=1 -v` (com o bloco de JetStream descartável) — Expected no baseline: FAIL [build failed] (`undefined: subscribeResponses`); após a Task 6: PASS. Sem `AI_MULTIMODAL_TEST_NATS_URL`: `t.Skip`.
+**Verify:** `go test ./internal/infrastructure/nats/... -run 'TestAIConsumerBurst|TestBotResponseError' -count=1 -v` (com o bloco de JetStream descartável) — Expected no baseline: FAIL [build failed] (`undefined: subscribeResponses`); após a Task 6: PASS. Sem `AI_MULTIMODAL_TEST_NATS_URL`: `t.Skip` só na integração; a transição shutdown/DLQ roda sem broker.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 1 (`newTestNATSClient`, `uniqueTestID`, `uniqueTestConsumer`, `publishTestMessage`, `newTestDLQConsumer`, `cleanupTestConsumer`); Task 6 (`subscribeResponses`); `ConsumerConfig`, `StreamAI`, `jetstream.Msg`, `jetstream.MsgMetadata`, `SubjectBotResponse`, `SubjectDLQ`, `jetstream.FetchMaxWait`.
+- Consumes: Task 1 (`newTestNATSClient`, `uniqueTestID`, `uniqueTestConsumer`, `publishTestMessage`, `newTestDLQConsumer`, `cleanupTestConsumer`); Task 6 (`subscribeResponses`, `completeResponse`); `ConsumerConfig`, `StreamAI`, `jetstream.Msg`, `jetstream.MsgMetadata`, `SubjectBotResponse`, `SubjectDLQ`, `jetstream.FetchMaxWait`.
 - Produces: T83 — 7 mensagens para 5 workers com `AckWait` 2 s, prazo comum de 1,5 s (< `AckWait`) para saturar, drenar e confirmar ACKs via `AckFloor`; metadados obrigatórios (`Metadata()`, `NumDelivered == 1`), IDs únicos, saturação (`NumAckPending == 5`, `NumPending == 2`), observação de ausência de redelivery por janela ≥ `AckWait` (`AckWait + 100 ms`), cancelamento com trabalho incompleto sem ACK e cancelamento com sucesso ACKado. Mais um teste de erro vivo → `deadLetter`.
 
 - [ ] **Step 1: Escrever `TestAIConsumerBurst` (T83):**
   - `client, ai := newTestNATSClient(t)`; `ctx` timeout 25 s; `const capacity, burst = 5, 7`; `const ackWait = 2 * time.Second`.
   - Subtests `ack` (`shutdownMode ""`), `cancel_incomplete` (`"incomplete"`) e `cancel_success_acks` (`"success"`), sequenciais (sem `t.Parallel()`).
   - Em cada subteste: `tenant := uniqueTestID("burst")`; `subject := SubjectBotResponse(tenant)`; `name := uniqueTestConsumer("burst")`; `cfg := ConsumerConfig{Stream: StreamAI, Name: name, FilterSubject: subject, MaxDeliver: 3, AckWait: ackWait, MaxAckPending: capacity}`; `consumeCtx, cancelConsume := context.WithCancel(ctx)`; `release := make(chan struct{})` com `sync.Once`; `started := make(chan delivery, 3*burst)`; `finished := make(chan struct{}, 3*burst)`; tipo local `delivery{id string; meta *jetstream.MsgMetadata; err error}`.
-  - Handler interno: `meta, err := msg.Metadata()`; envia `delivery{req.MessageID, meta, err}` para `started`; `defer finished <- struct{}{}`; `select { case <-consumeCtx.Done(): if shutdownMode=="success" { return nil }; return consumeCtx.Err(); case <-release: return nil }`. (Seleciona no `consumeCtx` capturado, não no `deliveryCtx` recebido; `require` só nas asserções do teste a partir de `delivery.err`/`d.meta`.)
+   - Handler interno: `meta, err := msg.Metadata()`; envia `delivery{req.MessageID, meta, err}` para `started`; `defer func(){ finished <- struct{}{} }()`; selecionar `deliveryCtx.Done()` do argumento (retornar nil só em modo success com `context.Canceled`; nos demais casos retornar `deliveryCtx.Err()`) ou `release` (sucesso). Asserções apenas no teste.
   - Cleanup registrado antes das asserções: `cancelConsume()`, fechar `release` via `sync.Once`, `cleanupTestConsumer(t, client, name, subject)`.
   - Iniciar `ai.subscribeResponses(consumeCtx, cfg, handler)`; obter `consumer, err := stream.Consumer(ctx, name)`.
   - **Prazo comum** a partir de antes do primeiro publish: `budget, cancelBudget := context.WithTimeout(ctx, 1500*time.Millisecond)` (< `AckWait` 2 s). Publicar 7 mensagens com **conversas distintas** (`TenantID: tenant`, `ConversationID: fmt.Sprintf("conv-%d", i)`, `MessageID: fmt.Sprintf("m-%d", i)`) aguardando cada `PubAck`; registrar `last = seq` da última.
   - `waitStarted(n)`: ler `n` de `started` dentro de `budget`; `require.NoError(d.err)`, `require.NotNil(d.meta)`, `require.Equal(uint64(1), d.meta.NumDelivered)`, `require.True(want[d.id])` e remover do mapa `want` (detecta duplicata/ID inesperado).
   - `waitStarted(capacity)`; `info, err := consumer.Info(budget)`; `require.Equal(capacity, info.NumAckPending)`; `require.Equal(uint64(burst-capacity), info.NumPending)` (excedente fica no servidor; nenhum worker ocupado fez novo pull).
-  - `cancel_incomplete`: `cancelConsume()`; aguardar `finished` de `capacity` handlers dentro de `budget`; janela sem nova invocação: select em `started` vs `time.After(ackWait + 100*time.Millisecond)` (dentro de `ctx`) → não pode chegar handler novo; `info = consumer.Info(ctx)`; `require.Zero(info.NumRedelivered)`; `require.Zero(info.AckFloor.Consumer)` (entregas interrompidas sem ACK para redelivery); `require.Equal(uint64(capacity), info.Delivered.Consumer)`; `require.Equal(uint64(burst-capacity), info.NumPending)`.
+   - `cancel_incomplete`: guardar os cinco pares ID/`meta.Sequence.Stream` de `started`, marcar `tCancel := time.Now()` imediatamente antes de `cancelConsume()`; aguardar `finished` de `capacity` handlers dentro de `budget`; janela sem nova invocação: select em `started` vs `time.After(ackWait + 100*time.Millisecond)` (dentro de `ctx`) → não pode chegar handler novo; `info = consumer.Info(ctx)`; `require.Zero(info.NumRedelivered)`; `require.Zero(info.AckFloor.Consumer)`; `require.Equal(uint64(capacity), info.Delivered.Consumer)`; `require.Equal(uint64(burst-capacity), info.NumPending)`.
+     - Antes do cleanup, no **mesmo durable**, `limit := tCancel.Add(4*time.Second)` (AckWait 2 s + 2 s de folga; termina 1 s antes do Nak de 5 s). Exigir `time.Until(limit) > 0`; `consumer.Fetch(capacity, jetstream.FetchMaxWait(time.Until(limit)))`, ler `batch.Messages()` com limite absoluto independente do `consumeCtx` cancelado. Exigir cinco mensagens até `limit`, `batch.Error() == nil`, `Metadata()` válido, `NumDelivered == 2`, JSON e sequência correspondentes aos cinco pares exatos, sem duplicatas nem overflow; só então ACKar essas redeliveries. Falhar se faltarem entregas, se `started` receber nova invocação ou se chegar uma das duas inéditas. ACK indevido ou Nak de 5 s no shutdown não satisfazem essa prova.
   - `cancel_success_acks`: `cancelConsume()`; aguardar `finished` de `capacity` handlers; `require.Eventually` (dentro do `budget`): `info, err = consumer.Info(budget)` com `info.AckFloor.Consumer == capacity && info.NumAckPending == 0 && info.NumPending == burst-capacity` (sucesso ACKado mesmo em shutdown; overflow continua pendente no servidor); janela sem nova invocação por `ackWait + 100*time.Millisecond`; `info = consumer.Info(ctx)`; `require.Zero(info.NumRedelivered)`; `require.Equal(uint64(capacity), info.AckFloor.Consumer)`; `require.Equal(uint64(capacity), info.Delivered.Consumer)`; `require.Equal(uint64(burst-capacity), info.NumPending)`.
   - `ack`: `close(release)` (via `sync.Once`); `waitStarted(burst - capacity)`; `require.Eventually` (dentro de `budget`): `info.AckFloor.Stream == last && info.AckFloor.Consumer == burst && info.NumAckPending == 0 && info.NumPending == 0` (ACKs confirmados via `AckFloor`); janela sem nova invocação por `ackWait + 100*time.Millisecond`; `info = consumer.Info(ctx)`; `require.Zero(info.NumRedelivered)`; `require.Equal(uint64(burst), info.Delivered.Consumer)`.
 
 - [ ] **Step 2: Escrever `TestBotResponseErrorDeadLetters`:**
   - `client, ai := newTestNATSClient(t)`; `ctx` timeout 20 s; `tenant := uniqueTestID("err")`, `subject := SubjectBotResponse(tenant)`, `name := uniqueTestConsumer("err")`, `cfg := ConsumerConfig{Stream: StreamAI, Name: name, FilterSubject: subject, MaxDeliver: 1, AckWait: 2 * time.Second, MaxAckPending: 5}`.
   - `dlq := newTestDLQConsumer(t, ctx, client, name)`; publicar 1 `BotResponseRequest{MessageID: "e1", TenantID: tenant, ConversationID: "conv-1"}` antes de assinar.
-  - `consumeCtx, cancelConsume := context.WithCancel(ctx)`; handler envia `req.MessageID` para `called` (buffer 1) e retorna `errors.New("falha de negocio")`; `require.NoError(t, ai.subscribeResponses(consumeCtx, cfg, handler))`.
+   - `consumeCtx, cancelConsume := context.WithCancel(ctx)`; handler retorna `deliveryCtx.Err()` se cancelado, senão envia `req.MessageID` para `called` (buffer 1) e retorna `errors.New("falha de negocio")`; `require.NoError(t, ai.subscribeResponses(consumeCtx, cfg, handler))`.
   - Ler 1 mensagem de `dlq.Fetch(1, jetstream.FetchMaxWait(2*time.Second))`; decodificar JSON e asserir `MessageID == "e1"` (erro com `ctx` vivo segue `deliveryExhausted` → `deadLetter` + Ack, não é engolido pelo caminho de shutdown).
   - `require.Eventually`: `consumer.Info`: `AckFloor.Consumer == 1 && NumAckPending == 0`; `called` recebeu exatamente 1 `"e1"` (sem nova invocação).
   - Cleanup: `cancelConsume()`, `cleanupTestConsumer(t, client, name, subject)`.
 
+- [ ] **Step 2a: `TestBotResponseErrorDeadLettersShutdown` sem broker**, no mesmo arquivo, fora do gate de ambiente. Chamar `ai.completeResponse` com erro, `MaxDeliver: 1`, mensagem espiã por embedding de `jetstream.Msg` (`Metadata` retorna `NumDelivered: 1`, `Data` devolve bytes, `Ack` e `NakWithDelay` registram contagens e delay). Usar `NewAIConsumer(&Client{js: spy})`, spy por embedding de `jetstream.JetStream` sobrescrevendo `Publish(ctx context.Context, subject string, payload []byte, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error)`. Verificar exatamente um publish no subject e payload corretos, iniciado com contexto vivo. **Dentro** de `Publish`, cancelar a inscrição, confirmar `ctx.Err() == context.Canceled` e retornar esse erro → zero Ack/Nak; repetir cancelando mas devolvendo PubAck válido → um Ack, zero Nak; repetir sem cancelar com erro de publish → zero Ack, um Nak de 30 s. Sem goroutines ou sleeps. Antes da proteção do Nak, registrar RED (Nak de 30 s indevido no primeiro caso); depois GREEN via `go test ./internal/infrastructure/nats/... -run '^TestBotResponseErrorDeadLettersShutdown$' -count=1 -v`.
+
+- [ ] **Step 2b: `TestBotResponseErrorRetries` com broker**. Tenant, subject e durable exclusivos, `MaxDeliver: 3`, `AckWait: 2s`, `MaxAckPending: 1`, timeout externo de 12 s; criar observador DLQ antes de assinar, publicar um ID conhecido, capturar sequência; cancelar e limpar ambos em cleanup. No handler validar contexto vivo e reportar por canal ID, `time.Now()`, metadata e erro de leitura. Na primeira chamada retornar erro de negócio imediatamente; na segunda retornar nil. Exigir mesmo ID e sequência de stream, `NumDelivered` 1 e 2, intervalo entre entradas de 4,8 a 7 s (Nak de 5 s, tolerância de 200 ms antes e 2 s depois; sem Nak voltaria em ~2 s, Nak imediato também falha). Confirmar `NumAckPending == 0`, `AckFloor.Consumer == 2`, `Delivered.Consumer == 2`, zero mensagens pendentes/entregues no consumer DLQ via `Info` e nenhuma terceira chamada.
+
 - [ ] **Step 3: Rodar e registrar o baseline vermelho**
 
-Run: `go test ./internal/infrastructure/nats/... -run 'TestAIConsumerBurst|TestBotResponseErrorDeadLetters' -count=1 -v` (com o bloco de JetStream descartável)
+Run: `go test ./internal/infrastructure/nats/... -run 'TestAIConsumerBurst|TestBotResponseError' -count=1 -v` (com o bloco de JetStream descartável)
 Expected: FAIL [build failed] `undefined: subscribeResponses` (red destas tasks; fechadas pela Task 6).
 
 ---
@@ -379,14 +408,14 @@ Expected: FAIL [build failed] `undefined: subscribeResponses` (red destas tasks;
 - Modify: `internal/infrastructure/nats/ai_consumer.go` — adicionar `botResponseSlot`, `botResponseSlots`, `botResponseTicket`, `reserve`/`wait`/`release`/`acquire`, `botResponseBudget`, `botResponseDeliveryHandler`, `subscribeResponses`, `createConsumer`; refatorar `subscribe` para usar `createConsumer`; trocar `SubscribeBotResponse` para chamar `subscribeResponses`. **Único arquivo de produção desta fatia.**
 
 **Verify:**
-1. Sem `AI_MULTIMODAL_TEST_NATS_URL`: `go test ./internal/infrastructure/nats/... -count=1 -timeout 90s` — Expected: PASS (testes de integração com `t.Skip`; `TestBotResponseSlots*`/`TestBotResponseBudget` e testes pré-existentes passam).
+1. Bloco PowerShell “Sem a variável” completo (remove e verifica ausência de `AI_MULTIMODAL_TEST_NATS_URL`) — Expected: PASS (integração com `t.Skip`; slots, orçamento, shutdown/DLQ unitário e testes pré-existentes passam).
 2. Com o bloco de JetStream descartável acima: `go test ./internal/infrastructure/nats/... -count=1 -timeout 120s -v` — Expected: PASS (todos os testes: slots, FIFO achado 3, prazo, rajada T83, erro/dead-letter, existentes).
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
 - Consumes: Task 2 (testes unitários das assinaturas), Task 3 (teste FIFO/independência), Task 4 (teste de prazo), Task 5 (T83 + erro), `ConsumerConfig`, `deliveryExhausted`, `deadLetter`, `StreamAI`, `ConsumerAIResponder`, `SubjectBotResponseAll`, `BotResponseRequest`, `BotResponseHandler`, `jetstream.Msg`, `jetstream.ConsumerConfig`/`Consumer`/`Fetch`/`FetchMaxWait`/`AckExplicitPolicy`/`DeliverAllPolicy`.
-- Produces: exatamente os contratos da seção "Contratos a produzir" (`reserve`/`wait`/`release`/`acquire`, `botResponseBudget`, `botResponseDeliveryHandler`, `subscribeResponses`, `createConsumer`); `SubscribeBotResponse` com cfg inalterada (`AckWait: 60s`, `MaxAckPending: 50`, `MaxDeliver: 3`, `Name: ConsumerAIResponder`, `FilterSubject: SubjectBotResponseAll`).
+- Produces: exatamente os contratos da seção "Contratos a produzir" (`reserve`/`wait`/`release`/`acquire`, `botResponseBudget`, `botResponseDeliveryHandler`, `subscribeResponses`, `responseWorker`, `completeResponse`, `responseMsg`, `createConsumer`); `SubscribeBotResponse` com cfg inalterada (`AckWait: 60s`, `MaxAckPending: 50`, `MaxDeliver: 3`, `Name: ConsumerAIResponder`, `FilterSubject: SubjectBotResponseAll`).
 
 - [ ] **Step 1: Confirmar o baseline vermelho das tasks de teste**
 
@@ -411,12 +440,13 @@ Expected: FAIL [build failed] com `undefined: subscribeResponses`, `undefined: b
 
   - `consumer, err := c.createConsumer(ctx, cfg)`; se erro, devolver erro.
   - `slots := &botResponseSlots{}`; `workers := max(1, cfg.MaxAckPending)`; `gate := make(chan struct{}, 1)`.
-  - Definir `complete := func(msg jetstream.Msg, err error)` com a ordem exata: `err == nil` → `_ = msg.Ack()` e retornar (comentário: handler já publicou o outbound ao suceder; ACK sempre, inclusive em shutdown, para não duplicar na redelivery); `err != nil && ctx.Err() != nil` → retornar sem Ack/Nak (interrompido pelo shutdown; fica para redelivery após `AckWait`); `err != nil && deliveryExhausted(msg, cfg.MaxDeliver)` → `deadLetter(ctx, c.client, cfg.Name, msg, err)`; caso contrário → `_ = msg.NakWithDelay(5 * time.Second)`.
-  - Iniciar `workers` goroutines; cada uma repete enquanto `ctx.Err() == nil`:
+   - No worker, `complete(msg, err)` abaixo significa `c.completeResponse(ctx, cfg, msg, err)` com **ctx da inscrição**. Em sucesso chamar `msg.Ack()` antes de qualquer teste de cancelamento e retornar; em erro com `ctx.Err() != nil` retornar sem Ack/Nak. Senão envolver a mensagem em `responseMsg{Msg: msg, ctx: ctx}`; se `deliveryExhausted(msg, cfg.MaxDeliver)` chamar `deadLetter(ctx, c.client, cfg.Name, wrapped, err)`; senão `wrapped.NakWithDelay(5*time.Second)`.
+   - `responseMsg` delega tudo (inclusive `Ack`) exceto `NakWithDelay`: na decisão final, se `m.ctx.Err() != nil`, devolver esse erro sem emitir Nak; senão delegar o delay original. Isso cobre também o Nak de 30 s **após** falha do publish em `consumer.go:304–308`, sem mudar o helper nem outros consumidores. Cancelamento posterior à decisão de envio não desfaz um Nak já iniciado. Quando o pacote compilar, executar o RED/GREEN da Task 5 Step 2a primeiro delegando sem guarda, depois com guarda.
+   - Iniciar `workers` goroutines `c.responseWorker(ctx, cfg, consumer, gate, slots, handler)`; cada uma repete enquanto `ctx.Err() == nil`:
     1. Adquirir o gate: `select { case gate <- struct{}{}: case <-ctx.Done(): return }`; se `ctx.Err() != nil` após adquirir, devolver o token e retornar.
     2. `batch, err := consumer.Fetch(1, jetstream.FetchMaxWait(250*time.Millisecond))`. Em erro: liberar gate; se `ctx.Err() != nil` retornar; backoff de 1 s com `select` entre timer e `ctx.Done()` (em `ctx.Done()` retornar); continuar.
-    3. Ler a primeira mensagem de `batch.Messages()`; se não houver, liberar gate e continuar.
-    4. **Ainda com o gate:** criar `deliveryCtx, cancel := context.WithTimeout(ctx, botResponseBudget(cfg.AckWait))` no instante da entrega; `json.Unmarshal(msg.Data(), &req)` em `BotResponseRequest`; se ok, `ticket := slots.reserve([2]string{req.TenantID, req.ConversationID})`; **só então** liberar o gate (`<-gate`). Invariante (comentar): `Fetch(1)` serializado + reserva antes de liberar o gate ⇒ ordem de reserva = ordem de entrega do broker, mesmo com duas entregas já pendentes antes da primeira aquisição do slot; a espera/handler fora do gate mantém concorrência entre chaves diferentes.
+     3. `msg, ok := <-batch.Messages()`; se `!ok`, liberar gate e continuar. No recebimento, imediatamente `deliveryCtx, cancel := context.WithTimeout(ctx, botResponseBudget(cfg.AckWait))`; nunca antes da leitura nem recriar após a espera.
+     4. **Ainda com o gate:** `json.Unmarshal(msg.Data(), &req)` em `BotResponseRequest`; se ok, `ticket := slots.reserve([2]string{req.TenantID, req.ConversationID})`; **só então** liberar o gate (`<-gate`). Invariante (comentar): `Fetch(1)` serializado + reserva antes de liberar o gate ⇒ ordem de reserva = ordem de entrega do broker, mesmo com duas entregas já pendentes antes da primeira aquisição do slot; a espera/handler fora do gate mantém concorrência entre chaves diferentes.
     5. Se erro de unmarshal: `cancel()`; `complete(msg, fmt.Errorf("failed to unmarshal bot response request: %w", decodeErr))`; continuar.
     6. `if err := ticket.wait(deliveryCtx); err != nil { cancel(); complete(msg, err); continue }` (em erro `wait` já limpou o ticket; se `ctx` da inscrição estiver cancelado, `complete` não ACKa/NAKa; se for prazo de entrega com `ctx` vivo, segue Nak/dead-letter).
     7. `err = handler(deliveryCtx, msg, &req)`; `ticket.release()`; `cancel()`; `complete(msg, err)`.
@@ -429,15 +459,17 @@ Expected: FAIL [build failed] com `undefined: subscribeResponses`, `undefined: b
   - Chamar `c.subscribeResponses(ctx, cfg, func(deliveryCtx context.Context, _ jetstream.Msg, req *BotResponseRequest) error { return handler(deliveryCtx, req) })`.
   - O unmarshal e a mensagem de erro `"failed to unmarshal bot response request: %w"` passam a viver em `subscribeResponses`; o `BotResponseHandler` público e a assinatura de `SubscribeBotResponse` não mudam.
 
+- [ ] **Step 5a: Provar RED/GREEN comportamental da Task 3** no único arquivo desta task. Com os contratos compilando, exercitar temporariamente o desenho rejeitado em `responseWorker` (sem gate, `Fetch(1)` concorrente, decodificar e chamar `slots.acquire(deliveryCtx, key)` com a closure de liberação). No bloco JetStream substituir a linha Go por `go test ./internal/infrastructure/nats/... -run '^TestBotResponseFIFOPendingDeliveries$/^before_reserve$' -count=1 -v`. Registrar FAIL pela sequência `[m2 m1]`, não por build, skip ou timeout. Restaurar gate + `reserve` antes de liberá-lo e `wait` fora; repetir o mesmo comando, exigir PASS `[m1 m2]`. Não entregar o mutante.
+
 - [ ] **Step 6: Rodar os testes sem a variável de ambiente**
 
-Run: `go test ./internal/infrastructure/nats/... -count=1 -timeout 90s`
-Expected: PASS (testes unitários das slots e pré-existentes; integração com `t.Skip`).
+Run: executar o bloco “Sem a variável” completo, incluindo `Remove-Item Env:AI_MULTIMODAL_TEST_NATS_URL`.
+Expected: PASS (testes unitários das slots, shutdown/DLQ e pré-existentes; integração com `t.Skip`).
 
 - [ ] **Step 7: Rodar os testes com o JetStream descartável**
 
-Executar o bloco PowerShell "Comando de verificação com JetStream descartável" (start do `nats-server -js -p 14223 -sd <temp único>`, `AI_MULTIMODAL_TEST_NATS_URL`, `go test ... -timeout 120s -v`, `finally` com `Stop-Process` e remoção do diretório).
-Expected: PASS em todos os testes, incluindo `TestBotResponseSlots*`, `TestBotResponseFIFOPendingDeliveries`, `TestBotResponseDifferentConversationsDoNotBlock`, `TestBotResponseSlotWaitCountsAgainstDeliveryDeadline`, `TestAIConsumerBurst` (3 subtestes) e `TestBotResponseErrorDeadLetters`.
+Executar o bloco PowerShell "Comando de verificação com JetStream descartável" completo (porta dinâmica, PID, INFO e cleanup). Para os REDs comportamentais, o erro final de testes é esperado somente com a falha de asserção indicada; falha de infraestrutura não é RED.
+Expected: PASS sem skip nos casos V5, incluindo FIFO, prazo interno e público, `TestAIConsumerBurst` (3 subtestes), `TestBotResponseErrorRetries` e `TestBotResponseErrorDeadLetters*`.
 
 ---
 
@@ -480,6 +512,6 @@ Expected: PASS (guarda de regressão; a implementação da Task 6 não altera a 
 
 ## Verificação final da fatia (controller, após Task 7)
 
-1. `go test ./internal/infrastructure/nats/... -count=1 -timeout 90s` sem `AI_MULTIMODAL_TEST_NATS_URL` → PASS (integração em `t.Skip`; unitários e pré-existentes verdes).
-2. Bloco PowerShell de JetStream descartável (`nats-server -js -p 14223 -sd <temp>` + `AI_MULTIMODAL_TEST_NATS_URL`) com `go test ./internal/infrastructure/nats/... -count=1 -timeout 120s -v` → PASS; servidor e diretório temporário removidos no `finally`.
-3. Confirmar `git diff --name-only` contém apenas `internal/infrastructure/nats/ai_consumer.go` + os arquivos de teste desta fatia (sem `cmd/server`, `consumer.go`, `subjects.go`, `client.go`, `repository`).
+1. Bloco “Sem a variável” completo (remoção explícita e verificação da ausência da URL) → PASS (integração em `t.Skip`; unitários e pré-existentes verdes).
+2. Bloco PowerShell de JetStream descartável completo (PID vivo antes/depois, URL do arquivo de portas desse PID, nome único e JetStream confirmados por INFO) → PASS sem skips V5; servidor e diretório removidos no `finally`.
+3. Após os commits, `git diff --name-only --no-renames origin/feat/ai-multimodal-f0-fundacao...HEAD` (merge-base F0 conferido nesta revisão: `8f4fdcc`) deve listar **exatamente** este `docs/superpowers/2026-12-19-054900-ai-multimodal-v5-nats/plano-v5-nats.md` já commitado e os sete caminhos de `Files:` das Tasks 1–7. Rejeitar extras ou ausentes, inclusive alterações em `cmd/server`, `consumer.go`, `subjects.go`, `client.go` ou `repository`. Separadamente `git diff --exit-code HEAD` e `git status --short` para detectar alterações locais/staged e novos untracked; não incluir nem remover arquivos alheios preexistentes.
