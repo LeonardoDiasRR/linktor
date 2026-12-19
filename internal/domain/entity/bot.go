@@ -103,6 +103,14 @@ type BotConfig struct {
 	// encryptor is configured) and redacted from API responses by Bot.MarshalJSON.
 	CustomBaseURL string `json:"custom_base_url,omitempty"`
 	CustomAPIKey  string `json:"custom_api_key,omitempty"`
+	// CustomAPIStyle selects the custom endpoint API: "chat_completions" or
+	// "responses". Empty means the legacy default chat_completions.
+	CustomAPIStyle string `json:"custom_api_style,omitempty"`
+	// CustomAPIKeyRevision is a non-secret counter advanced by the SQL UPDATE
+	// whenever the stored custom credential changes. The admin echoes it back
+	// on save so a cross-session token replacement cannot ride an old probe
+	// success (the backend 409s instead). Never holds key material.
+	CustomAPIKeyRevision int `json:"custom_api_key_revision,omitempty"`
 	// ClearCustomAPIKey is a write-only instruction for BotRepository.Update:
 	// when true the stored custom_api_key is removed instead of preserved.
 	// It is never serialized.
