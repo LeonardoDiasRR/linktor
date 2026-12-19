@@ -346,38 +346,9 @@ func (r *ResponsesResponse) Text() string {
 	return ""
 }
 
-// ValidateResponses enforces the Responses contract on an already-decoded body:
-// failed status or in-band error in HTTP 200 is an error; every output_text
-// content part must carry a string text key (explicit "" is valid, missing or
-// null is invalid); some text must exist in an output_text part or in the
-// top-level output_text field (absence/null does not equal ""); a valid partial
-// response (status "incomplete" with output_text) is accepted; and the FINAL
-// concatenated text is checked against the credential (a token split across
-// output_text parts only appears after concatenation).
+// ValidateResponses enforces the Responses contract on an already-decoded body
+// using the same media validation/extraction decision as the adapter.
 func ValidateResponses(resp *ResponsesResponse, apiKey string) error {
-	if resp.Error != nil || resp.Status == "failed" {
-		return ErrResponseFailed
-	}
-	hasOutputText := false
-	for _, item := range resp.Output {
-		for _, part := range item.Content {
-			if part.Type != "output_text" {
-				continue
-			}
-			if part.Text == nil {
-				return ErrInvalidResponse
-			}
-			hasOutputText = true
-		}
-	}
-	if resp.OutputText != nil {
-		hasOutputText = true
-	}
-	if !hasOutputText {
-		return ErrInvalidResponse
-	}
-	if apiKey != "" && strings.Contains(resp.Text(), apiKey) {
-		return ErrCredentialLeak
-	}
-	return nil
+	_, _, err := ValidateResponsesAndMedia(resp, apiKey)
+	return err
 }
