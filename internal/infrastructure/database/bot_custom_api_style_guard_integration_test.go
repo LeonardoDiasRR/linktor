@@ -7,11 +7,25 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
 	apperrors "github.com/msgfy/linktor/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type urlChangeBeforeBotUpdate struct {
+	repository.BotRepository
+	changeURL func(context.Context) error
+}
+
+func (r urlChangeBeforeBotUpdate) Update(ctx context.Context, bot *entity.Bot) error {
+	if err := r.changeURL(ctx); err != nil {
+		return err
+	}
+	return r.BotRepository.Update(ctx, bot)
+}
 
 func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 	ctx := context.Background()
@@ -202,4 +216,62 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, current.Config.CustomAPIKey)
 	require.Equal(t, 7, current.Config.CustomAPIKeyRevision)
+}
+
+func TestBotService_Update_ReplacementRejectsConcurrentURLOnlyChange(t *testing.T) {
+	ctx := context.Background()
+	db, err := NewPostgresDB(testDBConfig(t))
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.RunMigrations(ctx))
+
+	repo := NewBotRepository(db, nil)
+	tenantID := seedTenant(t, ctx, db)
+	oldURL := "https://api.exemplo.com/v1"
+	newURL := "https://outro.exemplo.com/v1"
+	bot := &entity.Bot{
+		ID: uuid.New().String(), TenantID: tenantID, Name: "bot-url-race",
+		Type: entity.BotTypeAI, Provider: entity.AIProviderCustom, Model: "modelo-1",
+		Config: entity.BotConfig{
+			CustomBaseURL: oldURL, CustomAPIKey: "sk-old",
+			CustomAPIStyle: entity.CustomAPIStyleResponses, CustomAPIKeyRevision: 1,
+		},
+	}
+	require.NoError(t, repo.Create(ctx, bot))
+
+	// The replacement writer's service read sees oldURL; a URL-only change
+	// commits after that read and before its UPDATE executes.
+	wrapped := urlChangeBeforeBotUpdate{
+		BotRepository: repo,
+		changeURL: func(ctx context.Context) error {
+			current, err := repo.FindByID(ctx, bot.ID)
+			if err != nil {
+				return err
+			}
+			current.Config.CustomBaseURL = newURL
+			current.Config.CustomAPIKey = entity.RedactedSecret // preserve the stored token
+			current.Config.OriginalCustomBaseURL = oldURL
+			current.Config.OriginalCustomBaseURLSet = true
+			return repo.Update(ctx, current)
+		},
+	}
+	svc := service.NewBotService(wrapped, nil, nil, nil, nil, nil)
+	snapshotURL := oldURL
+	snapshotStyle := entity.CustomAPIStyleResponses
+	newKey := "sk-replacement-new"
+	_, err = svc.Update(ctx, bot.ID, &service.UpdateBotInput{
+		CustomAPIKey:           &newKey,
+		OriginalCustomBaseURL:  &snapshotURL,
+		OriginalCustomAPIStyle: &snapshotStyle,
+	})
+	require.Error(t, err)
+	appErr := apperrors.GetAppError(err)
+	require.NotNil(t, appErr)
+	assert.Equal(t, apperrors.ErrCodeConflict, appErr.Code)
+
+	stored, err := repo.FindByID(ctx, bot.ID)
+	require.NoError(t, err)
+	assert.Equal(t, newURL, stored.Config.CustomBaseURL, "concurrent URL-only change must not be overwritten")
+	assert.Equal(t, "sk-old", stored.Config.CustomAPIKey, "replacement must not land after the conflict")
+	assert.Equal(t, 1, stored.Config.CustomAPIKeyRevision)
 }

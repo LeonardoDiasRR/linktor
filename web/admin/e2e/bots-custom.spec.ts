@@ -366,7 +366,6 @@ test.describe('Bots — custom provider', () => {
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect.poll(() => caps.botPuts).toEqual([{
-        custom_base_url: 'https://api.exemplo.com/v1',
         custom_api_style: 'responses',
         original_custom_base_url: 'https://api.exemplo.com/v1',
         original_custom_api_style: '',
@@ -486,13 +485,7 @@ test.describe('Bots — custom provider', () => {
       })
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
-      await expect.poll(() => caps.botPuts).toEqual([{
-        custom_base_url: savedBaseUrl,
-        custom_api_style: 'chat_completions',
-        original_custom_base_url: savedBaseUrl,
-        original_custom_api_style: '',
-        custom_api_key_revision: 0,
-      }])
+      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
       expect(caps.botPuts[0]).not.toHaveProperty('custom_api_key')
       expect(caps.configPuts).toHaveLength(0)
     })
@@ -541,8 +534,70 @@ test.describe('Bots — custom provider', () => {
       await saveChangesButton(page).click()
       await expect(page.getByText('bot or custom endpoint changed; reload before saving').first()).toBeVisible()
       expect(caps.botPuts).toEqual([{
-        custom_base_url: 'https://api.exemplo.com/v1',
         custom_api_style: 'responses',
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: '',
+        custom_api_key: 'nk-token-9',
+      }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('a refetch between validation and Save keeps the probed snapshot baseline', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const initial = customBot('https://api.exemplo.com/v1')
+      const concurrent = customBot('https://outro.exemplo.com/v1')
+      concurrent.config.custom_api_key_revision = 1
+      let refetched = false
+      let reads = 0
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
+      await page.route('**/api/v1/bots/bot-1', async (route) => {
+        if (route.request().method() === 'GET') {
+          reads += 1
+          await fulfillJson(route, { success: true, data: refetched ? concurrent : initial })
+          return
+        }
+        if (route.request().method() !== 'PUT') {
+          await route.fallback()
+          return
+        }
+        const body = JSON.parse(route.request().postData() ?? '{}') as Body
+        caps.botPuts.push(body)
+        const storedUrl = refetched ? concurrent.config.custom_base_url : initial.config.custom_base_url
+        if (body.original_custom_base_url !== storedUrl) {
+          await fulfillJson(route, {
+            success: false,
+            error: { code: '409', message: 'bot or custom endpoint changed; reload before saving' },
+          }, 409)
+          return
+        }
+        await fulfillJson(route, { success: true, data: initial })
+      })
+      await page.clock.install()
+      await openBotDetail(page)
+
+      await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
+      await detailTokenInput(page).fill('nk-token-9')
+      await validateButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      // Another session's URL arrives through a focus refetch while the
+      // explicitly edited URL keeps the probe key valid.
+      refetched = true
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('visibilitychange'))
+      })
+      await expect.poll(() => reads, { timeout: 5000 }).toBeGreaterThan(1)
+      await expect(detailUrlInput(page)).toHaveValue('https://novo.exemplo.com/v2')
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      await saveChangesButton(page).click()
+      await expect(page.getByText('bot or custom endpoint changed; reload before saving').first()).toBeVisible()
+      expect(caps.botPuts).toEqual([{
+        custom_base_url: 'https://novo.exemplo.com/v2',
         original_custom_base_url: 'https://api.exemplo.com/v1',
         original_custom_api_style: '',
         custom_api_key: 'nk-token-9',
@@ -580,13 +635,7 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{
-        custom_base_url: 'https://api.exemplo.com/v1',
-        custom_api_style: 'responses',
-        original_custom_base_url: 'https://api.exemplo.com/v1',
-        original_custom_api_style: 'responses',
-        custom_api_key_revision: 0,
-      }])
+      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -638,13 +687,7 @@ test.describe('Bots — custom provider', () => {
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{
-        custom_base_url: 'https://api.exemplo.com/v1',
-        custom_api_style: 'chat_completions',
-        original_custom_base_url: 'https://api.exemplo.com/v1/',
-        original_custom_api_style: '',
-        custom_api_key_revision: 0,
-      }])
+      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -668,7 +711,6 @@ test.describe('Bots — custom provider', () => {
       await expect(caps.botPuts).toEqual([
         {
           custom_base_url: 'https://novo.exemplo.com/v2',
-          custom_api_style: 'chat_completions',
           original_custom_base_url: 'https://api.exemplo.com/v1',
           original_custom_api_style: '',
           custom_api_key: 'nk-token-2',
@@ -791,7 +833,6 @@ test.describe('Bots — custom provider', () => {
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect.poll(() => caps.botPuts).toEqual([{
-        custom_base_url: 'https://api.exemplo.com/v1',
         custom_api_style: 'responses',
         original_custom_base_url: 'https://api.exemplo.com/v1',
         original_custom_api_style: '',
@@ -949,7 +990,6 @@ test.describe('Bots — custom provider', () => {
       await saveChangesButton(page).click()
       await expect(page.getByText('bot or custom endpoint changed; reload before saving').first()).toBeVisible()
       const stale = {
-        custom_base_url: baseUrl,
         custom_api_style: 'responses',
         original_custom_base_url: baseUrl,
         original_custom_api_style: 'chat_completions',
@@ -1096,13 +1136,7 @@ test.describe('Bots — custom provider', () => {
       await expect.poll(() => caps.configPuts.length).toBe(2)
       await expect(saveChangesButton(page)).toBeDisabled()
       expect(caps.botPuts).toHaveLength(2)
-      expect(caps.botPuts[1]).toEqual({
-        custom_base_url: 'https://novo.exemplo.com/v2',
-        custom_api_style: 'responses',
-        original_custom_base_url: 'https://novo.exemplo.com/v2',
-        original_custom_api_style: 'responses',
-        custom_api_key_revision: 1,
-      })
+      expect(caps.botPuts[1]).toEqual({ custom_api_key_revision: 1 })
       expect(caps.configPuts).toEqual([{ max_tokens: 2048 }, { max_tokens: 2048 }])
       for (const payload of caps.configPuts) {
         expect(payload).not.toHaveProperty('custom_api_key')
@@ -1145,7 +1179,6 @@ test.describe('Bots — custom provider', () => {
         await expect(caps.botPuts).toEqual([
           {
             custom_base_url: expected,
-            custom_api_style: 'chat_completions',
             original_custom_base_url: 'https://salvo.exemplo.com/v1',
             original_custom_api_style: '',
             custom_api_key: 'nk-token-1',

@@ -256,7 +256,7 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 			channels = $9,
 			updated_at = $10
 		WHERE id = $11 AND tenant_id = $12
-			AND (NOT ($7::boolean OR $6::boolean) OR
+			AND (NOT $22::boolean OR
 				COALESCE(b.config ->> 'custom_base_url', '') = $13)
 			AND (NOT $16::boolean OR COALESCE(b.config ->> 'custom_api_style', '') = $17)
 			AND (NOT $18::boolean OR b.provider = $19)
@@ -272,7 +272,9 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// $7 preserves the current ciphertext and $6 clears it: both apply the token
 	// only if the destination still matches, and PostgreSQL rechecks the
 	// predicate after waiting for a concurrent writer. A freshly supplied token
-	// writes the whole pair together and carries no destination guard.
+	// also requires the destination to match whenever the caller carried a URL
+	// snapshot ($22): a URL-only write committed after the service read must
+	// conflict instead of being silently overwritten by the carried URL.
 	//
 	// $13 is the custom_base_url the caller expects to find in the row. Loaded
 	// bots carry the pre-edit URL snapshot in entity.BotConfig:
@@ -283,7 +285,9 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// bot.Config.CustomBaseURL. Either way the stored row is compared exactly, so
 	// any difference (including a cosmetic one) counts as a destination change
 	// and a concurrent rotation matches nothing, surfacing the conflict below.
-	// $5 still carries the URL the caller wants to store.
+	// $5 still carries the URL the caller wants to store. $22 activates the
+	// guard for preserve/clear and for any write carrying the URL snapshot;
+	// callers without a snapshot still skip it on token replacement.
 	//
 	// $14 preserves and $15 clears the stored provider_api_key, mirroring the
 	// custom pair's SQL modes but with no destination guard: provider credentials
@@ -299,10 +303,12 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 	// the revision actually committed — the first PUT to the admin, including on
 	// a partial retry — because the SET recomputes it on the current row after
 	// any wait on a concurrent writer.
+	urlSnapshot := bot.Config.OriginalCustomBaseURLSet || bot.Config.OriginalCustomBaseURL != ""
 	expectedURL := bot.Config.CustomBaseURL
-	if bot.Config.OriginalCustomBaseURLSet || bot.Config.OriginalCustomBaseURL != "" {
+	if urlSnapshot {
 		expectedURL = bot.Config.OriginalCustomBaseURL
 	}
+	urlGuard := preserveToken || clearToken || urlSnapshot
 
 	expectedStyle := bot.Config.CustomAPIStyle
 	styleGuard := bot.Config.OriginalCustomAPIStyleSet || bot.Config.OriginalCustomAPIStyle != ""
@@ -330,10 +336,10 @@ func (r *BotRepository) Update(ctx context.Context, bot *entity.Bot) error {
 		clearToken, preserveToken, string(bot.Status), pq.Array(bot.Channels),
 		bot.UpdatedAt, bot.ID, bot.TenantID, expectedURL, preserveProviderKey,
 		clearProviderKey, styleGuard, expectedStyle, providerGuard, expectedProvider,
-		revisionGuard, expectedRevision,
+		revisionGuard, expectedRevision, urlGuard,
 	).Scan(&bot.Config.CustomAPIKeyRevision)
 	if err == pgx.ErrNoRows {
-		urlGuardByCaller := (preserveToken || clearToken) && (bot.Config.OriginalCustomBaseURLSet || bot.Config.CustomBaseURL != "")
+		urlGuardByCaller := urlGuard && (urlSnapshot || bot.Config.CustomBaseURL != "")
 		if urlGuardByCaller || styleGuard || providerGuard || revisionGuard {
 			return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 		}

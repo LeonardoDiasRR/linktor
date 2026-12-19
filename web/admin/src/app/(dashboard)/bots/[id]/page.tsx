@@ -80,6 +80,14 @@ type SaveBotInput = UpdateBotInput & {
   original_custom_api_style?: string
 }
 
+// Raw stored custom endpoint settings captured when a probe succeeds; Save
+// compares against and binds to this baseline instead of a later refetch.
+type EndpointSnapshot = {
+  baseUrlRaw: string
+  apiStyleRaw: string
+  apiKeyRevision: number
+}
+
 // Decode percent-encoding to bytes like Go's url.PathUnescape: any byte is
 // valid (no UTF-8 requirement, so `%FF` stays accepted); only malformed
 // escapes fail. Bytes map 1:1 to code units U+0000–U+00FF for the `..` check.
@@ -255,6 +263,7 @@ export default function BotDetailPage() {
   const [config, setConfig] = useState<Partial<BotConfig>>({})
   const [pendingStyleValidation, setPendingStyleValidation] = useState(false)
   const [validatedProbeKey, setValidatedProbeKey] = useState<string | null>(null)
+  const [probeSnapshots, setProbeSnapshots] = useState<EndpointSnapshot | null>(null)
 
   // Any change to the inputs discovery depends on invalidates the listed
   // models and the selection, and drops any in-flight response.
@@ -265,6 +274,7 @@ export default function BotDetailPage() {
     setValidating(false)
     setSelectedModel(null)
     setValidatedProbeKey(null)
+    setProbeSnapshots(null)
   }
 
   // Fetch bot
@@ -314,6 +324,13 @@ export default function BotDetailPage() {
   const activeCustomApiStyle: CustomAPIStyle = config.custom_api_style ?? savedCustomApiStyle
   const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
   const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
+  // The probe's captured snapshots stay the Save baseline; a background
+  // refetch must not rebase the write onto another session's endpoint.
+  const saveBaseline: EndpointSnapshot = probeSnapshots ?? {
+    baseUrlRaw: savedCustomBaseUrlRaw,
+    apiStyleRaw: savedCustomApiStyleRaw,
+    apiKeyRevision: savedCustomApiKeyRevision,
+  }
   const currentCustomBaseUrlRaw = (config.custom_base_url ?? savedCustomBaseUrlRaw).trim()
   // The backend PUT treats the reserved redaction marker as "keep the stored
   // token"; never probe or save it as a literal credential.
@@ -449,6 +466,7 @@ export default function BotDetailPage() {
     setCustomTokenless(false)
     setPendingStyleValidation(false)
     setValidatedProbeKey(null)
+    setProbeSnapshots(null)
   }
 
   const updateConfigMutation = useMutation({
@@ -557,16 +575,26 @@ export default function BotDetailPage() {
     if (activeProvider !== bot.provider) botPayload.provider = activeProvider
     if (activeModel !== bot.model) botPayload.model = activeModel
     if (activeProvider === 'custom') {
-      // Carry the probed endpoint settings into the write, in the backend's
-      // canonical URL form (host case and default port preserved; the backend
-      // rejects the raw form), plus the raw loaded snapshots the probe was
-      // bound to so a concurrent URL/style change is rejected with 409 instead
-      // of pairing a new token with unprobed settings.
-      const baseUrl = normalizeBaseUrl(custom_base_url ?? bot.config?.custom_base_url ?? '')
-      if (baseUrl) botPayload.custom_base_url = baseUrl
-      botPayload.custom_api_style = activeCustomApiStyle
-      botPayload.original_custom_base_url = savedCustomBaseUrlRaw
-      botPayload.original_custom_api_style = savedCustomApiStyleRaw
+      // Endpoint fields are sent only for a genuinely new endpoint edit
+      // against the probe/loaded baseline; the canonical URL form is required
+      // (host case and default port preserved; the backend rejects the raw
+      // form). A partial-save retry rebased on the first PUT therefore stays
+      // revision-only.
+      const baselineUrl = normalizeBaseUrl(saveBaseline.baseUrlRaw)
+      const baselineStyle: CustomAPIStyle =
+        saveBaseline.apiStyleRaw === 'responses' ? 'responses' : 'chat_completions'
+      const baseUrl = normalizeBaseUrl(custom_base_url ?? '')
+      const urlEdited = Boolean(baseUrl && baseUrl !== baselineUrl)
+      const styleEdited = bot.provider !== 'custom' || activeCustomApiStyle !== baselineStyle
+      if (urlEdited) botPayload.custom_base_url = baseUrl
+      if (styleEdited) botPayload.custom_api_style = activeCustomApiStyle
+      // Bind endpoint edits and credential changes to the raw snapshots the
+      // probe was bound to, so a concurrent URL/style change is rejected with
+      // 409 instead of pairing the write with unprobed settings.
+      if (urlEdited || styleEdited || customToken || customTokenless) {
+        botPayload.original_custom_base_url = saveBaseline.baseUrlRaw
+        botPayload.original_custom_api_style = saveBaseline.apiStyleRaw
+      }
       if (customTokenless) {
         botPayload.tokenless = true
       } else if (customToken) {
@@ -575,7 +603,7 @@ export default function BotDetailPage() {
         // Preserve mode: echo the loaded credential revision so the backend
         // 409s if another session replaced the token since this page's read
         // (the old probe success never tested the new credential).
-        botPayload.custom_api_key_revision = savedCustomApiKeyRevision
+        botPayload.custom_api_key_revision = saveBaseline.apiKeyRevision
       }
     } else if (clearProviderToken) {
       // Pending clear wins over a stale typed token: the two are mutually
@@ -631,6 +659,11 @@ export default function BotDetailPage() {
       if (activeProvider === 'custom') {
         setPendingStyleValidation(true)
         setValidatedProbeKey(currentProbeKey)
+        setProbeSnapshots({
+          baseUrlRaw: savedCustomBaseUrlRaw,
+          apiStyleRaw: savedCustomApiStyleRaw,
+          apiKeyRevision: savedCustomApiKeyRevision,
+        })
       }
       toast({ title: tBots('tokenAccepted') })
     } catch {
@@ -638,6 +671,7 @@ export default function BotDetailPage() {
       setModels([])
       setSelectedModel(null)
       setValidatedProbeKey(null)
+      setProbeSnapshots(null)
       toast({ title: tBots('tokenRejected'), variant: 'error' })
     } finally {
       if (requestId === modelsRequestRef.current) {
