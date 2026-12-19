@@ -1,0 +1,3126 @@
+# Use case V4 — Orquestração multimodal (entrada, saída, slot/prazo, auditoria e HTTP) — Plano de implementação
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Execução:** um subagente por task, despachado pelo controller assim que as tasks em `Depends on:` estiverem aprovadas e commitadas e o arquivo da task estiver livre. O implementador nunca commita: o controller commita somente o arquivo listado em `Files:`.
+
+**Goal:** Tornar o `GenerateAIResponseUseCase` multimodal: carregar anexos da mensagem atual (entrada), processar/persistir/auditar anexos de saída, controlar slot e prazo total da geração custom, e expor a projeção HTTP assinada (`HTTPOutput`) no handler de geração, corrigindo os achados 4 (arquivo parcial em timeout), 2 (prazo HTTP vs `WriteTimeout` de 15 s) e 1 (teste na rota real publicada).
+
+**Architecture:** Todo o trabalho fica em `internal/application/usecase` (arquivos novos `multimodal_input.go`, `multimodal_slot.go`, `output_candidates.go`, `output_upload.go`, `http_output.go` + edições pontuais em `generate_ai_response.go` e `send_message.go`) e em `internal/api/handlers/ai.go`. O `Execute` orquestra entrada → geração → saída → auditoria → publicação, sem tocar adapter (V6), wiring/router (V7) nem caminho legado (V1). Cada task escreve exatamente um arquivo; testes vêm antes da implementação que os fecha (red baseline documentado em cada task).
+
+**Tech Stack:** Go 1.26 (`go.mod`), `github.com/gin-gonic/gin`, `github.com/stretchr/testify`, `internal/media` (F0: `ScopedInputURL`, `ProxyURL`, `SafeFilename`, `ValidateOutputMedia`, `FetchMediaWithPolicy`, `MaxMediaBytes`, `CanonicalType`, `ExtensionForMIME`, `NormalizeMIME`, `TypeForMIME`), `internal/application/service` (`MediaAttachment`, `CompletionRequest/Response`, `OutputAttachmentIssue`, `AIProviderFactory`, `ConversationContextService`), `internal/infrastructure/storage` (`Client`, `LocalClient`, `MediaSigner`, `MediaKeyFromURL`), `internal/egress`, `pkg/plugin` (`DeliveryCapabilitiesFor`, `ValidateAttachment`, `DeliveryBodyBytes`, `ChannelDisplayName`), `pkg/errors`, `pkg/logger`, `pkg/testutil`.
+
+## Restrições globais (Global Constraints)
+
+- **Escopo da V4:** apenas `internal/application/usecase/*` e `internal/api/handlers/ai.go` (+ testes desses pacotes). Sem adapter OpenAI/custombody (V6), sem `cmd/server` (V7), sem `internal/application/service/bot.go` (V1). O router e o prazo NATS são da V7; a V4 cuida da parte do use case/handler.
+- **Somente bots `Provider == "custom"` encaminham anexos;** demais provedores logam `ai_attachment_not_forwarded_non_custom` e seguem texto-only.
+- **Payload texto-only byte a byte idêntico** nos dois estilos custom e provedores nativos — esta fatia não altera request/mapeamento do adapter.
+- **Tetos:** 64 MiB binários por mídia e agregado por direção (a V4 respeita `media.MaxMediaBytes` no agregado de saída e via `media.FetchMediaWithPolicy`); 50 MiB de data URL de áudio em Responses e 88 MiB de corpo JSON são do adapter (V6/V3). Go 1.26 (`go.mod`).
+- **Segurança:** `filename` do provedor sanitizado por `media.SafeFilename` antes de persistir/auditar/encaminhar; URL externa devolvida pela IA é buscada com `egress.Policy` da IA (`uc.egressPolicy`); logs nunca incluem credenciais, bytes binários nem URLs (somente metadados normalizados e motivo).
+- **Um arquivo por task** (um `Create` ou um `Modify` por task); commits somente pelo controller, apenas com o arquivo da task. Antes de **cada commit** o controller atualiza o code graph index (`code-review-graph update`; se o grafo foi construído em outro branch, `build`), conforme `AGENTS.md`.
+- **Verificação Windows:** cada task roda somente os pacotes-alvo (`go test ./internal/application/usecase/...` ou `./internal/api/handlers/...` com `-run` quando há testes vermelhos de outras tasks no mesmo pacote). A suíte global fica no checkpoint do controller (seção final), com o baseline Windows: `-skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory'` (3 testes pré-existentes de ambiente) e rerun do flake conhecido `internal/adapters/webchat` `TestHandleClientMessage_SameSessionKeepsOneConversation` se falhar sob carga.
+- **Spec V4 é a fonte primária;** o monólito `docs/superpowers/2026-12-18-231859-ai-multimodal-attachments/plano-ai-multimodal-attachments.md` está **superado** e serve só como detalhe de T15–T35, ajustado pelas decisões abaixo.
+
+## Contratos consumidos (conferidos no HEAD `b81591a`)
+
+```go
+// internal/application/service/ai_provider.go
+type MediaAttachment struct {
+	ID        string `json:"id,omitempty"`
+	Type      string `json:"type"`
+	MimeType  string `json:"mime_type,omitempty"`
+	Filename  string `json:"filename,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Data      []byte `json:"-"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
+}
+type OutputAttachmentIssue struct{ Index int; Reason string }
+type Message struct { Role, Content string; Attachments []MediaAttachment `json:"attachments,omitempty"` }
+type CompletionRequest struct { Messages []Message; Model string; MaxTokens int; Temperature float64; SystemPrompt string; Tools []*entity.Tool; ToolChoice string; MessageID string `json:"-"`; ConversationID string }
+type CompletionResponse struct { Content, Model string; TokensUsed, PromptTokens, CompTokens int; FinishReason string; Confidence float64; LatencyMs int64; ToolCalls []*entity.ToolCall; Attachments []MediaAttachment; AttachmentIssues []OutputAttachmentIssue `json:"-"` }
+func SetCustomProviderBuilder(builder func(bot *entity.Bot) AIProvider)
+
+// internal/media
+func ScopedInputURL(raw, base, tenant, channelType, channelID string) (string, bool)
+func ProxyURL(base, key string) string
+func SafeFilename(name string) string
+func ValidateOutputMedia(declared string, data []byte) (string, bool)
+func FetchMediaWithPolicy(ctx context.Context, mediaURL, fallbackName string, policy egress.Policy) ([]byte, string, error)
+func CanonicalType(mimeType string) string
+func ExtensionForMIME(mimeType string) string
+func NormalizeMIME(m string) string
+func TypeForMIME(mime, hint string) string
+const MaxMediaBytes = 64 << 20
+
+// internal/infrastructure/storage
+type Client interface {
+	Upload(ctx context.Context, key string, data []byte, contentType string) (string, error)
+	Delete(ctx context.Context, key string) error
+	GetURL(ctx context.Context, key string) (string, error)
+	Open(ctx context.Context, key string) (io.ReadCloser, string, int64, error)
+}
+func (*MediaSigner) SignURL(raw string) string // nil-safe
+func MediaKeyFromURL(raw string) (string, bool)
+const MediaProxyPath = "/api/v1/media/"
+func NewLocalClient(uploadDir, baseURL string) *LocalClient
+
+// pkg/plugin
+func DeliveryCapabilitiesFor(channelType string) *ChannelCapabilities
+func ValidateAttachment(caps *ChannelCapabilities, channelType string, att AttachmentInput) error
+func DeliveryBodyBytes(channelType, text, html string) int64
+func ChannelDisplayName(channelType string) string
+type AttachmentInput struct { URL, Type, MimeType, Filename string; SizeBytes, BodyBytes int64 }
+
+// internal/api/handlers
+func NewAIHandler(aiFactory *service.AIProviderFactory, intentService *service.IntentService,
+	generateResponseUC *usecase.GenerateAIResponseUseCase, analyzeMessageUC *usecase.AnalyzeMessageUseCase,
+	escalateUC *usecase.EscalateConversationUseCase, botService *service.BotServiceImpl,
+	egressPolicy egress.Policy) *AIHandler // GenerateResponse; POST /generate-response
+func NewMediaHandler(store storage.Client, access MediaAccess) *MediaHandler
+type MediaAccess struct { Signer *storage.MediaSigner; UnsignedUntil time.Time; Revocations MediaRevocationStore; Channels repository.ChannelRepository }
+```
+
+- `internal/application/usecase/send_message.go:30-37`: `AttachmentInput{Type, URL, Filename, MimeType, SizeBytes, ThumbnailURL string/int64}` (sem tags JSON hoje).
+- Rota publicada real (`cmd/server/main.go`): `router.Group("/api/v1")` (linha 1248) → `protected.Group("/ai")` (1545) → `ai.POST("/generate-response", aiHandler.GenerateResponse)` (1556) ⇒ **`POST /api/v1/ai/generate-response`**. `http.Server.WriteTimeout: 15 * time.Second` (linha 1834).
+- `middleware.TenantIDKey = "tenant_id"`; `middleware.MustGetTenantID(c)` devolve 401 e aborta quando ausente.
+- `media.ValidateOutputMedia`: detecta MIME dos bytes, exige MIME declarado compatível quando concreto e allowlist limitada (PNG/JPEG/GIF/WebP, WAV/MP3/MP4/OGG/WebM áudio, MP4/WebM/QuickTime vídeo, `text/plain`); rejeita HTML/SVG/PDF/desconhecido.
+
+## Decisões e divergências (monólito × spec V4)
+
+1. **Achado 4 — limpeza tardia mesmo com erro de `Upload`:** o T31 do monólito só agendava remoção tardia quando `Upload` retornava `nil`, e o caminho de erro com `ctx.Err() != nil` não enfileirava remoção. Correção na Task 19 (`output_upload.go`): `uploadBounded` devolve `(err, cleanupScheduled)`; qualquer upload que conclua **ou** seja abandonado com `ctx.Err() != nil` dispara limpeza destacada com `context.WithTimeout(context.WithoutCancel(cleanupParent), 3*time.Second)`, **independente do resultado de `Upload` (sucesso ou erro)** — o `LocalClient` usa `os.WriteFile` e pode deixar arquivo parcial ao falhar. Upload que falha com o contexto de geração ainda vivo continua indo para `discarded` e para a janela compartilhada de limpeza (também cobre `ctx.Err()` que vira não-nil logo após o retorno). Teste dedicado na Task 14 (escrita parcial + erro após o prazo e antes do prazo).
+2. **Ajuste de teste do monólito decorrente do achado 4:** em `late_timeout_and_slow_cleanup_leave_budget_for_survivor_audit` (Task 13), o upload bloqueado que retorna erro no deadline agora também tem remoção destacada; portanto `deleteLive` esperado passa de `1` para `2` (limpeza compartilhada do upload falho anterior + limpeza destacada do upload expirado) e `deleteAttempts` tem 2 entradas. O harness (Task 4) ganha `mmStore.deleteAttempts` e `snap()` com lock para leituras `-race` seguras com goroutines destacadas.
+3. **Achado 2 — prazo HTTP:** `internal/api/handlers/ai.go` define `var httpGenerateResponseTimeout = 12 * time.Second` (mesmo padrão de `customValidationTimeout`), aplicado em `GenerateResponse` com `context.WithTimeout(c.Request.Context(), httpGenerateResponseTimeout)`. Por que 12 s: `WriteTimeout` do servidor é 15 s (`cmd/server/main.go:1834`), sobram 3 s para serializar a resposta; com o orçamento do use case, `callDeadline = 12 s`, `reserve = min(5 s, 6 s) = 5 s`, geração ≤ 7 s, cutoff de limpeza 10 s, finalize/auditoria 11 s, resposta escrita ≤ 11 s < 15 s. **Sem reduzir o orçamento NATS:** o callback de 50 s (V7) e as constantes `customGenerationTimeout = 45 s` / `postGenerationReserve = 5 s` não mudam; o teto HTTP é só do contexto do chamador HTTP. Teste com servidor real (`net.Listen` + `http.Server{WriteTimeout: 1s}`, cap sobrescrito para 150 ms) na Task 23.
+4. **Achado 1 — rota real no teste HTTP:** o T34 do monólito usava `/api/v1/ai/generate`; a rota publicada é `/api/v1/ai/generate-response` (verificado em `cmd/server/main.go:1248,1545,1556`). A Task 22 registra e chama a rota real em `httptest.NewServer`. A correção do router (se necessária) é da V7.
+5. **Auditoria em qualquer provider:** o T32 do monólito logava `ai_response_audit_failed` só quando `custom`; o requisito 4 da spec V4 não restringe, então `saveAudit` (Task 20) loga o aviso sanitizado (`message_id`, `conversation_id`, `channel_type`, `reason=audit_write_failed`; nunca o erro bruto) em qualquer falha de `saveAIResponse`. A ordem do caminho custom (auditoria primeiro, sob contexto de finalize, depois `AddAssistantMessage`, depois publish) e a ordem do não-custom permanecem as do monólito.
+6. **Contrato de `HTTPOutput`:** `func (uc *GenerateAIResponseUseCase) HTTPOutput(result *GenerateAIResponseOutput) *GenerateAIResponseOutput` retorna cópia rasa com `Attachments` copiados e `URL = mediaSigner.SignURL(copy.URL)` (nil-safe); `nil`/sem anexos devolve o próprio resultado; nunca muta o resultado usado para entrega/auditoria. `POST /ai/generate` devolve essa cópia; request inalterado.
+7. **`AttachmentInput` real do repositório:** só tem `Type`, `URL`, `Filename`, `MimeType`, `SizeBytes`, `ThumbnailURL` (sem `ID`; o ID de entrada vive em `service.MediaAttachment.ID`). Tags da Task 5 seguem esse conjunto.
+8. **Ordem test-first para evitar colisão de compilação no mesmo pacote:** a Task 1 é compile-red (`SetMultimodalDeps`/`Attachments` ainda ausentes) e é a única task da Fase 1; a Task 2 fecha o vermelho. A Task 3 (tags) e a Task 4 (harness) dependem da Task 2 para que o pacote `usecase_test` compile antes de rodarem. A Task 1 não verifica as tags (só `"attachments"` e a URL); a Task 3 é dona do contrato de tags. A Task 23 é compile-red (`httpGenerateResponseTimeout` ainda ausente) e depende da Task 22 para que a verificação verde→vermelha do contrato HTTP não conviva com o vermelho de compilação no pacote `handlers`; a Task 24 fecha.
+9. **Saída para qualquer provider não escalado:** `processOutputAttachments` roda para qualquer bot quando `!output.ShouldEscalate` (o monólito não gateia por provider); anexos só existem de fato no caminho custom (V6).
+10. **Harness extras vs monólito:** `mmResponseRepo.failErr` (teste de falha de auditoria, Task 17), `mmStore.deleteAttempts` e `mmStore.snap()` (leitura com lock para `-race`); o resto do harness `mm*` é o do T17.
+
+## Cobertura obrigatória × tasks
+
+| Requisito da spec V4 | Tasks |
+|---|---|
+| T15/T16 `SetMultimodalDeps` + `GenerateAIResponseOutput.Attachments` | 1 (teste), 2 (impl) |
+| T17 harness `mm*` | 4 |
+| T18/T19 tags JSON de `AttachmentInput` | 3 (teste), 5 (impl) |
+| T20–T22 entrada (`FindByID`, vínculo, escopo, assinatura, auditoria durável, não-custom, notas, `MessageID`) | 6 (teste), 7 (`multimodal_input.go`), 8 (wire no `Execute`) |
+| T23–T25 slot/prazo custom (45 s + reserva `min(5s, restante/2)`, `callCtx`, liberação) | 9 (teste), 10 (`multimodal_slot.go`), 11 (wire) |
+| T26–T29 testes de saída (segurança/MIME/filename, orçamento/limpeza, ciclo de vida/escalonamento, URL assinada) | 12, 13, 14 (achado 4), 15, 16, 17 (auditoria) |
+| T30/T31 `output_candidates.go` / `output_upload.go` | 18, 19 |
+| T32 ligar saída/escalonamento/auditoria/`output_attachments` no `Execute` | 20 |
+| T33 `http_output.go` | 21 |
+| T34/T35 (achado 1: rota real) + achado 2 (prazo HTTP) | 22 (contrato HTTP rota real), 23 (prazo HTTP), 24 (`ai.go`) |
+| Achado 4 (teste escrita parcial + erro após prazo) | 14 (teste), 19 (impl) |
+
+## Baseline verificado neste worktree (`b81591a`, branch `feat/ai-multimodal-v4-use-case`)
+
+```text
+go version go1.27.4 windows/amd64 (go.mod: go 1.26)
+go test ./internal/application/usecase/... ./internal/api/handlers/... -count=1
+ok  github.com/msgfy/linktor/internal/application/usecase  1.774s
+ok  github.com/msgfy/linktor/internal/api/handlers         7.710s
+```
+
+Arquivos existentes em `internal/application/usecase/`: `analyze_message.go`, `escalate_conversation.go`, `generate_ai_response.go`, `receive_message.go`, `send_message.go` + testes. Nenhum arquivo `multimodal_*.go`, `output_*.go` ou `http_output.go` existe ainda.
+
+---
+
+## Phase 1: Nível 1 do grafo
+
+> **Execution:** non-blocking — level 1 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched immediately.
+
+### Task 1: Teste do contrato de API multimodal do use case (`SetMultimodalDeps` + `Attachments`)
+
+**Depends on:** []
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_multimodal_api_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestMultimodalAPI_SetterAndOutputField -count=1` — Expected: FAIL [build failed] — `uc.SetMultimodalDeps undefined` / `unknown field Attachments in struct literal`. Red baseline; Task 2 fecha.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: `usecase.NewGenerateAIResponseUseCase` (8 args), `repository.MessageRepository`, `egress.Policy`.
+- Produces: teste do setter (`SetMultimodalDeps` exige `messageRepo`; sucesso com repo) e do campo `GenerateAIResponseOutput.Attachments` serializado como `attachments` (sem tags de `AttachmentInput`, que são testadas na Task 3/5).
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_multimodal_api_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/msgfy/linktor/internal/application/usecase"
+	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type apiMessageRepo struct{ repository.MessageRepository }
+
+func TestMultimodalAPI_SetterAndOutputField(t *testing.T) {
+	uc := usecase.NewGenerateAIResponseUseCase(nil, nil, nil, nil, nil, nil, nil, nil)
+	require.Error(t, uc.SetMultimodalDeps(nil, nil, nil, egress.Policy{}, ""))
+	require.NoError(t, uc.SetMultimodalDeps(&apiMessageRepo{}, nil, nil, egress.Policy{}, ""))
+
+	b, err := json.Marshal(usecase.GenerateAIResponseOutput{Response: "ok"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "attachments")
+
+	out := usecase.GenerateAIResponseOutput{Attachments: []*usecase.AttachmentInput{{Type: "image", URL: "https://api.test/x.png"}}}
+	b, err = json.Marshal(out)
+	require.NoError(t, err)
+	assert.Contains(t, string(b), `"attachments"`)
+	assert.Contains(t, string(b), "https://api.test/x.png")
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestMultimodalAPI_SetterAndOutputField -count=1`
+Expected: FAIL [build failed] — `uc.SetMultimodalDeps undefined` / `unknown field Attachments`.
+
+---
+
+## Phase 2: Nível 2 do grafo
+
+> **Execution:** non-blocking — level 2 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 1 is approved and committed.
+
+### Task 2: Adicionar dependências, setter e campo `Attachments` em `generate_ai_response.go`
+
+**Depends on:** [1]
+
+**Files:**
+- Modify: `internal/application/usecase/generate_ai_response.go` — imports, campos multimodais, `SetMultimodalDeps`, campo `Attachments` no output. `Execute` inalterado nesta task.
+
+**Verify:** `go test ./internal/application/usecase/... -run 'TestMultimodalAPI_SetterAndOutputField|TestGenerateAIResponseUseCase|TestGenerateAIResponseOutput_Defaults|TestGenerateAIResponseRejectsOutOfScope' -count=1` — Expected: PASS.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 1; `repository.MessageRepository`, `storage.Client`, `*storage.MediaSigner`, `egress.Policy`.
+- Produces: campos `messageRepo`, `mediaStore`, `mediaSigner`, `egressPolicy`, `mediaBase` em `GenerateAIResponseUseCase`; `func (uc *GenerateAIResponseUseCase) SetMultimodalDeps(messageRepo repository.MessageRepository, mediaStore storageLib.Client, mediaSigner *storageLib.MediaSigner, egressPolicy egress.Policy, mediaBase string) error` (erro `"multimodal message repository is required"` sem repo); `GenerateAIResponseOutput.Attachments []*AttachmentInput \`json:"attachments,omitempty"\``.
+
+- [ ] **Step 1: Write minimal implementation**
+
+Em `internal/application/usecase/generate_ai_response.go`, substituir o bloco de imports por:
+
+```go
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/internal/infrastructure/nats"
+	storageLib "github.com/msgfy/linktor/internal/infrastructure/storage"
+	"github.com/msgfy/linktor/pkg/errors"
+)
+```
+
+Adicionar em `GenerateAIResponseOutput`, após `FlowEnded`:
+
+```go
+	Attachments    []*AttachmentInput  `json:"attachments,omitempty"`
+```
+
+Adicionar em `GenerateAIResponseUseCase`, após `conversationRepo`:
+
+```go
+	messageRepo      repository.MessageRepository
+	mediaStore       storageLib.Client
+	mediaSigner      *storageLib.MediaSigner
+	egressPolicy     egress.Policy
+	mediaBase        string
+```
+
+Após `NewGenerateAIResponseUseCase`, adicionar:
+
+```go
+// SetMultimodalDeps configures production multimodal inference before work is
+// accepted. The constructor signature stays unchanged for existing callers.
+func (uc *GenerateAIResponseUseCase) SetMultimodalDeps(
+	messageRepo repository.MessageRepository,
+	mediaStore storageLib.Client,
+	mediaSigner *storageLib.MediaSigner,
+	egressPolicy egress.Policy,
+	mediaBase string,
+) error {
+	if messageRepo == nil {
+		return fmt.Errorf("multimodal message repository is required")
+	}
+	uc.messageRepo = messageRepo
+	uc.mediaStore = mediaStore
+	uc.mediaSigner = mediaSigner
+	uc.egressPolicy = egressPolicy
+	uc.mediaBase = mediaBase
+	return nil
+}
+```
+
+- [ ] **Step 2: Run package tests**
+
+Run: `go test ./internal/application/usecase/... -run 'TestMultimodalAPI_SetterAndOutputField|TestGenerateAIResponseUseCase|TestGenerateAIResponseOutput_Defaults|TestGenerateAIResponseRejectsOutOfScope' -count=1`
+Expected: PASS.
+
+---
+
+## Phase 3: Nível 3 do grafo
+
+> **Execution:** non-blocking — level 3 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 2 tasks, one subagent each, dispatched as they become available.
+
+### Task 3: Teste das tags JSON de `AttachmentInput`
+
+**Depends on:** [2]
+
+**Files:**
+- Create: `internal/application/usecase/send_message_attachment_input_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestAttachmentInput_JSONTags -count=1` — Expected: FAIL at runtime (`AttachmentInput` atual sem tags serializa `Type`/`URL`/… em vez de `type`/`url`/…). Red baseline; Task 5 fecha.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: `usecase.AttachmentInput` (`send_message.go:30-37`); Task 2 (pacote `usecase_test` compila).
+- Produces: contrato das tags `type`, `url`, `filename`, `mime_type`, `size_bytes`, `thumbnail_url` (opcionais com `omitempty`).
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/send_message_attachment_input_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/msgfy/linktor/internal/application/usecase"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAttachmentInput_JSONTags(t *testing.T) {
+	b, err := json.Marshal(usecase.AttachmentInput{
+		Type: "image", URL: "https://api.test/x.png", Filename: "x.png",
+		MimeType: "image/png", SizeBytes: 10, ThumbnailURL: "https://api.test/t.png",
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"image","url":"https://api.test/x.png","filename":"x.png","mime_type":"image/png","size_bytes":10,"thumbnail_url":"https://api.test/t.png"}`, string(b))
+
+	b, err = json.Marshal(usecase.AttachmentInput{Type: "image", URL: "https://api.test/x.png"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"image","url":"https://api.test/x.png"}`, string(b))
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestAttachmentInput_JSONTags -count=1`
+Expected: FAIL at runtime — JSON com chaves `Type`/`URL`/… .
+
+---
+
+### Task 4: Harness de testes do `GenerateAIResponseUseCase` multimodal (`mm*`)
+
+**Depends on:** [2]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_multimodal_helpers_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestMultimodalAPI_SetterAndOutputField -count=1` — Expected: PASS (harness compila e não colide com helpers existentes; baseline verde).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 2 (`SetMultimodalDeps`), `service.AIProviderFactory`/`SetCustomProviderBuilder`/`NewConversationContextService`, `storage.Client`/`MediaSigner`, `testutil.NewMockProducer`.
+- Produces: fakes reutilizados pelas tasks de teste: `mmMessageRepo` (com `lookupErr`/`msgs`), `mmStore` (campos `objects`, `types`, `fail`, `failAt`, `waitUploadAt`, `uploads`, `waitDeleteCtx`, `deleteLive`, `deleteAttempts`, `deleted`; método `snap()` com lock), `mmChannelRepo`, `mmConversationRepo`, `mmResponseRepo` (com `failErr`/`last`), `mmContextRepo`, `mmProvider` (com `started`/`release`), `mmSetup(t, channelType, repo, provider, store, signer) (*usecase.GenerateAIResponseUseCase, *mmResponseRepo)`, `mmBot(provider)`, `mmInput()`.
+
+- [ ] **Step 1: Write the test harness file**
+
+Criar `internal/application/usecase/generate_ai_response_multimodal_helpers_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"testing"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/application/usecase"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/internal/infrastructure/storage"
+	apperrors "github.com/msgfy/linktor/pkg/errors"
+	"github.com/msgfy/linktor/pkg/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+type mmMessageRepo struct {
+	lookupErr error
+	repository.MessageRepository
+	msgs map[string]*entity.Message
+}
+
+func (r *mmMessageRepo) FindByID(_ context.Context, id string) (*entity.Message, error) {
+	if r.lookupErr != nil {
+		return nil, r.lookupErr
+	}
+	if m, ok := r.msgs[id]; ok {
+		return m, nil
+	}
+	return nil, apperrors.New(apperrors.ErrCodeMessageNotFound, "message not found")
+}
+
+type mmStore struct {
+	mu             sync.Mutex
+	objects        map[string][]byte
+	types          map[string]string
+	fail           bool
+	failAt         int
+	waitUploadAt   int
+	uploads        int
+	waitDeleteCtx  bool
+	deleteLive     int
+	deleteAttempts []string
+	deleted        []string
+}
+
+func newMMStore() *mmStore {
+	return &mmStore{objects: map[string][]byte{}, types: map[string]string{}}
+}
+
+type mmSnapshot struct {
+	uploads        int
+	objects        map[string][]byte
+	deleted        []string
+	deleteAttempts []string
+	deleteLive     int
+}
+
+// snap returns a locked copy so tests can assert while detached cleanup
+// goroutines are still running (-race safe).
+func (s *mmStore) snap() mmSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	objects := make(map[string][]byte, len(s.objects))
+	for k, v := range s.objects {
+		objects[k] = append([]byte(nil), v...)
+	}
+	return mmSnapshot{
+		uploads:        s.uploads,
+		objects:        objects,
+		deleted:        append([]string(nil), s.deleted...),
+		deleteAttempts: append([]string(nil), s.deleteAttempts...),
+		deleteLive:     s.deleteLive,
+	}
+}
+
+func (s *mmStore) Upload(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	s.mu.Lock()
+	s.uploads++
+	n := s.uploads
+	failed := s.fail || (s.failAt > 0 && n == s.failAt)
+	blocked := s.waitUploadAt > 0 && n == s.waitUploadAt
+	if !failed && !blocked {
+		s.objects[key] = append([]byte(nil), data...)
+		s.types[key] = contentType
+	}
+	s.mu.Unlock()
+	if blocked {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	if failed {
+		return "", errors.New("upload failed")
+	}
+	return "https://api.test/api/v1/media/" + key, nil
+}
+
+func (s *mmStore) Delete(ctx context.Context, key string) error {
+	s.mu.Lock()
+	s.deleteAttempts = append(s.deleteAttempts, key)
+	s.mu.Unlock()
+	if s.waitDeleteCtx {
+		if ctx.Err() == nil {
+			s.mu.Lock()
+			s.deleteLive++
+			s.mu.Unlock()
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.objects, key)
+	delete(s.types, key)
+	s.deleted = append(s.deleted, key)
+	return nil
+}
+
+func (s *mmStore) GetURL(_ context.Context, key string) (string, error) {
+	return "https://api.test/api/v1/media/" + key, nil
+}
+
+func (s *mmStore) Open(_ context.Context, key string) (io.ReadCloser, string, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.objects[key]
+	if !ok {
+		return nil, "", 0, errors.New("not found")
+	}
+	return io.NopCloser(bytes.NewReader(data)), s.types[key], int64(len(data)), nil
+}
+
+type mmChannelRepo struct {
+	repository.ChannelRepository
+	channel *entity.Channel
+}
+
+func (r mmChannelRepo) FindByID(context.Context, string) (*entity.Channel, error) {
+	return r.channel, nil
+}
+
+type mmConversationRepo struct {
+	repository.ConversationRepository
+	conversation *entity.Conversation
+}
+
+func (r mmConversationRepo) FindByID(context.Context, string) (*entity.Conversation, error) {
+	return r.conversation, nil
+}
+
+type mmResponseRepo struct {
+	repository.AIResponseRepository
+	failErr error
+	last    *entity.AIResponse
+}
+
+func (r *mmResponseRepo) Create(ctx context.Context, resp *entity.AIResponse) error {
+	if r.failErr != nil {
+		return r.failErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.last = resp
+	return nil
+}
+
+type mmContextRepo struct {
+	repository.ConversationContextRepository
+}
+
+func (r mmContextRepo) FindByConversation(context.Context, string) (*entity.ConversationContext, error) {
+	return &entity.ConversationContext{ID: "ctx-1", ConversationID: "conv-1"}, nil
+}
+
+func (r mmContextRepo) Update(context.Context, *entity.ConversationContext) error { return nil }
+
+type mmProvider struct {
+	service.AIProvider
+	name    entity.AIProviderType
+	lastReq *service.CompletionRequest
+	out     *service.CompletionResponse
+	err     error
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *mmProvider) Name() entity.AIProviderType {
+	if p.name != "" {
+		return p.name
+	}
+	return entity.AIProviderCustom
+}
+
+func (p *mmProvider) IsAvailable() bool { return true }
+
+func (p *mmProvider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
+	p.lastReq = req
+	if p.started != nil {
+		select {
+		case p.started <- struct{}{}:
+		default:
+		}
+	}
+	if p.release != nil {
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.out, nil
+}
+
+func mmSetup(t *testing.T, channelType string, repo *mmMessageRepo, provider *mmProvider, store storage.Client, signer *storage.MediaSigner) (*usecase.GenerateAIResponseUseCase, *mmResponseRepo) {
+	t.Helper()
+	factory := service.NewAIProviderFactory()
+	if provider.Name() == entity.AIProviderCustom {
+		service.SetCustomProviderBuilder(func(*entity.Bot) service.AIProvider { return provider })
+		t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
+	} else {
+		factory.Register(provider)
+	}
+	channel := &entity.Channel{ID: "ch-1", TenantID: "tenant-1", Type: entity.ChannelType(channelType), ConnectionStatus: entity.ConnectionStatusConnected, Enabled: true}
+	conv := &entity.Conversation{ID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1"}
+	respRepo := &mmResponseRepo{}
+	uc := usecase.NewGenerateAIResponseUseCase(
+		factory, nil, respRepo,
+		service.NewConversationContextService(mmContextRepo{}, nil), nil, testutil.NewMockProducer(),
+		mmChannelRepo{channel: channel}, mmConversationRepo{conversation: conv},
+	)
+	require.NoError(t, uc.SetMultimodalDeps(repo, store, signer, egress.Policy{AllowLocal: true}, "https://api.test"))
+	return uc, respRepo
+}
+
+func mmBot(provider entity.AIProviderType) *entity.Bot {
+	return &entity.Bot{
+		ID: "bot-1", TenantID: "tenant-1", Status: entity.BotStatusActive, Provider: provider,
+		Model: "m", Channels: []string{"ch-1"},
+		Config: entity.BotConfig{CustomBaseURL: "https://ai.example/v1"},
+	}
+}
+
+func mmInput() *usecase.GenerateAIResponseInput {
+	return &usecase.GenerateAIResponseInput{
+		MessageID: "msg-1", ConversationID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1", Content: "analise",
+	}
+}
+```
+
+- [ ] **Step 2: Run the check and record the passing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestMultimodalAPI_SetterAndOutputField -count=1`
+Expected: PASS.
+
+---
+
+## Phase 4: Nível 4 do grafo
+
+> **Execution:** non-blocking — level 4 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 2 tasks, one subagent each, dispatched as they become available.
+
+### Task 5: Adicionar tags JSON em `AttachmentInput`
+
+**Depends on:** [3]
+
+**Files:**
+- Modify: `internal/application/usecase/send_message.go` — tags JSON em `AttachmentInput`.
+
+**Verify:** `go test ./internal/application/usecase/... -run 'TestAttachmentInput_JSONTags|TestSendMessage' -count=1` — Expected: PASS.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 3 (teste).
+- Produces: `usecase.AttachmentInput` com tags `type`, `url`, `filename,omitempty`, `mime_type,omitempty`, `size_bytes,omitempty`, `thumbnail_url,omitempty`.
+
+- [ ] **Step 1: Modify the type**
+
+Em `internal/application/usecase/send_message.go`, substituir:
+
+```go
+// AttachmentInput represents an attachment to be sent
+type AttachmentInput struct {
+	Type         string
+	URL          string
+	Filename     string
+	MimeType     string
+	SizeBytes    int64
+	ThumbnailURL string
+}
+```
+
+por:
+
+```go
+// AttachmentInput represents an attachment to be sent
+type AttachmentInput struct {
+	Type         string `json:"type"`
+	URL          string `json:"url"`
+	Filename     string `json:"filename,omitempty"`
+	MimeType     string `json:"mime_type,omitempty"`
+	SizeBytes    int64  `json:"size_bytes,omitempty"`
+	ThumbnailURL string `json:"thumbnail_url,omitempty"`
+}
+```
+
+- [ ] **Step 2: Run tests and watch them pass**
+
+Run: `go test ./internal/application/usecase/... -run 'TestAttachmentInput_JSONTags|TestSendMessage' -count=1`
+Expected: PASS.
+
+---
+
+### Task 6: Testes de entrada multimodal do use case (titularidade, escopo, assinatura, não-custom)
+
+**Depends on:** [4]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_input_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse_MultimodalInput -count=1` — Expected: FAIL at runtime (`Execute` ainda não carrega anexos nem propaga `MessageID`/erro de lookup). Red baseline; Tasks 7 e 8 fecham.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness `mm*`), Tasks 2/3.
+- Produces: testes de entrada: vínculo `msg.ConversationID == conversation.ID` obrigatório, anexos só na última mensagem (atual), URL assinada na requisição, URL durável sem query/assinatura na auditoria, `MessageID` propagado, erro operacional de lookup propaga `failed to load inference message`, URLs fora do escopo degradam com nota `"fora do escopo"`/log e não aparecem na auditoria, bot não-custom não recebe anexos.
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_input_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/infrastructure/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGenerateAIResponse_MultimodalInput_OwnershipAndSigning(t *testing.T) {
+	foreign := &entity.Message{ID: "msg-1", ConversationID: "other-conv", Attachments: []*entity.MessageAttachment{{ID: "att-foreign", Type: "image", MimeType: "image/png", Filename: "f.png", URL: "https://api.test/api/v1/media/attachments/tenant-1/f.png"}}}
+	repo := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": foreign}}
+	p := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	uc, _ := mmSetup(t, "webchat", repo, p, newMMStore(), nil)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	_, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+	require.NotNil(t, p.lastReq)
+	for _, m := range p.lastReq.Messages {
+		assert.Empty(t, m.Attachments)
+	}
+	assert.Equal(t, "msg-1", p.lastReq.MessageID)
+
+	own := &entity.Message{ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-1", Type: "image", MimeType: "image/png", Filename: "a.png", URL: "https://api.test/api/v1/media/attachments/tenant-1/a.png?exp=1&sig=old"}}}
+	repo2 := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": own}}
+	signer := storage.NewMediaSigner("secret", "https://api.test", time.Hour)
+	p2 := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	uc2, audit := mmSetup(t, "webchat", repo2, p2, newMMStore(), signer)
+	in2 := mmInput()
+	in2.Bot = mmBot(entity.AIProviderCustom)
+	_, err = uc2.Execute(context.Background(), in2)
+	require.NoError(t, err)
+	last := p2.lastReq.Messages[len(p2.lastReq.Messages)-1]
+	require.Len(t, last.Attachments, 1)
+	assert.Equal(t, "att-1", last.Attachments[0].ID)
+	assert.Contains(t, last.Attachments[0].URL, "exp=")
+	assert.Contains(t, last.Attachments[0].URL, "sig=")
+	for _, m := range p2.lastReq.Messages[:len(p2.lastReq.Messages)-1] {
+		assert.Empty(t, m.Attachments)
+	}
+	require.NotNil(t, audit.last)
+	promptJSON, err := json.Marshal(audit.last.Prompt["messages"])
+	require.NoError(t, err)
+	assert.NotContains(t, string(promptJSON), "exp=")
+	assert.NotContains(t, string(promptJSON), "sig=")
+	assert.Contains(t, string(promptJSON), "https://api.test/api/v1/media/attachments/tenant-1/a.png")
+}
+
+func TestGenerateAIResponse_MultimodalInput_LookupFailureScopeAndNonCustom(t *testing.T) {
+	p := &mmProvider{out: &service.CompletionResponse{Content: "ok"}}
+	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{lookupErr: errors.New("db unavailable")}, p, newMMStore(), nil)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	_, err := uc.Execute(context.Background(), in)
+	require.ErrorContains(t, err, "failed to load inference message")
+	require.Nil(t, p.lastReq)
+
+	for _, raw := range []string{
+		"https://api.test/api/v1/media/attachments/other/x.png",
+		"https://api.test/api/v1/media/inbound/webchat/other/x.png",
+		"https://foreign.test/api/v1/media/attachments/tenant-1/x.png",
+	} {
+		repo := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "a", Type: "image", URL: raw}}}}}
+		pp := &mmProvider{out: &service.CompletionResponse{Content: "ok"}}
+		u, audit := mmSetup(t, "webchat", repo, pp, newMMStore(), storage.NewMediaSigner("secret", "https://api.test", time.Hour))
+		i := mmInput()
+		i.Bot = mmBot(entity.AIProviderCustom)
+		_, err := u.Execute(context.Background(), i)
+		require.NoError(t, err)
+		last := pp.lastReq.Messages[len(pp.lastReq.Messages)-1]
+		require.Empty(t, last.Attachments)
+		assert.Contains(t, last.Content, "fora do escopo")
+		body, err := json.Marshal(audit.last.Prompt)
+		require.NoError(t, err)
+		assert.NotContains(t, string(body), raw)
+	}
+
+	nonCustom := &mmProvider{name: entity.AIProviderOpenAI, out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	repo := &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-1", Type: "image", MimeType: "image/png", Filename: "a.png", URL: "https://api.test/a.png"}}}}}
+	unc, _ := mmSetup(t, "webchat", repo, nonCustom, newMMStore(), nil)
+	inc := mmInput()
+	inc.Bot = mmBot(entity.AIProviderOpenAI)
+	_, err = unc.Execute(context.Background(), inc)
+	require.NoError(t, err)
+	for _, m := range nonCustom.lastReq.Messages {
+		assert.Empty(t, m.Attachments)
+	}
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse_MultimodalInput -count=1`
+Expected: FAIL at runtime — `MessageID` vazio / anexos não chegam ao provider.
+
+---
+
+## Phase 5: Nível 5 do grafo
+
+> **Execution:** non-blocking — level 5 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 6 is approved and committed.
+
+### Task 7: Implementar carga de anexos da mensagem atual (`multimodal_input.go`)
+
+**Depends on:** [6]
+
+**Files:**
+- Create: `internal/application/usecase/multimodal_input.go`
+
+**Verify:** `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1` — Expected: PASS (compila; os testes de entrada ficam verdes na Task 8 ao ligar no `Execute`).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: `service.MediaAttachment`/`service.Message`, `media.ScopedInputURL`, `errors.AppError`/`ErrCodeMessageNotFound`, `logger`, `zap`.
+- Produces: `type preparedInput struct { auditMessages, requestMessages []service.Message }`; `func (uc *GenerateAIResponseUseCase) prepareInputMessages(ctx, input, conversation, channel, bot, messages) (preparedInput, error)`; `func appendResponseNotes(base string, notes []string) string`. Logs distintos: `ai_attachment_message_lookup_failed` (erro operacional propaga `failed to load inference message`), `ai_attachment_message_missing` (ausência), `ai_attachment_message_unlinked` (vínculo inválido), `ai_attachment_degraded` (fora do escopo, `reason=media_out_of_scope`), `ai_attachment_not_forwarded_non_custom` (não-custom).
+
+- [ ] **Step 1: Write minimal implementation**
+
+Criar `internal/application/usecase/multimodal_input.go`:
+
+```go
+package usecase
+
+import (
+	"context"
+	stderrors "errors"
+	"strings"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/media"
+	"github.com/msgfy/linktor/pkg/errors"
+	"github.com/msgfy/linktor/pkg/logger"
+	"go.uber.org/zap"
+)
+
+type preparedInput struct {
+	auditMessages   []service.Message
+	requestMessages []service.Message
+}
+
+// prepareInputMessages loads only the triggering message's attachments, checks
+// ownership and media scope, and builds the signed request copy while keeping
+// the audit slice with durable unsigned URLs.
+func (uc *GenerateAIResponseUseCase) prepareInputMessages(
+	ctx context.Context,
+	input *GenerateAIResponseInput,
+	conversation *entity.Conversation,
+	channel *entity.Channel,
+	bot *entity.Bot,
+	messages []service.Message,
+) (preparedInput, error) {
+	if input.MessageID != "" && bot.Provider == entity.AIProviderCustom && uc.messageRepo == nil {
+		return preparedInput{}, errors.New(errors.ErrCodeInternal, "multimodal message repository is not configured")
+	}
+	var auditAttachments, requestAttachments []service.MediaAttachment
+	var rejectedInputNotes []string
+	if input.MessageID != "" && uc.messageRepo != nil {
+		msg, mErr := uc.messageRepo.FindByID(ctx, input.MessageID)
+		fields := []zap.Field{zap.String("message_id", input.MessageID), zap.String("conversation_id", conversation.ID)}
+		var appErr *errors.AppError
+		switch {
+		case mErr != nil && (!stderrors.As(mErr, &appErr) || appErr.Code != errors.ErrCodeMessageNotFound):
+			logger.Error("ai_attachment_message_lookup_failed", fields...)
+			return preparedInput{}, errors.Wrap(mErr, errors.ErrCodeInternal, "failed to load inference message")
+		case msg == nil || mErr != nil:
+			logger.Warn("ai_attachment_message_missing", fields...)
+		case msg.ConversationID != conversation.ID:
+			logger.Warn("ai_attachment_message_unlinked", fields...)
+		default:
+			if bot.Provider == entity.AIProviderCustom {
+				for _, att := range msg.Attachments {
+					if att == nil {
+						continue
+					}
+					base := service.MediaAttachment{
+						ID: att.ID, Type: att.Type, MimeType: att.MimeType, Filename: att.Filename,
+						SizeBytes: att.SizeBytes,
+					}
+					durable, allowed := media.ScopedInputURL(att.URL, uc.mediaBase, input.TenantID, string(channel.Type), channel.ID)
+					if !allowed {
+						rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: origem ou chave de mídia fora do escopo.]")
+						logger.Warn("ai_attachment_degraded", append(fields,
+							zap.String("reason", "media_out_of_scope"), zap.String("attachment_id", att.ID))...)
+						continue
+					}
+					audit := base
+					audit.URL = durable
+					auditAttachments = append(auditAttachments, audit)
+					signed := base
+					signed.URL = uc.mediaSigner.SignURL(durable)
+					requestAttachments = append(requestAttachments, signed)
+				}
+			} else if len(msg.Attachments) > 0 {
+				logger.Warn("ai_attachment_not_forwarded_non_custom",
+					zap.String("provider", string(bot.Provider)),
+					zap.String("message_id", input.MessageID),
+					zap.String("conversation_id", input.ConversationID),
+					zap.Int("attachments", len(msg.Attachments)))
+			}
+		}
+	}
+
+	auditMessages := append([]service.Message(nil), messages...)
+	if len(auditAttachments) > 0 && len(auditMessages) > 0 && auditMessages[len(auditMessages)-1].Role == "user" {
+		auditMessages[len(auditMessages)-1].Attachments = auditAttachments
+	}
+	if len(rejectedInputNotes) > 0 && len(auditMessages) > 0 {
+		last := &auditMessages[len(auditMessages)-1]
+		last.Content = appendResponseNotes(last.Content, rejectedInputNotes)
+	}
+	requestMessages := append([]service.Message(nil), auditMessages...)
+	if len(requestAttachments) > 0 && len(requestMessages) > 0 && requestMessages[len(requestMessages)-1].Role == "user" {
+		requestMessages[len(requestMessages)-1].Attachments = requestAttachments
+	}
+	return preparedInput{auditMessages: auditMessages, requestMessages: requestMessages}, nil
+}
+
+func appendResponseNotes(base string, notes []string) string {
+	if len(notes) == 0 {
+		return base
+	}
+	joined := strings.Join(notes, "\n")
+	if base == "" {
+		return joined
+	}
+	return base + "\n" + joined
+}
+```
+
+- [ ] **Step 2: Compile and run the baseline check**
+
+Run: `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1`
+Expected: PASS.
+
+---
+
+## Phase 6: Nível 6 do grafo
+
+> **Execution:** non-blocking — level 6 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 7 is approved and committed.
+
+### Task 8: Ligar a carga de anexos no `Execute`
+
+**Depends on:** [7]
+
+**Files:**
+- Modify: `internal/application/usecase/generate_ai_response.go` — chamar `prepareInputMessages` após `BuildMessagesForAI`, usar `prepared.auditMessages` em `saveAIResponse` e `prepared.requestMessages`/`MessageID` em `CompletionRequest`.
+
+**Verify:** `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_MultimodalInput|TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1` — Expected: PASS.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 6 (testes), Task 7 (`prepareInputMessages`/`preparedInput`).
+- Produces: `Execute` propaga `MessageID` no `CompletionRequest` e usa anexos assinados só na requisição, mantendo `messages` de auditoria com URL durável.
+
+- [ ] **Step 1: Wire the input preparation**
+
+Em `internal/application/usecase/generate_ai_response.go`, após o bloco de erro de `BuildMessagesForAI`, inserir:
+
+```go
+	prepared, err := uc.prepareInputMessages(ctx, input, conversation, channel, bot, messages)
+	if err != nil {
+		return nil, err
+	}
+	messages = prepared.auditMessages
+```
+
+Substituir o literal de `completionReq` por:
+
+```go
+	completionReq := &service.CompletionRequest{
+		Messages:       prepared.requestMessages,
+		Model:          bot.Model,
+		MaxTokens:      maxTokens,
+		Temperature:    temperature,
+		ConversationID: input.ConversationID,
+		MessageID:      input.MessageID,
+	}
+```
+
+- [ ] **Step 2: Run package tests**
+
+Run: `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_MultimodalInput|TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1`
+Expected: PASS.
+
+---
+
+## Phase 7: Nível 7 do grafo
+
+> **Execution:** non-blocking — level 7 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 8 is approved and committed.
+
+### Task 9: Testes de cancelamento, prazo total e liberação do slot
+
+**Depends on:** [8]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_cancel_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse_CancelAndSlotRelease -count=1` — Expected: FAIL at runtime (sem slot, a segunda execução não espera nem é cancelada). Red baseline; Tasks 10 e 11 fecham.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness com `started`/`release`), Task 8.
+- Produces: testes do slot de geração custom: primeira execução bloqueada no provider segura o slot; segunda com `ctx` expirado (50 ms) retorna erro sem chamar provider; após liberar a primeira, a próxima adquire o slot; erro do provider (fallback/escalonamento) também libera o slot (sem vazamento).
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_cancel_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGenerateAIResponse_CancelAndSlotRelease(t *testing.T) {
+	t.Run("waiting_for_slot_respects_context_and_does_not_leak", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		first := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}, started: started, release: release}
+		uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, first, newMMStore(), nil)
+		in1 := mmInput()
+		in1.Bot = mmBot(entity.AIProviderCustom)
+		done := make(chan error, 1)
+		go func() { _, err := uc.Execute(context.Background(), in1); done <- err }()
+		<-started
+
+		second := &mmProvider{out: &service.CompletionResponse{Content: "ok2", Model: "m"}}
+		uc2, _ := mmSetup(t, "webchat", &mmMessageRepo{}, second, newMMStore(), nil)
+		in2 := mmInput()
+		in2.Bot = mmBot(entity.AIProviderCustom)
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := uc2.Execute(ctx, in2)
+		require.Error(t, err)
+		assert.Nil(t, second.lastReq)
+
+		close(release)
+		require.NoError(t, <-done)
+		_, err = uc2.Execute(context.Background(), in2)
+		require.NoError(t, err)
+		require.NotNil(t, second.lastReq)
+	})
+	t.Run("provider_error_releases_slot", func(t *testing.T) {
+		failing := &mmProvider{err: context.DeadlineExceeded}
+		uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, failing, newMMStore(), nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		out, err := uc.Execute(context.Background(), in)
+		require.NoError(t, err)
+		assert.True(t, out.ShouldEscalate)
+
+		ok := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+		ucOk, _ := mmSetup(t, "webchat", &mmMessageRepo{}, ok, newMMStore(), nil)
+		_, err = ucOk.Execute(context.Background(), in)
+		require.NoError(t, err)
+		require.NotNil(t, ok.lastReq)
+	})
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse_CancelAndSlotRelease -count=1`
+Expected: FAIL at runtime — segunda execução não aguarda slot/cancelamento.
+
+---
+
+## Phase 8: Nível 8 do grafo
+
+> **Execution:** non-blocking — level 8 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 9 is approved and committed.
+
+### Task 10: Implementar slot de geração custom com prazo total (`multimodal_slot.go`)
+
+**Depends on:** [9]
+
+**Files:**
+- Create: `internal/application/usecase/multimodal_slot.go`
+
+**Verify:** `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1` — Expected: PASS (compila; slot passa a ser exercitado na Task 11).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 9 (testes).
+- Produces: `const customGenerationTimeout = 45 * time.Second`; `const postGenerationReserve = 5 * time.Second`; `var customGenerationSlot = make(chan struct{}, 1)`; `func withCustomGenerationSlot(ctx context.Context) (context.Context, func(), error)` — teto de geração adicional sobre o deadline já preparado pelo chamador; aquisição cancelável e liberação mesmo se o contexto expirar durante a aquisição.
+
+- [ ] **Step 1: Write minimal implementation**
+
+Criar `internal/application/usecase/multimodal_slot.go`:
+
+```go
+package usecase
+
+import (
+	"context"
+	"time"
+)
+
+// customGenerationTimeout bounds the whole custom generation in this process:
+// waiting for the slot, input downloads, provider call, output downloads
+// and uploads. It does not include the post-generation reserve.
+const customGenerationTimeout = 45 * time.Second
+
+const postGenerationReserve = 5 * time.Second
+
+var customGenerationSlot = make(chan struct{}, 1)
+
+// withCustomGenerationSlot acquires the single custom-generation slot and
+// returns a context bounded by customGenerationTimeout (or the caller's
+// earlier deadline). The caller supplies the cutoff before post-generation
+// work. The release function is safe to defer after a nil error.
+func withCustomGenerationSlot(ctx context.Context) (context.Context, func(), error) {
+	slotCtx, cancel := context.WithTimeout(ctx, customGenerationTimeout)
+	if err := slotCtx.Err(); err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	select {
+	case customGenerationSlot <- struct{}{}:
+		if err := slotCtx.Err(); err != nil {
+			<-customGenerationSlot
+			cancel()
+			return nil, nil, err
+		}
+		return slotCtx, func() {
+			<-customGenerationSlot
+			cancel()
+		}, nil
+	case <-slotCtx.Done():
+		cancel()
+		return nil, nil, slotCtx.Err()
+	}
+}
+```
+
+- [ ] **Step 2: Compile and run the baseline check**
+
+Run: `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1`
+Expected: PASS.
+
+---
+
+## Phase 9: Nível 9 do grafo
+
+> **Execution:** non-blocking — level 9 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 10 is approved and committed.
+
+### Task 11: Ligar slot e prazo total no `Execute` custom
+
+**Depends on:** [10]
+
+**Files:**
+- Modify: `internal/application/usecase/generate_ai_response.go` — após validação do bot ativo, adquirir `withCustomGenerationSlot` para bots custom e usar o contexto derivado no restante do `Execute`; manter `callCtx`/`callDeadline`/`reserve` para a Task 20.
+
+**Verify:** `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_CancelAndSlotRelease|TestGenerateAIResponse_MultimodalInput|TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1` — Expected: PASS.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 9 (testes), Task 10 (`withCustomGenerationSlot`), Task 8.
+- Produces: `Execute` limita custom a 45 s de geração e 50 s no total (ou deadline anterior do chamador); `reserve = min(postGenerationReserve, time.Until(callDeadline)/2)`; `callCtx` fica ativo até o prazo total; `ctx` derivado (`genCtx`) é usado pela geração; slot liberado por `defer` em toda saída (cancelamento/erro/retorno normal). A Task 20 reutiliza `callCtx`/`callDeadline`/`reserve` sem reiniciar prazos.
+
+- [ ] **Step 1: Wire the slot**
+
+Em `internal/application/usecase/generate_ai_response.go`, após o bloco:
+
+```go
+	if !bot.IsActive() {
+		return nil, errors.New(errors.ErrCodeBadRequest, "bot is not active")
+	}
+```
+
+inserir:
+
+```go
+	callCtx := ctx
+	var callDeadline time.Time
+	var reserve time.Duration
+	if bot.Provider == entity.AIProviderCustom {
+		var cancelCall context.CancelFunc
+		callCtx, cancelCall = context.WithTimeout(ctx, customGenerationTimeout+postGenerationReserve)
+		defer cancelCall()
+		callDeadline, _ = callCtx.Deadline()
+		reserve = min(postGenerationReserve, time.Until(callDeadline)/2)
+		genParent, cancelGen := context.WithDeadline(callCtx, callDeadline.Add(-reserve))
+		defer cancelGen()
+		genCtx, release, slotErr := withCustomGenerationSlot(genParent)
+		if slotErr != nil {
+			return nil, slotErr
+		}
+		defer release()
+		ctx = genCtx
+	}
+```
+
+- [ ] **Step 2: Run tests and watch them pass**
+
+Run: `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_CancelAndSlotRelease|TestGenerateAIResponse_MultimodalInput|TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1`
+Expected: PASS.
+
+---
+
+## Phase 10: Nível 10 do grafo
+
+> **Execution:** non-blocking — level 10 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 6 tasks, one subagent each, dispatched as they become available.
+
+### Task 12: Testes de segurança/validação da saída (MIME, conteúdo ativo, filename, falhas, logs)
+
+**Depends on:** [11]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_output_security_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_OutputSecurityAndFilename|TestGenerateAIResponse_OutputLogFields' -count=1` — Expected: FAIL at runtime (`Execute` ainda não processa `completion.Attachments`). Red baseline.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness), Task 11.
+- Produces: testes de saída: issues geram nota `"mídia inválida"`; HTML/SVG/declarado divergente rejeitados antes do upload; filename do provedor sanitizado (sem CR/LF/aspas/barras, sufixo preservado); storage nil, falha de upload e URL inválida com notas distintas; somente válidos sobem; logs `ai_output_attachment_skipped` e `ai_output_attachment_rejected` com `message_id`, `conversation_id`, `channel_type`, `attachment_index`, `type`/`mime_type` normalizados quando conhecidos e `reason`, sem metadados brutos/parâmetros/query.
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_output_security_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/logger"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGenerateAIResponse_OutputSecurityAndFilename(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	p := &mmProvider{out: &service.CompletionResponse{
+		Content: "veja", Model: "m",
+		AttachmentIssues: []service.OutputAttachmentIssue{{Index: 1, Reason: "invalid_media"}},
+		Attachments: []service.MediaAttachment{
+			{MimeType: "image/png", Filename: "../../evil\r\nX-Injected: 1\".png", Data: []byte("<html><script>alert(1)</script></html>")},
+			{MimeType: "image/svg+xml", Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)},
+			{MimeType: "image/png", Filename: "../evil\r\nX-Injected: 1\".png", Data: png},
+		},
+	}}
+	store := newMMStore()
+	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	out, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+	require.Len(t, out.Attachments, 1)
+	require.Len(t, store.snap().objects, 1)
+	name := out.Attachments[0].Filename
+	assert.NotContains(t, name, "\r")
+	assert.NotContains(t, name, "\n")
+	assert.NotContains(t, name, "\"")
+	assert.NotContains(t, name, "/")
+	assert.NotContains(t, name, "\\")
+	assert.True(t, strings.HasSuffix(name, ".png"))
+	assert.Contains(t, out.Response, "conteúdo ativo não permitido")
+	assert.Contains(t, out.Response, "mídia inválida")
+
+	t.Run("storage_nil", func(t *testing.T) {
+		pp := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
+		u, _ := mmSetup(t, "webchat", &mmMessageRepo{}, pp, nil, nil)
+		i := mmInput()
+		i.Bot = mmBot(entity.AIProviderCustom)
+		o, err := u.Execute(context.Background(), i)
+		require.NoError(t, err)
+		assert.Empty(t, o.Attachments)
+		assert.Contains(t, o.Response, "armazenamento de mídia indisponível")
+	})
+	t.Run("upload_failure", func(t *testing.T) {
+		st := newMMStore()
+		st.fail = true
+		pp := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
+		u, _ := mmSetup(t, "webchat", &mmMessageRepo{}, pp, st, nil)
+		i := mmInput()
+		i.Bot = mmBot(entity.AIProviderCustom)
+		o, err := u.Execute(context.Background(), i)
+		require.NoError(t, err)
+		assert.Empty(t, o.Attachments)
+		assert.Contains(t, o.Response, "falha ao salvar no armazenamento")
+	})
+	t.Run("invalid_output_url", func(t *testing.T) {
+		pp := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", URL: "ftp://bad/x.png"}}}}
+		u, _ := mmSetup(t, "webchat", &mmMessageRepo{}, pp, newMMStore(), nil)
+		i := mmInput()
+		i.Bot = mmBot(entity.AIProviderCustom)
+		o, err := u.Execute(context.Background(), i)
+		require.NoError(t, err)
+		assert.Empty(t, o.Attachments)
+		assert.Contains(t, o.Response, "URL inválida")
+	})
+}
+
+func TestGenerateAIResponse_OutputLogFields(t *testing.T) {
+	if os.Getenv("AI_USECASE_OUTPUT_LOG_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGenerateAIResponse_OutputLogFields$")
+		cmd.Env = append(os.Environ(), "AI_USECASE_OUTPUT_LOG_CHILD=1")
+		b, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", b)
+		for _, field := range []string{
+			`"msg":"ai_output_attachment_rejected"`,
+			`"msg":"ai_output_attachment_skipped"`,
+			`"message_id":"msg-1"`,
+			`"conversation_id":"conv-1"`,
+			`"channel_type":"webchat"`,
+			`"reason":"capability_rejected"`,
+			`"reason":"mime_rejected"`,
+			`"type":"audio"`, `"mime_type":"audio/wav"`,
+			`"type":"document"`, `"mime_type":"text/html"`,
+		} {
+			assert.Contains(t, string(b), field)
+		}
+		assert.NotContains(t, string(b), "x-evil-param")
+		assert.NotContains(t, string(b), "sensitive-query-value")
+		return
+	}
+	require.NoError(t, logger.Init("warn", "json"))
+	wav := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data")
+	p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+		{Type: "audio", MimeType: "audio/wav", Filename: "no.wav", Data: wav, SizeBytes: int64(len(wav))},
+		{Type: "document", MimeType: "text/html; x-evil-param=1", Filename: "evil.html?sig=sensitive-query-value", Data: []byte("<html>evil</html>")},
+	}}}
+	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	_, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_OutputSecurityAndFilename|TestGenerateAIResponse_OutputLogFields' -count=1`
+Expected: FAIL at runtime — `out.Attachments` vazio / sem notas.
+
+---
+
+### Task 13: Testes de orçamento de canal, descarte tardio e limpeza limitada
+
+**Depends on:** [11]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_output_budget_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputBudgetAndCleanup -count=1` — Expected: FAIL at runtime. Red baseline.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness com `failAt`/`waitUploadAt`/`waitDeleteCtx`/`deleteLive`/`deleteAttempts`/`snap`), Task 11.
+- Produces: testes de rejeição individual por capability (áudio WAV no Webchat mantendo imagem), `BodyBytes` do primeiro restante com texto de 1 MiB (SMS), rejeição tardia após falha do segundo upload removendo o objeto já publicado, remoção efetiva após deadline de geração (nota de deadline revalida e remove o primeiro já gravado, auditoria sem `output_attachments`), limpeza com contexto limitado (store que bloqueia em `<-ctx.Done()` não trava o `Execute` após deadline de 80 ms), orçamento preservado para auditoria com limpeza lenta (`deleteLive == 2` — limpeza compartilhada do upload falho + limpeza destacada do upload expirado, achado 4), e storage que ignora `ctx` além da reserva (sem novo upload após deadline, objeto abandonado removido ao concluir).
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_output_budget_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGenerateAIResponse_OutputBudgetAndCleanup(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	t.Run("channel_rejection_individual", func(t *testing.T) {
+		store := newMMStore()
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "ok.png", Data: png, SizeBytes: int64(len(png))},
+			{Type: "audio", MimeType: "audio/wav", Filename: "no.wav", Data: append([]byte("RIFF\x24\x00\x00\x00WAVEfmt "), make([]byte, 28)...), SizeBytes: 44},
+		}}}
+		uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		out, err := uc.Execute(context.Background(), in)
+		require.NoError(t, err)
+		require.Len(t, out.Attachments, 1)
+		assert.Equal(t, "image", out.Attachments[0].Type)
+		assert.Contains(t, out.Response, "não é suportado no canal Webchat")
+		assert.Contains(t, out.Response, `[Anexo "no.wav" não enviado:`)
+		require.Len(t, store.snap().objects, 1)
+	})
+	t.Run("first_remaining_budget_uses_final_body", func(t *testing.T) {
+		store := newMMStore()
+		full := make([]byte, 5<<20)
+		copy(full, png)
+		p := &mmProvider{out: &service.CompletionResponse{
+			Content: strings.Repeat("t", 1<<20), Model: "m",
+			Attachments: []service.MediaAttachment{
+				{Type: "image", MimeType: "image/png", Filename: "first.png", Data: full, SizeBytes: int64(len(full))},
+				{Type: "image", MimeType: "image/png", Filename: "second.png", Data: png, SizeBytes: int64(len(png))},
+			},
+		}}
+		uc, _ := mmSetup(t, "sms", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		out, err := uc.Execute(context.Background(), in)
+		require.NoError(t, err)
+		require.Len(t, out.Attachments, 1)
+		s := store.snap()
+		require.Len(t, s.objects, 1)
+		assert.Equal(t, "second.png", out.Attachments[0].Filename)
+		assert.Contains(t, out.Response, `[Anexo "first.png" não enviado:`)
+		assert.Empty(t, s.deleted, "first was rejected before upload")
+	})
+	t.Run("late_budget_rejection_removes_uploaded_object", func(t *testing.T) {
+		store := newMMStore()
+		store.failAt = 2
+		full := make([]byte, (5<<20)-10)
+		copy(full, png)
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "first.png", Data: full, SizeBytes: int64(len(full))},
+			{Type: "image", MimeType: "image/png", Filename: "second.png", Data: png, SizeBytes: int64(len(png))},
+		}}}
+		uc, _ := mmSetup(t, "sms", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		out, err := uc.Execute(context.Background(), in)
+		require.NoError(t, err)
+		s := store.snap()
+		assert.Empty(t, out.Attachments)
+		assert.Empty(t, s.objects)
+		assert.GreaterOrEqual(t, len(s.deleted), 1)
+		assert.Contains(t, out.Response, `[Anexo "second.png" não enviado: falha ao salvar no armazenamento`)
+		assert.Contains(t, out.Response, `[Anexo "first.png" não enviado:`)
+	})
+	t.Run("cleanup_uses_bounded_context", func(t *testing.T) {
+		store := newMMStore()
+		store.fail = true
+		store.waitDeleteCtx = true
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
+		uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := uc.Execute(ctx, in); done <- err }()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Execute blocked on cleanup after context deadline")
+		}
+	})
+	t.Run("effective_cleanup_after_generation_timeout", func(t *testing.T) {
+		store := newMMStore()
+		store.waitUploadAt = 2
+		full := make([]byte, (5<<20)-10)
+		copy(full, png)
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "first.png", Data: full, SizeBytes: int64(len(full))},
+			{Type: "image", MimeType: "image/png", Filename: "second.png", Data: png, SizeBytes: int64(len(png))},
+		}}}
+		uc, audit := mmSetup(t, "sms", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		// A geração usa só metade deste prazo curto. A nota do deadline do
+		// segundo upload revalida o primeiro já gravado e o descarta.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := uc.Execute(ctx, in)
+		require.NoError(t, err)
+		require.NoError(t, ctx.Err())
+		s := store.snap()
+		assert.Empty(t, out.Attachments)
+		assert.Empty(t, s.objects, "uploaded object must be removed after the generation deadline")
+		assert.NotEmpty(t, s.deleted)
+		assert.Contains(t, out.Response, `[Anexo "second.png" não enviado: falha ao salvar no armazenamento`)
+		assert.Contains(t, out.Response, `[Anexo "first.png" não enviado:`)
+		require.NotNil(t, audit.last, "audit must still run in the reserved window")
+		assert.NotContains(t, audit.last.Prompt, "output_attachments")
+	})
+	t.Run("late_timeout_and_slow_cleanup_leave_budget_for_survivor_audit", func(t *testing.T) {
+		store := newMMStore()
+		store.failAt = 2       // Enfileira uma exclusão antes de expirar a geração.
+		store.waitUploadAt = 3 // Só retorna quando o contexto da geração expira.
+		store.waitDeleteCtx = true
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "survivor.png", Data: png, SizeBytes: int64(len(png))},
+			{Type: "image", MimeType: "image/png", Filename: "failed.png", Data: png, SizeBytes: int64(len(png))},
+			{Type: "image", MimeType: "image/png", Filename: "slow.png", Data: png, SizeBytes: int64(len(png))},
+		}}}
+		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := uc.Execute(ctx, in)
+		require.NoError(t, err)
+		require.NoError(t, ctx.Err(), "callback must retain time for outbound send")
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.Greater(t, time.Until(deadline), 150*time.Millisecond, "leave a usable send budget")
+		s := store.snap()
+		require.Equal(t, 3, s.uploads)
+		// One shared cleanup (failed.png) + one detached cleanup for the upload
+		// that expired with ctx error (slow.png, achado 4).
+		require.Equal(t, 2, s.deleteLive, "cleanup must start under a live context after generation expires")
+		require.Len(t, s.deleteAttempts, 2)
+		require.Len(t, s.objects, 1)
+		require.Len(t, out.Attachments, 1)
+		assert.Equal(t, "survivor.png", out.Attachments[0].Filename)
+		assert.Contains(t, out.Response, `[Anexo "failed.png" não enviado:`)
+		assert.Contains(t, out.Response, `[Anexo "slow.png" não enviado:`)
+		require.NotNil(t, audit.last, "the repository rejects writes with an expired generation context")
+		refs, ok := audit.last.Prompt["output_attachments"].([]map[string]interface{})
+		require.True(t, ok)
+		require.Len(t, refs, 1)
+		require.NotEmpty(t, out.Attachments[0].URL)
+		assert.Equal(t, out.Attachments[0].URL, refs[0]["url"])
+		assert.Equal(t, "survivor.png", refs[0]["filename"])
+	})
+	t.Run("upload_ignoring_ctx_beyond_reserve_leaves_no_orphan", func(t *testing.T) {
+		// LocalClient Upload/Delete ignore ctx. The first upload blocks past
+		// the whole reserve: Execute must still return within the caller
+		// deadline with audit preserved, never start the second upload, and
+		// remove the object once the abandoned upload finally succeeds.
+		base := newMMStore()
+		store := &localCtxStore{mmStore: base, started: make(chan struct{}), block: make(chan struct{})}
+		unblock := sync.OnceFunc(func() { close(store.block) })
+		defer unblock()
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "a.png", Data: png, SizeBytes: int64(len(png))},
+			{Type: "image", MimeType: "image/png", Filename: "b.png", Data: png, SizeBytes: int64(len(png))},
+		}}}
+		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		// Caller budget 2s: generation deadline ~1s, finalize cutoff ~1.8s.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		type result struct {
+			count int
+			resp  string
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			o, err := uc.Execute(ctx, in)
+			r := result{err: err}
+			if o != nil {
+				r.count = len(o.Attachments)
+				r.resp = o.Response
+			}
+			done <- r
+		}()
+		select {
+		case <-store.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first upload never started")
+		}
+		var res result
+		select {
+		case res = <-done:
+		case <-time.After(1700 * time.Millisecond):
+			t.Fatal("Execute blocked on a storage operation that ignores ctx")
+		}
+		require.NoError(t, res.err)
+		require.NoError(t, ctx.Err(), "caller budget must survive for finalize/send")
+		assert.Zero(t, res.count)
+		assert.Contains(t, res.resp, `[Anexo "a.png" não enviado:`)
+		assert.Contains(t, res.resp, `[Anexo "b.png" não enviado:`)
+		require.NotNil(t, audit.last, "audit must still run in the reserved finalize window")
+		// Cancel the caller before the abandoned upload finishes: cleanup must
+		// still remove the late object with its own bounded context.
+		cancel()
+		unblock()
+		require.Eventually(t, func() bool {
+			s := base.snap()
+			return s.uploads == 1 && len(s.objects) == 0 && len(s.deleted) == 1
+		}, 2*time.Second, 10*time.Millisecond, "late upload object must be removed without orphan")
+	})
+}
+
+// localCtxStore mimics LocalClient (MEDIA_UPLOAD_DIR): Upload ignores ctx and
+// only finishes when block is closed, then stores the object.
+type localCtxStore struct {
+	*mmStore
+	started chan struct{}
+	block   chan struct{}
+	once    sync.Once
+}
+
+func (s *localCtxStore) Upload(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.block
+	return s.mmStore.Upload(ctx, key, data, contentType)
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputBudgetAndCleanup -count=1`
+Expected: FAIL at runtime — sem processamento de anexos/limpeza.
+
+---
+
+### Task 14: Testes de escrita parcial + erro de upload (achado 4)
+
+**Depends on:** [11]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_output_partial_cleanup_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse_PartialWriteErrorCleanup -count=1` — Expected: FAIL at runtime. Red baseline.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness), Task 11.
+- Produces: testes do achado 4: store que grava objeto parcial e ignora `ctx` retorna erro **após** o prazo → `Execute` não bloqueia, entrega notas/auditoria no orçamento, nenhum upload novo começa e o objeto parcial é removido pela limpeza tardia destacada; store que grava parcial e retorna erro **antes** do prazo → objeto parcial removido pela limpeza normal (`discarded`).
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_output_partial_cleanup_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// partialWriteStore mimics LocalClient's os.WriteFile: it publishes a partial
+// object at the key and can return an error after the caller deadline.
+type partialWriteStore struct {
+	*mmStore
+	started chan struct{}
+	block   chan struct{}
+	once    sync.Once
+	err     error
+	blocked bool
+}
+
+func (s *partialWriteStore) Upload(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	s.mu.Lock()
+	s.objects[key] = append([]byte(nil), data[:len(data)/2]...)
+	s.types[key] = contentType
+	s.uploads++
+	s.mu.Unlock()
+	s.once.Do(func() { close(s.started) })
+	if s.blocked {
+		<-s.block
+	}
+	return "", s.err
+}
+
+func TestGenerateAIResponse_PartialWriteErrorCleanup(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	t.Run("error_after_deadline_removes_partial_object", func(t *testing.T) {
+		base := newMMStore()
+		store := &partialWriteStore{mmStore: base, started: make(chan struct{}), block: make(chan struct{}), err: errors.New("write failed"), blocked: true}
+		unblock := sync.OnceFunc(func() { close(store.block) })
+		defer unblock()
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "a.png", Data: png, SizeBytes: int64(len(png))},
+			{Type: "image", MimeType: "image/png", Filename: "b.png", Data: png, SizeBytes: int64(len(png))},
+		}}}
+		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		// Caller budget 2s: generation deadline ~1s, finalize ~1.8s.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		type result struct {
+			count int
+			resp  string
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			o, err := uc.Execute(ctx, in)
+			r := result{err: err}
+			if o != nil {
+				r.count = len(o.Attachments)
+				r.resp = o.Response
+			}
+			done <- r
+		}()
+		select {
+		case <-store.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upload never started")
+		}
+		require.Len(t, base.snap().objects, 1, "partial file exists while the upload is blocked")
+
+		var res result
+		select {
+		case res = <-done:
+		case <-time.After(1700 * time.Millisecond):
+			t.Fatal("Execute blocked on an upload that ignores ctx")
+		}
+		require.NoError(t, res.err)
+		require.NoError(t, ctx.Err(), "caller budget must survive for finalize/send")
+		assert.Zero(t, res.count)
+		assert.Contains(t, res.resp, `[Anexo "a.png" não enviado: falha ao salvar no armazenamento`)
+		assert.Contains(t, res.resp, `[Anexo "b.png" não enviado:`)
+		require.NotNil(t, audit.last, "audit must still run in the reserved finalize window")
+		// The abandoned upload finishes with an error after the deadline: the
+		// partial object must still be removed, without blocking Execute.
+		cancel()
+		unblock()
+		require.Eventually(t, func() bool {
+			s := base.snap()
+			return len(s.objects) == 0 && len(s.deleted) == 1 && len(s.deleteAttempts) == 1
+		}, 2*time.Second, 10*time.Millisecond, "partial object from failed late upload must be removed")
+	})
+	t.Run("error_before_deadline_removes_partial_object", func(t *testing.T) {
+		base := newMMStore()
+		store := &partialWriteStore{mmStore: base, started: make(chan struct{}), block: make(chan struct{}), err: errors.New("write failed")}
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "a.png", Data: png, SizeBytes: int64(len(png))},
+		}}}
+		uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		out, err := uc.Execute(context.Background(), in)
+		require.NoError(t, err)
+		assert.Empty(t, out.Attachments)
+		assert.Contains(t, out.Response, `[Anexo "a.png" não enviado: falha ao salvar no armazenamento`)
+		s := base.snap()
+		assert.Empty(t, s.objects, "partial object from failed upload must be removed")
+		require.Len(t, s.deleted, 1)
+	})
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse_PartialWriteErrorCleanup -count=1`
+Expected: FAIL at runtime — sem processamento de saída/limpeza.
+
+---
+
+### Task 15: Testes do ciclo de vida dos objetos e escalonamento
+
+**Depends on:** [11]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_output_lifecycle_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputLifecycle -count=1` — Expected: FAIL at runtime. Red baseline.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness), Task 11.
+- Produces: testes de ciclo de vida: `ShouldEscalate` (threshold 0.99) não grava objetos nem `output_attachments`; resultado aceito grava exatamente 1 objeto sob `attachments/tenant-1/ai/...`, referenciado pela URL durável em `promptData["output_attachments"]` (sem bytes) e em `output.Attachments`.
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_output_lifecycle_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGenerateAIResponse_OutputLifecycle(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	t.Run("escalation_stores_nothing", func(t *testing.T) {
+		store := newMMStore()
+		p := &mmProvider{out: &service.CompletionResponse{Content: "talvez", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
+		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		in.Bot.Config.ConfidenceThreshold = 0.99
+		out, err := uc.Execute(context.Background(), in)
+		require.NoError(t, err)
+		assert.True(t, out.ShouldEscalate)
+		assert.Empty(t, out.Attachments)
+		assert.Empty(t, store.snap().objects)
+		require.NotNil(t, audit.last)
+		assert.NotContains(t, audit.last.Prompt, "output_attachments")
+	})
+	t.Run("accepted_object_referenced_by_audit_and_output", func(t *testing.T) {
+		store := newMMStore()
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
+		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		out, err := uc.Execute(context.Background(), in)
+		require.NoError(t, err)
+		require.Len(t, out.Attachments, 1)
+		s := store.snap()
+		require.Len(t, s.objects, 1)
+		var storedKey string
+		for k := range s.objects {
+			storedKey = k
+		}
+		assert.Contains(t, out.Attachments[0].URL, storedKey)
+		require.NotNil(t, audit.last)
+		refs, ok := audit.last.Prompt["output_attachments"]
+		require.True(t, ok)
+		raw, err := json.Marshal(refs)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), out.Attachments[0].URL)
+		assert.NotContains(t, string(raw), "pngdata")
+	})
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputLifecycle -count=1`
+Expected: FAIL at runtime — sem anexos/auditoria.
+
+---
+
+### Task 16: Teste da janela de URL assinada contra `MediaHandler`
+
+**Depends on:** [11]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_signed_url_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse_SignedURLAgainstMediaHandlerWindowClosed -count=1` — Expected: FAIL at runtime (anexo não é persistido). Red baseline.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness), Task 11, `handlers.NewMediaHandler`, `handlers.MediaAccess`, `storage.NewLocalClient`, `storage.NewMediaSigner`, `storage.MediaKeyFromURL`.
+- Produces: prova de que a saída persistida no `LocalClient` tem URL durável sem query sob `attachments/tenant-1/ai/`, a cópia assinada abre no `MediaHandler` (200) e a URL sem assinatura recebe 401 com a janela de transição fechada.
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_signed_url_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/msgfy/linktor/internal/api/handlers"
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/infrastructure/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGenerateAIResponse_SignedURLAgainstMediaHandlerWindowClosed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	store := storage.NewLocalClient(t.TempDir(), "/uploads/media")
+	signer := storage.NewMediaSigner("secret", "https://api.test", time.Hour)
+	p := &mmProvider{out: &service.CompletionResponse{Content: "", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Data: png, SizeBytes: int64(len(png))}}}}
+	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, signer)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	out, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+	require.Len(t, out.Attachments, 1)
+	durable := out.Attachments[0].URL
+	assert.NotContains(t, durable, "?")
+	signed := signer.SignURL(durable)
+	assert.Contains(t, signed, "exp=")
+	assert.Contains(t, signed, "sig=")
+	assert.Empty(t, out.Response)
+	key, ok := storage.MediaKeyFromURL(durable)
+	require.True(t, ok)
+	assert.True(t, strings.HasPrefix(key, "attachments/tenant-1/ai/"))
+
+	h := handlers.NewMediaHandler(store, handlers.MediaAccess{Signer: signer, UnsignedUntil: time.Now().Add(-time.Hour)})
+	router := gin.New()
+	router.GET("/api/v1/media/*key", h.Serve)
+	u, err := url.Parse(signed)
+	require.NoError(t, err)
+	serve := func(rawPath string) int {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, rawPath, nil))
+		return rec.Code
+	}
+	assert.Equal(t, http.StatusOK, serve(u.RequestURI()))
+	assert.Equal(t, http.StatusUnauthorized, serve(u.Path))
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse_SignedURLAgainstMediaHandlerWindowClosed -count=1`
+Expected: FAIL at runtime — `out.Attachments` vazio.
+
+---
+
+### Task 17: Testes de auditoria (falha sanitizada + saída válida preservada)
+
+**Depends on:** [11]
+
+**Files:**
+- Create: `internal/application/usecase/generate_ai_response_audit_test.go`
+
+**Verify:** `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_AuditFailureKeepsOutput|TestGenerateAIResponse_AuditFailureLog' -count=1` — Expected: FAIL at runtime (hoje a falha de auditoria é silenciosa: não emite `ai_response_audit_failed`). Red baseline.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 4 (harness com `mmResponseRepo.failErr`), Task 11.
+- Produces: testes de que falha de `saveAIResponse` não derruba o `Execute` (saída válida `"ok"`/`ShouldEscalate=false` continua sendo entregue com o chamador ativo) e emite log estruturado `ai_response_audit_failed` sanitizado (`message_id`, `conversation_id`, `channel_type`, `reason=audit_write_failed`; nunca a mensagem de erro do repositório).
+
+- [ ] **Step 1: Write the failing test**
+
+Criar `internal/application/usecase/generate_ai_response_audit_test.go`:
+
+```go
+package usecase_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"testing"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/logger"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGenerateAIResponse_AuditFailureKeepsOutput(t *testing.T) {
+	p := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
+	audit.failErr = errors.New("db down")
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	out, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+	require.NotNil(t, out)
+	assert.Equal(t, "ok", out.Response)
+	assert.False(t, out.ShouldEscalate)
+	assert.Nil(t, audit.last)
+}
+
+func TestGenerateAIResponse_AuditFailureLog(t *testing.T) {
+	if os.Getenv("AI_USECASE_AUDIT_LOG_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGenerateAIResponse_AuditFailureLog$")
+		cmd.Env = append(os.Environ(), "AI_USECASE_AUDIT_LOG_CHILD=1")
+		b, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", b)
+		for _, field := range []string{
+			`"msg":"ai_response_audit_failed"`,
+			`"message_id":"msg-1"`,
+			`"conversation_id":"conv-1"`,
+			`"channel_type":"webchat"`,
+			`"reason":"audit_write_failed"`,
+		} {
+			assert.Contains(t, string(b), field)
+		}
+		assert.NotContains(t, string(b), "db down")
+		return
+	}
+	require.NoError(t, logger.Init("warn", "json"))
+	p := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
+	audit.failErr = errors.New("db down")
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	out, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+	require.NotNil(t, out)
+	assert.Equal(t, "ok", out.Response)
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_AuditFailureKeepsOutput|TestGenerateAIResponse_AuditFailureLog' -count=1`
+Expected: FAIL at runtime — log `ai_response_audit_failed` ausente.
+
+---
+
+## Phase 11: Nível 11 do grafo
+
+> **Execution:** non-blocking — level 11 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Tasks 12–16 are approved and committed.
+
+### Task 18: Implementar coleta/validação de candidatos de saída (`output_candidates.go`)
+
+**Depends on:** [12, 13, 14, 15, 16]
+
+**Files:**
+- Create: `internal/application/usecase/output_candidates.go`
+
+**Verify:** `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope|TestGenerateAIResponse_CancelAndSlotRelease|TestGenerateAIResponse_MultimodalInput' -count=1` — Expected: PASS (compila; testes de saída ficam verdes na Task 20).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: `media.*` (F0), `plugin.DeliveryCapabilitiesFor`/`ValidateAttachment`/`ChannelDisplayName`, `errors` (`ErrTooLarge`), `uuid`, `logger`/`zap`; Tasks 12–16 (testes).
+- Produces: `type outputCandidate struct { input *AttachmentInput; index int; key string; data []byte; uploaded bool }`; `outputFilename` (SafeFilename + fallback `<tipo>-<n>.<ext>`), `outputNote`, `validOutputURL`, `validMediaOrigin`, `outputLogMIME`/`outputLogType`/`outputLogIdentity`/`outputLogFields`, `(*GenerateAIResponseUseCase).logOutputSkipped`/`logOutputRejected` (`ai_output_attachment_skipped`/`ai_output_attachment_rejected` com `message_id`, `conversation_id`, `channel_type`, `attachment_index`, `type`/`mime_type` normalizados e `reason`), `collectOutputCandidates(ctx, input, channel, attachments, issues) ([]outputCandidate, []string)` — issues viram notas `anexo-<n>`; resolve `Data` ou baixa URL com `media.FetchMediaWithPolicy(..., uc.egressPolicy)`; vazio/URL inválida/tamanho > restante; `media.ValidateOutputMedia`; storage nil; origem pública; pré-validação de capability antes do upload; chave `attachments/<tenantID>/ai/<uuid><ext>`; URL durável `media.ProxyURL`; agregado `remaining = media.MaxMediaBytes`.
+
+- [ ] **Step 1: Write minimal implementation**
+
+Criar `internal/application/usecase/output_candidates.go`:
+
+```go
+package usecase
+
+import (
+	"context"
+	stderrors "errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/media"
+	"github.com/msgfy/linktor/pkg/logger"
+	"github.com/msgfy/linktor/pkg/plugin"
+	"go.uber.org/zap"
+)
+
+type outputCandidate struct {
+	input    *AttachmentInput
+	index    int
+	key      string
+	data     []byte
+	uploaded bool
+}
+
+func canonicalOutputType(mimeType string) string {
+	return media.CanonicalType(mimeType)
+}
+
+func outputFilename(att service.MediaAttachment, idx int, mimeType string) string {
+	if name := media.SafeFilename(att.Filename); name != "" {
+		return name
+	}
+	mime := media.NormalizeMIME(mimeType)
+	if mime == "" {
+		mime = media.NormalizeMIME(att.MimeType)
+	}
+	typ := canonicalOutputType(mime)
+	ext := ".bin"
+	if mime != "" {
+		ext = media.ExtensionForMIME(mime)
+	}
+	return fmt.Sprintf("%s-%d%s", typ, idx, ext)
+}
+
+func outputNote(filename, reason, channelName string) string {
+	if strings.Contains(reason, "no canal ") {
+		return fmt.Sprintf(`[Anexo %q não enviado: %s.]`, filename, reason)
+	}
+	return fmt.Sprintf(`[Anexo %q não enviado: %s no canal %s.]`, filename, reason, channelName)
+}
+
+func validOutputURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return raw == strings.TrimSpace(raw) && err == nil &&
+		(u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && u.Fragment == ""
+}
+
+func validMediaOrigin(base string) bool {
+	origin, err := url.Parse(base)
+	return err == nil && origin.Hostname() != "" && (origin.Scheme == "https" || origin.Scheme == "http") &&
+		origin.User == nil && (origin.Path == "" || origin.Path == "/") &&
+		origin.RawQuery == "" && origin.Fragment == ""
+}
+
+// outputLogMIME keeps only normalized, safe MIME metadata for logs; raw
+// provider metadata with parameters or control characters is omitted.
+func outputLogMIME(raw string) string {
+	m := media.NormalizeMIME(raw)
+	if m == "" {
+		return ""
+	}
+	for _, r := range m {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
+			r == '/' || r == '.' || r == '+' || r == '-' || r == '_' {
+			continue
+		}
+		return ""
+	}
+	return m
+}
+
+func outputLogType(raw string) string {
+	switch t := strings.ToLower(strings.TrimSpace(raw)); t {
+	case "image", "video", "audio", "document":
+		return t
+	default:
+		return ""
+	}
+}
+
+func outputLogIdentity(att service.MediaAttachment, detectedMIME string) (string, string) {
+	mimeType := outputLogMIME(detectedMIME)
+	if mimeType == "" {
+		mimeType = outputLogMIME(att.MimeType)
+	}
+	return outputLogType(media.TypeForMIME(mimeType, att.Type)), mimeType
+}
+
+func outputLogFields(input *GenerateAIResponseInput, channelType string, idx int, typ, mimeType, reason string) []zap.Field {
+	fields := []zap.Field{
+		zap.String("message_id", input.MessageID),
+		zap.String("conversation_id", input.ConversationID),
+		zap.String("channel_type", channelType),
+		zap.Int("attachment_index", idx),
+		zap.String("reason", reason),
+	}
+	if typ = outputLogType(typ); typ != "" {
+		fields = append(fields, zap.String("type", typ))
+	}
+	if mimeType = outputLogMIME(mimeType); mimeType != "" {
+		fields = append(fields, zap.String("mime_type", mimeType))
+	}
+	return fields
+}
+
+func (uc *GenerateAIResponseUseCase) logOutputSkipped(input *GenerateAIResponseInput, channelType string, idx int, typ, mimeType, reason string) {
+	logger.Warn("ai_output_attachment_skipped", outputLogFields(input, channelType, idx, typ, mimeType, reason)...)
+}
+
+func (uc *GenerateAIResponseUseCase) logOutputRejected(input *GenerateAIResponseInput, channelType string, idx int, typ, mimeType, reason string) {
+	logger.Warn("ai_output_attachment_rejected", outputLogFields(input, channelType, idx, typ, mimeType, reason)...)
+}
+
+func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
+	ctx context.Context,
+	input *GenerateAIResponseInput,
+	channel *entity.Channel,
+	attachments []service.MediaAttachment,
+	issues []service.OutputAttachmentIssue,
+) ([]outputCandidate, []string) {
+	channelType := string(channel.Type)
+	channelName := plugin.ChannelDisplayName(channelType)
+	caps := plugin.DeliveryCapabilitiesFor(channelType)
+	var candidates []outputCandidate
+	var notes []string
+	for _, issue := range issues {
+		notes = append(notes, outputNote(fmt.Sprintf("anexo-%d", issue.Index), "mídia inválida", channelName))
+		uc.logOutputSkipped(input, channelType, issue.Index, "", "", issue.Reason)
+	}
+	remaining := media.MaxMediaBytes
+	originOK := validMediaOrigin(uc.mediaBase)
+	for i, att := range attachments {
+		idx := i + 1
+		data := att.Data
+		declaredMime := att.MimeType
+		logType, logMime := outputLogIdentity(att, "")
+		if len(data) == 0 && att.URL != "" {
+			if !validOutputURL(att.URL) {
+				notes = append(notes, outputNote(outputFilename(att, idx, ""), "URL inválida", channelName))
+				uc.logOutputSkipped(input, channelType, idx, logType, logMime, "invalid_url")
+				continue
+			}
+			fetched, _, err := media.FetchMediaWithPolicy(ctx, att.URL, att.Filename, uc.egressPolicy)
+			if err != nil {
+				reason, text := "download_failed", "falha ao obter o arquivo"
+				if stderrors.Is(err, media.ErrTooLarge) {
+					reason, text = "too_large", "tamanho acima do limite"
+				}
+				notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), text, channelName))
+				uc.logOutputSkipped(input, channelType, idx, logType, logMime, reason)
+				continue
+			}
+			data = fetched
+		}
+		if len(data) == 0 {
+			notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), "mídia inválida", channelName))
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "invalid_media")
+			continue
+		}
+		if len(data) > remaining {
+			notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), "tamanho acima do limite", channelName))
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "too_large")
+			continue
+		}
+		mimeType, allowed := media.ValidateOutputMedia(declaredMime, data)
+		logType, logMime = outputLogIdentity(att, mimeType)
+		if !allowed {
+			notes = append(notes, outputNote(outputFilename(att, idx, mimeType), "MIME incompatível ou conteúdo ativo não permitido", channelName))
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "mime_rejected")
+			continue
+		}
+		filename := outputFilename(att, idx, mimeType)
+		if uc.mediaStore == nil {
+			notes = append(notes, outputNote(filename, "armazenamento de mídia indisponível", channelName))
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "storage_unavailable")
+			continue
+		}
+		if !originOK {
+			notes = append(notes, outputNote(filename, "origem pública de mídia indisponível", channelName))
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "media_origin_unavailable")
+			continue
+		}
+		key := fmt.Sprintf("attachments/%s/ai/%s%s", input.TenantID, uuid.New().String(), media.ExtensionForMIME(mimeType))
+		in := &AttachmentInput{
+			Type: canonicalOutputType(mimeType), URL: media.ProxyURL(uc.mediaBase, key),
+			Filename: filename, MimeType: mimeType, SizeBytes: int64(len(data)),
+		}
+		if err := plugin.ValidateAttachment(caps, channelType, plugin.AttachmentInput{
+			URL: in.URL, Type: in.Type, MimeType: in.MimeType, Filename: in.Filename, SizeBytes: in.SizeBytes,
+		}); err != nil {
+			notes = append(notes, outputNote(filename, err.Error(), channelName))
+			uc.logOutputRejected(input, channelType, idx, logType, logMime, "capability_rejected")
+			continue
+		}
+		remaining -= len(data)
+		candidates = append(candidates, outputCandidate{input: in, index: idx, key: key, data: data})
+	}
+	return candidates, notes
+}
+```
+
+- [ ] **Step 2: Compile and run the baseline check**
+
+Run: `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope|TestGenerateAIResponse_CancelAndSlotRelease|TestGenerateAIResponse_MultimodalInput' -count=1`
+Expected: PASS.
+
+---
+
+## Phase 12: Nível 12 do grafo
+
+> **Execution:** non-blocking — level 12 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 18 is approved and committed.
+
+### Task 19: Implementar upload, orçamento do primeiro restante e limpeza (`output_upload.go`, achado 4)
+
+**Depends on:** [18]
+
+**Files:**
+- Create: `internal/application/usecase/output_upload.go`
+
+**Verify:** `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1` — Expected: PASS (compila; saída fica verde na Task 20).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 18 (`collectOutputCandidates`, `outputCandidate`, `outputNote`, `logOutputRejected`/`logOutputSkipped`), `plugin.DeliveryBodyBytes`/`ValidateAttachment`, `appendResponseNotes` (Task 7).
+- Produces: `func (uc *GenerateAIResponseUseCase) processOutputAttachments(ctx, cleanupParent context.Context, input *GenerateAIResponseInput, channel *entity.Channel, baseText string, attachments []service.MediaAttachment, issues []service.OutputAttachmentIssue) ([]*AttachmentInput, []string)` — `recheckFirst` pré-valida `BodyBytes` do primeiro restante com o texto+notas final (inclusive objeto já gravado, que vai para limpeza); uploads sob `ctx` sem bloquear além do deadline; **achado 4:** qualquer upload que conclua ou seja abandonado com `ctx.Err() != nil` — retornando sucesso **ou erro** — agenda remoção destacada em `context.WithTimeout(context.WithoutCancel(cleanupParent), 3*time.Second)`; upload que falha com `ctx` vivo entra em `discarded` (limpeza compartilhada, `context.WithTimeout(cleanupParent, 3*time.Second)`, cada `Delete` esperado com limite); log `cleanup_failed`/`upload_deadline`/`upload_failed`; retorna os `AttachmentInput` sobreviventes e as notas.
+
+- [ ] **Step 1: Write minimal implementation**
+
+Criar `internal/application/usecase/output_upload.go`:
+
+```go
+package usecase
+
+import (
+	"context"
+	"time"
+
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/plugin"
+)
+
+// processOutputAttachments validates and persists the model's output media.
+// Any candidate discarded after upload is removed from storage; every discard
+// yields a visible note and a structured log.
+func (uc *GenerateAIResponseUseCase) processOutputAttachments(
+	ctx context.Context,
+	cleanupParent context.Context,
+	input *GenerateAIResponseInput,
+	channel *entity.Channel,
+	baseText string,
+	attachments []service.MediaAttachment,
+	issues []service.OutputAttachmentIssue,
+) ([]*AttachmentInput, []string) {
+	channelType := string(channel.Type)
+	channelName := plugin.ChannelDisplayName(channelType)
+	caps := plugin.DeliveryCapabilitiesFor(channelType)
+	candidates, notes := uc.collectOutputCandidates(ctx, input, channel, attachments, issues)
+
+	type deletion struct {
+		key      string
+		index    int
+		typ      string
+		mimeType string
+	}
+	var discarded []deletion
+	recheckFirst := func() {
+		for len(candidates) > 0 {
+			first := candidates[0]
+			bodyBytes := plugin.DeliveryBodyBytes(channelType, appendResponseNotes(baseText, notes), "")
+			err := plugin.ValidateAttachment(caps, channelType, plugin.AttachmentInput{
+				URL: first.input.URL, Type: first.input.Type, MimeType: first.input.MimeType,
+				Filename: first.input.Filename, SizeBytes: first.input.SizeBytes, BodyBytes: bodyBytes,
+			})
+			if err == nil {
+				break
+			}
+			if first.uploaded {
+				discarded = append(discarded, deletion{
+					key: first.key, index: first.index,
+					typ: first.input.Type, mimeType: first.input.MimeType,
+				})
+			}
+			notes = append(notes, outputNote(first.input.Filename, err.Error(), channelName))
+			uc.logOutputRejected(input, channelType, first.index, first.input.Type, first.input.MimeType, "channel_budget")
+			candidates = candidates[1:]
+		}
+	}
+	// deleteDetached removes a key whose upload finished or was abandoned after
+	// the generation deadline. LocalClient uses os.WriteFile and ignores ctx, so
+	// even a failed Upload may have left a partial object (achado 4): the
+	// removal always runs in its own bounded context detached from the expired
+	// parent, never blocking the finalize/send reserve.
+	deleteDetached := func(key string, index int, typ, mimeType string) {
+		go func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(cleanupParent), 3*time.Second)
+			defer cancel()
+			if err := uc.mediaStore.Delete(cleanupCtx, key); err != nil {
+				uc.logOutputSkipped(input, channelType, index, typ, mimeType, "cleanup_failed")
+			}
+		}()
+	}
+	// uploadBounded never lets a storage call that ignores ctx consume the
+	// audit/send reserve. The bool reports that the detached cleanup owns the
+	// key (upload completed or was abandoned at/after the generation deadline).
+	uploadBounded := func(c outputCandidate) (error, bool) {
+		done := make(chan error, 1)
+		go func() {
+			_, err := uc.mediaStore.Upload(ctx, c.key, c.data, c.input.MimeType)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if ctx.Err() != nil {
+				deleteDetached(c.key, c.index, c.input.Type, c.input.MimeType)
+				return ctx.Err(), true
+			}
+			return err, false
+		case <-ctx.Done():
+			go func() {
+				<-done
+				deleteDetached(c.key, c.index, c.input.Type, c.input.MimeType)
+			}()
+			return ctx.Err(), true
+		}
+	}
+	recheckFirst()
+	for i := 0; i < len(candidates); {
+		c := candidates[i]
+		if c.uploaded {
+			i++
+			continue
+		}
+		// Do not start new uploads once the generation deadline passed; a
+		// note added here changes BodyBytes and must revalidate the first
+		// remaining (possibly already uploaded and needing removal).
+		if ctx.Err() != nil {
+			notes = append(notes, outputNote(c.input.Filename, "falha ao salvar no armazenamento", channelName))
+			uc.logOutputSkipped(input, channelType, c.index, c.input.Type, c.input.MimeType, "upload_deadline")
+			candidates = append(candidates[:i], candidates[i+1:]...)
+			recheckFirst()
+			i = 0
+			continue
+		}
+		if err, cleanupScheduled := uploadBounded(c); err != nil {
+			notes = append(notes, outputNote(c.input.Filename, "falha ao salvar no armazenamento", channelName))
+			if cleanupScheduled || ctx.Err() != nil {
+				uc.logOutputSkipped(input, channelType, c.index, c.input.Type, c.input.MimeType, "upload_deadline")
+			} else {
+				uc.logOutputSkipped(input, channelType, c.index, c.input.Type, c.input.MimeType, "upload_failed")
+			}
+			if !cleanupScheduled {
+				discarded = append(discarded, deletion{
+					key: c.key, index: c.index,
+					typ: c.input.Type, mimeType: c.input.MimeType,
+				})
+			}
+			candidates = append(candidates[:i], candidates[i+1:]...)
+			recheckFirst()
+			i = 0
+			continue
+		}
+		candidates[i].uploaded = true
+		i++
+	}
+	if len(discarded) > 0 {
+		cleanupCtx, cancel := context.WithTimeout(cleanupParent, 3*time.Second)
+		defer cancel()
+		for _, d := range discarded {
+			if cleanupCtx.Err() != nil {
+				uc.logOutputSkipped(input, channelType, d.index, d.typ, d.mimeType, "cleanup_failed")
+				continue
+			}
+			done := make(chan error, 1)
+			go func(key string) { done <- uc.mediaStore.Delete(cleanupCtx, key) }(d.key)
+			select {
+			case err := <-done:
+				if err != nil {
+					uc.logOutputSkipped(input, channelType, d.index, d.typ, d.mimeType, "cleanup_failed")
+				}
+			case <-cleanupCtx.Done():
+				// Delete may ignore ctx (LocalClient); do not block finalize.
+				uc.logOutputSkipped(input, channelType, d.index, d.typ, d.mimeType, "cleanup_failed")
+			}
+		}
+	}
+	out := make([]*AttachmentInput, 0, len(candidates))
+	for _, c := range candidates {
+		out = append(out, c.input)
+	}
+	return out, notes
+}
+```
+
+- [ ] **Step 2: Compile and run the baseline check**
+
+Run: `go build ./...` e `go test ./internal/application/usecase/... -run 'TestGenerateAIResponseUseCase|TestGenerateAIResponseRejectsOutOfScope' -count=1`
+Expected: PASS.
+
+---
+
+## Phase 13: Nível 13 do grafo
+
+> **Execution:** non-blocking — level 13 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Tasks 19 and 17 are approved and committed.
+
+### Task 20: Ligar processamento de saída, escalonamento e auditoria no `Execute`
+
+**Depends on:** [19, 17]
+
+**Files:**
+- Modify: `internal/application/usecase/generate_ai_response.go` — processar saída somente fora de escalonamento; compor `output.Response` com notas; reserva de limpeza/finalize; registrar `ai_response_audit_failed` sanitizado; `saveAIResponse` com `promptData["output_attachments"]`.
+
+**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse -count=1` — Expected: PASS (testes de entrada/cancelamento/saída/segurança/budget/achado 4/lifecycle/URL assinada/auditoria + suíte existente).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 19 (`processOutputAttachments`), Task 17 (teste de auditoria), Task 7 (`appendResponseNotes`), Task 11 (`callCtx`/`callDeadline`/`reserve`).
+- Produces: `Execute` só chama `processOutputAttachments` quando `!output.ShouldEscalate`; resultado custom usa `cleanupParent` com deadline `callDeadline - 2*reserve/5`, auditoria prioritária em `callDeadline - reserve/5` (`defer cancel`), preservando o último quinto para envio; falha de `saveAIResponse` emite `ai_response_audit_failed` sanitizado para qualquer provider e a saída válida continua sendo devolvida; `promptData["output_attachments"]` (type, url durável, filename, mime_type, size_bytes; sem `Data`) só existe quando há anexos aceitos.
+
+- [ ] **Step 1: Wire output processing, audit references and finalize reserve**
+
+Em `internal/application/usecase/generate_ai_response.go`, adicionar aos imports:
+
+```go
+	"github.com/msgfy/linktor/pkg/logger"
+	"go.uber.org/zap"
+```
+
+Após o bloco `if output.Confidence < bot.Config.ConfidenceThreshold { ... }`, substituir os blocos de `AddAssistantMessage`, `saveAIResponse` e `publishResponseEvent` por:
+
+```go
+	// Escalated results are discarded by the NATS callback; do not store output
+	// media for them. Non-escalated results are stored and referenced by the
+	// outbound message (NATS) or returned with signed URLs (HTTP) and by audit.
+	custom := bot.Provider == entity.AIProviderCustom
+	if !output.ShouldEscalate {
+		cleanupParent := callCtx
+		if custom {
+			var cancelCleanup context.CancelFunc
+			cleanupParent, cancelCleanup = context.WithDeadline(callCtx, callDeadline.Add(-2*reserve/5))
+			defer cancelCleanup()
+		}
+		outputAttachments, outputNotes := uc.processOutputAttachments(
+			ctx, cleanupParent, input, channel, completion.Content, completion.Attachments, completion.AttachmentIssues,
+		)
+		output.Attachments = outputAttachments
+		output.Response = appendResponseNotes(completion.Content, outputNotes)
+	}
+	if custom {
+		var cancelFinalize context.CancelFunc
+		ctx, cancelFinalize = context.WithDeadline(callCtx, callDeadline.Add(-reserve/5))
+		defer cancelFinalize()
+	}
+	saveAudit := func() {
+		if err := uc.saveAIResponse(ctx, input, output, bot, messages); err != nil {
+			logger.Warn("ai_response_audit_failed",
+				zap.String("message_id", input.MessageID),
+				zap.String("conversation_id", input.ConversationID),
+				zap.String("channel_type", string(channel.Type)),
+				zap.String("reason", "audit_write_failed"))
+		}
+	}
+	if custom {
+		saveAudit()
+	}
+	_ = uc.contextService.AddAssistantMessage(ctx, input.ConversationID, output.Response, "")
+	if !custom {
+		saveAudit()
+	}
+	uc.publishResponseEvent(ctx, input, output, bot)
+```
+
+Em `saveAIResponse`, após `promptData["max_tokens"] = bot.Config.MaxTokens`, inserir:
+
+```go
+	if len(output.Attachments) > 0 {
+		refs := make([]map[string]interface{}, 0, len(output.Attachments))
+		for _, att := range output.Attachments {
+			refs = append(refs, map[string]interface{}{
+				"type": att.Type, "url": att.URL, "filename": att.Filename,
+				"mime_type": att.MimeType, "size_bytes": att.SizeBytes,
+			})
+		}
+		promptData["output_attachments"] = refs
+	}
+```
+
+- [ ] **Step 2: Run package tests**
+
+Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse -count=1`
+Expected: PASS.
+
+---
+
+## Phase 14: Nível 14 do grafo
+
+> **Execution:** non-blocking — level 14 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 20 is approved and committed.
+
+### Task 21: Implementar projeção HTTP com URLs assinadas (`http_output.go`)
+
+**Depends on:** [20]
+
+**Files:**
+- Create: `internal/application/usecase/http_output.go`
+
+**Verify:** `go build ./...` e `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputLifecycle -count=1` — Expected: PASS.
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 20 (`GenerateAIResponseOutput.Attachments` com URL durável), `mediaSigner.SignURL` (nil-safe).
+- Produces: `func (uc *GenerateAIResponseUseCase) HTTPOutput(result *GenerateAIResponseOutput) *GenerateAIResponseOutput` — cópia rasa com `Attachments` copiados e `URL = mediaSigner.SignURL(copy.URL)`; `nil`/sem anexos devolve o próprio resultado; nunca muta o resultado original.
+
+- [ ] **Step 1: Write minimal implementation**
+
+Criar `internal/application/usecase/http_output.go`:
+
+```go
+package usecase
+
+// HTTPOutput returns a copy of the generation result with signed media URLs
+// for the HTTP caller, leaving the stored/outbound result with durable URLs.
+func (uc *GenerateAIResponseUseCase) HTTPOutput(result *GenerateAIResponseOutput) *GenerateAIResponseOutput {
+	if result == nil || len(result.Attachments) == 0 {
+		return result
+	}
+	out := *result
+	out.Attachments = make([]*AttachmentInput, 0, len(result.Attachments))
+	for _, attachment := range result.Attachments {
+		copied := *attachment
+		copied.URL = uc.mediaSigner.SignURL(copied.URL)
+		out.Attachments = append(out.Attachments, &copied)
+	}
+	return &out
+}
+```
+
+- [ ] **Step 2: Compile and run the lifecycle check**
+
+Run: `go build ./...` e `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputLifecycle -count=1`
+Expected: PASS.
+
+---
+
+## Phase 15: Nível 15 do grafo
+
+> **Execution:** non-blocking — level 15 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Tasks 21 and 5 are approved and committed.
+
+### Task 22: Teste do contrato HTTP na rota real publicada (`POST /api/v1/ai/generate-response`)
+
+**Depends on:** [21, 5]
+
+**Files:**
+- Create: `internal/api/handlers/ai_generate_attachments_test.go`
+
+**Verify:** `go test ./internal/api/handlers/... -run TestAIHandler_GenerateResponse_ExposesAttachments -count=1` — Expected: FAIL at runtime (`GenerateResponse` ainda devolve URL durável sem `sig=`/`exp=`, pois não chama `HTTPOutput`). Red baseline; Task 24 fecha (achado 8 do monólito / achado 1 da V4: rota real `/api/v1/ai/generate-response`).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 21 (`HTTPOutput`), Task 20 (saída processada/auditada via `Execute`), Task 5 (tags JSON de `AttachmentInput`), `handlers.NewAIHandler`, `middleware.TenantIDKey`, `storage.NewMediaSigner`.
+- Produces: teste do envelope HTTP `data.attachments[]` com `type`, `url` assinada (`sig=`/`exp=`), `filename` fallback `image-1*`, `mime_type`, `size_bytes`, sem `data`; projeção `HTTPOutput` não muta o resultado durável; auditoria guarda URL durável sem assinatura; `content` vazio continua 400; rota real `/api/v1/ai/generate-response` registrada como em `cmd/server/main.go:1248,1545,1556`.
+
+- [ ] **Step 1: Write the test**
+
+Criar `internal/api/handlers/ai_generate_attachments_test.go`:
+
+```go
+package handlers_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/msgfy/linktor/internal/api/handlers"
+	"github.com/msgfy/linktor/internal/api/middleware"
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/application/usecase"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/internal/infrastructure/storage"
+	"github.com/msgfy/linktor/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type hgaResponseRepo struct {
+	repository.AIResponseRepository
+	mu   sync.Mutex
+	last *entity.AIResponse
+}
+
+func (r *hgaResponseRepo) Create(ctx context.Context, resp *entity.AIResponse) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.last = resp
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *hgaResponseRepo) lastResponse() *entity.AIResponse {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+type hgaBotRepo struct {
+	repository.BotRepository
+	bot *entity.Bot
+}
+
+func (r hgaBotRepo) FindByChannel(context.Context, string) (*entity.Bot, error) { return r.bot, nil }
+
+type hgaMessageRepo struct{ repository.MessageRepository }
+
+func (hgaMessageRepo) FindByID(context.Context, string) (*entity.Message, error) { return nil, nil }
+
+type hgaChannelRepo struct {
+	repository.ChannelRepository
+	ch *entity.Channel
+}
+
+func (r hgaChannelRepo) FindByID(context.Context, string) (*entity.Channel, error) { return r.ch, nil }
+
+type hgaConversationRepo struct {
+	repository.ConversationRepository
+	conv *entity.Conversation
+}
+
+func (r hgaConversationRepo) FindByID(context.Context, string) (*entity.Conversation, error) {
+	return r.conv, nil
+}
+
+type hgaContextRepo struct{ repository.ConversationContextRepository }
+
+func (hgaContextRepo) FindByConversation(context.Context, string) (*entity.ConversationContext, error) {
+	return &entity.ConversationContext{ID: "ctx-1", ConversationID: "conv-1"}, nil
+}
+
+func (hgaContextRepo) Update(context.Context, *entity.ConversationContext) error { return nil }
+
+type hgaStore struct {
+	data []byte
+	key  string
+}
+
+func (s *hgaStore) Upload(_ context.Context, key string, data []byte, _ string) (string, error) {
+	s.key = key
+	s.data = append([]byte(nil), data...)
+	return "https://api.test/api/v1/media/" + key, nil
+}
+func (s *hgaStore) Delete(context.Context, string) error { return nil }
+func (s *hgaStore) GetURL(_ context.Context, key string) (string, error) {
+	return "https://api.test/api/v1/media/" + key, nil
+}
+func (s *hgaStore) Open(context.Context, string) (io.ReadCloser, string, int64, error) {
+	return nil, "", 0, io.EOF
+}
+
+type hgaProvider struct{ service.AIProvider }
+
+func (hgaProvider) Name() entity.AIProviderType { return entity.AIProviderCustom }
+func (hgaProvider) IsAvailable() bool           { return true }
+func (hgaProvider) Complete(context.Context, *service.CompletionRequest) (*service.CompletionResponse, error) {
+	return &service.CompletionResponse{
+		Content: "veja", Model: "m",
+		Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Data: []byte("\x89PNG\r\n\x1a\npngdata"), SizeBytes: 14}},
+	}, nil
+}
+
+func TestAIHandler_GenerateResponse_ExposesAttachments(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.SetCustomProviderBuilder(func(*entity.Bot) service.AIProvider { return hgaProvider{} })
+	t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
+
+	ch := &entity.Channel{ID: "ch-1", TenantID: "tenant-1", Type: entity.ChannelTypeWebChat, ConnectionStatus: entity.ConnectionStatusConnected, Enabled: true}
+	conv := &entity.Conversation{ID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1"}
+	bot := &entity.Bot{
+		ID: "bot-1", TenantID: "tenant-1", Status: entity.BotStatusActive, Provider: entity.AIProviderCustom,
+		Model: "m", Channels: []string{"ch-1"},
+		Config: entity.BotConfig{CustomBaseURL: "https://ai.example/v1"},
+	}
+	store := &hgaStore{}
+	signer := storage.NewMediaSigner("secret", "https://api.test", time.Hour)
+	respRepo := &hgaResponseRepo{}
+	uc := usecase.NewGenerateAIResponseUseCase(
+		service.NewAIProviderFactory(), hgaBotRepo{bot: bot}, respRepo,
+		service.NewConversationContextService(hgaContextRepo{}, nil), nil, testutil.NewMockProducer(),
+		hgaChannelRepo{ch: ch}, hgaConversationRepo{conv: conv},
+	)
+	require.NoError(t, uc.SetMultimodalDeps(hgaMessageRepo{}, store, signer, egress.Policy{AllowLocal: true}, "https://api.test"))
+	const durable = "https://api.test/api/v1/media/attachments/tenant-1/ai/test.png"
+	original := &usecase.GenerateAIResponseOutput{Attachments: []*usecase.AttachmentInput{{URL: durable}}}
+	projection := uc.HTTPOutput(original)
+	require.Len(t, projection.Attachments, 1)
+	assert.Contains(t, projection.Attachments[0].URL, "sig=")
+	assert.Equal(t, durable, original.Attachments[0].URL, "HTTP projection must not mutate the durable result")
+	h := handlers.NewAIHandler(nil, nil, uc, nil, nil, nil, egress.Policy{})
+
+	router := gin.New()
+	api := router.Group("/api/v1")
+	// Test stand-in for the auth middleware: sets the tenant key the handler reads.
+	api.Use(func(c *gin.Context) { c.Set(middleware.TenantIDKey, "tenant-1") })
+	ai := api.Group("/ai")
+	// Real published route: cmd/server/main.go:1248,1545,1556.
+	ai.POST("/generate-response", h.GenerateResponse)
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+
+	post := func(body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/ai/generate-response", bytes.NewBufferString(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		return resp
+	}
+
+	resp := post(`{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":"analise","bot_id":"bot-1"}`)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var envelope struct {
+		Data struct {
+			Response    string `json:"response"`
+			Attachments []struct {
+				Type      string `json:"type"`
+				URL       string `json:"url"`
+				Filename  string `json:"filename"`
+				MimeType  string `json:"mime_type"`
+				SizeBytes int64  `json:"size_bytes"`
+				Data      string `json:"data"`
+			} `json:"attachments"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&envelope))
+	assert.Equal(t, "veja", envelope.Data.Response)
+	require.Len(t, envelope.Data.Attachments, 1)
+	att := envelope.Data.Attachments[0]
+	assert.Equal(t, "image", att.Type)
+	assert.Contains(t, att.URL, "sig=")
+	assert.Contains(t, att.URL, "exp=")
+	assert.Equal(t, "image/png", att.MimeType)
+	assert.Equal(t, int64(15), att.SizeBytes)
+	assert.True(t, strings.Contains(att.URL, "/api/v1/media/attachments/tenant-1/ai/"))
+	assert.True(t, strings.HasPrefix(att.Filename, "image-1"))
+	assert.Empty(t, att.Data)
+	// The stored result keeps the durable unsigned URL; only the HTTP copy is signed.
+	require.NotNil(t, respRepo.lastResponse(), "audit must record the stored output attachments")
+	refs, ok := respRepo.lastResponse().Prompt["output_attachments"].([]map[string]interface{})
+	require.True(t, ok)
+	require.Len(t, refs, 1)
+	assert.NotContains(t, refs[0]["url"], "sig=")
+	assert.Equal(t, "image-1.png", refs[0]["filename"])
+
+	empty := post(`{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":""}`)
+	defer empty.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, empty.StatusCode)
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/api/handlers/... -run TestAIHandler_GenerateResponse_ExposesAttachments -count=1`
+Expected: FAIL at runtime — `URL` durável não contém `sig=`/`exp=` (handler ainda não chama `HTTPOutput`).
+
+---
+
+## Phase 16: Nível 16 do grafo
+
+> **Execution:** non-blocking — level 16 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 22 is approved and committed.
+
+### Task 23: Teste do prazo HTTP com servidor real (achado 2)
+
+**Depends on:** [22]
+
+**Files:**
+- Create: `internal/api/handlers/ai_generate_deadline_test.go`
+
+**Verify:** `go test ./internal/api/handlers/... -run TestGenerateResponse_HTTPDeadlineLeavesWriteMargin -count=1` — Expected: FAIL [build failed] — `undefined: httpGenerateResponseTimeout`. Red baseline (compile-red em `handlers`; Task 24 fecha imediatamente).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 22 (mesmo pacote de teste; a verificação verde→vermelha da Task 22 precisa ser observada antes deste arquivo compile-red), Task 20 (`Execute` com slot/prazo), Task 2 (`SetMultimodalDeps`), `middleware.TenantIDKey`.
+- Produces: teste em `package handlers` (white-box) que fixa `httpGenerateResponseTimeout < 15s`, sobrescreve o cap para 150 ms, sobe `net.Listen` + `http.Server{WriteTimeout: 1s}` com a rota real `/api/v1/ai/generate-response` e provider que bloqueia até `ctx.Done()`; o cliente recebe 200 com o fallback `should_escalate:true` antes do `WriteTimeout`, e o provider observou deadline ≤ cap HTTP (o orçamento NATS de 45 s + 5 s não é alterado).
+
+- [ ] **Step 1: Write the test**
+
+Criar `internal/api/handlers/ai_generate_deadline_test.go`:
+
+```go
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/msgfy/linktor/internal/api/middleware"
+	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/application/usecase"
+	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
+	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type dlResponseRepo struct{ repository.AIResponseRepository }
+
+func (dlResponseRepo) Create(context.Context, *entity.AIResponse) error { return nil }
+
+type dlBotRepo struct {
+	repository.BotRepository
+	bot *entity.Bot
+}
+
+func (r dlBotRepo) FindByChannel(context.Context, string) (*entity.Bot, error) { return r.bot, nil }
+
+type dlMessageRepo struct{ repository.MessageRepository }
+
+func (dlMessageRepo) FindByID(context.Context, string) (*entity.Message, error) { return nil, nil }
+
+type dlChannelRepo struct {
+	repository.ChannelRepository
+	ch *entity.Channel
+}
+
+func (r dlChannelRepo) FindByID(context.Context, string) (*entity.Channel, error) { return r.ch, nil }
+
+type dlConversationRepo struct {
+	repository.ConversationRepository
+	conv *entity.Conversation
+}
+
+func (r dlConversationRepo) FindByID(context.Context, string) (*entity.Conversation, error) {
+	return r.conv, nil
+}
+
+type dlContextRepo struct{ repository.ConversationContextRepository }
+
+func (dlContextRepo) FindByConversation(context.Context, string) (*entity.ConversationContext, error) {
+	return &entity.ConversationContext{ID: "ctx-1", ConversationID: "conv-1"}, nil
+}
+
+func (dlContextRepo) Update(context.Context, *entity.ConversationContext) error { return nil }
+
+type dlProvider struct {
+	service.AIProvider
+	deadlineCh chan time.Duration
+}
+
+func (dlProvider) Name() entity.AIProviderType { return entity.AIProviderCustom }
+func (dlProvider) IsAvailable() bool           { return true }
+func (p *dlProvider) Complete(ctx context.Context, _ *service.CompletionRequest) (*service.CompletionResponse, error) {
+	if deadline, ok := ctx.Deadline(); ok && p.deadlineCh != nil {
+		select {
+		case p.deadlineCh <- time.Until(deadline):
+		default:
+		}
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestGenerateResponse_HTTPDeadlineLeavesWriteMargin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	// cmd/server's WriteTimeout is 15s (router/server wiring is V7); the HTTP
+	// generation cap must stay below it, leaving margin to write the response.
+	require.Less(t, httpGenerateResponseTimeout, 15*time.Second)
+	oldTimeout := httpGenerateResponseTimeout
+	httpGenerateResponseTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { httpGenerateResponseTimeout = oldTimeout })
+
+	provider := &dlProvider{deadlineCh: make(chan time.Duration, 1)}
+	service.SetCustomProviderBuilder(func(*entity.Bot) service.AIProvider { return provider })
+	t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
+	ch := &entity.Channel{ID: "ch-1", TenantID: "tenant-1", Type: entity.ChannelTypeWebChat, ConnectionStatus: entity.ConnectionStatusConnected, Enabled: true}
+	conv := &entity.Conversation{ID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1"}
+	bot := &entity.Bot{
+		ID: "bot-1", TenantID: "tenant-1", Status: entity.BotStatusActive, Provider: entity.AIProviderCustom,
+		Model: "m", Channels: []string{"ch-1"},
+		Config: entity.BotConfig{CustomBaseURL: "https://ai.example/v1"},
+	}
+	uc := usecase.NewGenerateAIResponseUseCase(
+		service.NewAIProviderFactory(), dlBotRepo{bot: bot}, dlResponseRepo{},
+		service.NewConversationContextService(dlContextRepo{}, nil), nil, testutil.NewMockProducer(),
+		dlChannelRepo{ch: ch}, dlConversationRepo{conv: conv},
+	)
+	require.NoError(t, uc.SetMultimodalDeps(dlMessageRepo{}, nil, nil, egress.Policy{AllowLocal: true}, "https://api.test"))
+	h := NewAIHandler(nil, nil, uc, nil, nil, nil, egress.Policy{})
+
+	router := gin.New()
+	api := router.Group("/api/v1")
+	api.Use(func(c *gin.Context) { c.Set(middleware.TenantIDKey, "tenant-1") })
+	api.POST("/ai/generate-response", h.GenerateResponse)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &http.Server{Handler: router, WriteTimeout: time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/api/v1/ai/generate-response",
+		bytes.NewBufferString(`{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":"analise"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 3 * time.Second}
+	start := time.Now()
+	resp, err := client.Do(req)
+	require.NoError(t, err, "server WriteTimeout must not cut the response")
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var envelope struct {
+		Data struct {
+			Response       string `json:"response"`
+			ShouldEscalate bool   `json:"should_escalate"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&envelope))
+	assert.True(t, envelope.Data.ShouldEscalate)
+	assert.Less(t, time.Since(start), time.Second)
+
+	select {
+	case remaining := <-provider.deadlineCh:
+		assert.LessOrEqual(t, remaining, httpGenerateResponseTimeout, "handler deadline must cap the generation below the server WriteTimeout")
+	case <-time.After(time.Second):
+		t.Fatal("provider was never called")
+	}
+}
+```
+
+- [ ] **Step 2: Run the test and record the failing baseline**
+
+Run: `go test ./internal/api/handlers/... -run TestGenerateResponse_HTTPDeadlineLeavesWriteMargin -count=1`
+Expected: FAIL [build failed] — `undefined: httpGenerateResponseTimeout`.
+
+---
+
+## Phase 17: Nível 17 do grafo
+
+> **Execution:** non-blocking — level 17 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as Task 23 is approved and committed.
+
+### Task 24: Aplicar prazo HTTP e projetar `HTTPOutput` no handler (`ai.go`)
+
+**Depends on:** [23]
+
+**Files:**
+- Modify: `internal/api/handlers/ai.go` — `httpGenerateResponseTimeout` + `context.WithTimeout` em `GenerateResponse` (achado 2) e `RespondSuccess(c, h.generateResponseUC.HTTPOutput(response))` (T35).
+
+**Verify:** `go test ./internal/application/usecase/... ./internal/api/handlers/... -count=1` — Expected: PASS (suíte dos dois pacotes, inclusive contrato HTTP na rota real e prazo HTTP com servidor real).
+
+**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+
+**Interfaces:**
+- Consumes: Task 22 (teste de contrato HTTP), Task 23 (teste de prazo HTTP), Task 21 (`HTTPOutput`), Task 5 (tags JSON).
+- Produces: `var httpGenerateResponseTimeout = 12 * time.Second`; `GenerateResponse` executa o use case sob `context.WithTimeout(c.Request.Context(), httpGenerateResponseTimeout)` e devolve `HTTPOutput(response)` no `RespondSuccess`, sem alterar request (`content` não vazio continua obrigatório) nem o resultado usado para entrega/auditoria.
+
+- [ ] **Step 1: Apply the HTTP deadline and the signed projection**
+
+Em `internal/api/handlers/ai.go`, após a declaração de `customValidationTimeout` (linha `var customValidationTimeout = 12 * time.Second`), adicionar:
+
+```go
+// httpGenerateResponseTimeout caps one HTTP generation below the server's 15s
+// WriteTimeout (cmd/server), leaving margin to serialize the response. The NATS
+// callback keeps its own total budget and is not reduced by this cap.
+var httpGenerateResponseTimeout = 12 * time.Second
+```
+
+Em `(*AIHandler).GenerateResponse`, substituir o final:
+
+```go
+	response, err := h.generateResponseUC.Execute(c.Request.Context(), input)
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+
+	RespondSuccess(c, response)
+```
+
+por:
+
+```go
+	ctx, cancel := context.WithTimeout(c.Request.Context(), httpGenerateResponseTimeout)
+	defer cancel()
+	response, err := h.generateResponseUC.Execute(ctx, input)
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+
+	RespondSuccess(c, h.generateResponseUC.HTTPOutput(response))
+```
+
+- [ ] **Step 2: Run package tests**
+
+Run: `go test ./internal/application/usecase/... ./internal/api/handlers/... -count=1`
+Expected: PASS.
+
+---
+
+## Checkpoint de verificação global (controller)
+
+- **Antes de cada commit de task:** atualizar o code graph index (`code-review-graph update`; se o tool reportar grafo construído em outro branch, `code-review-graph build`), conforme `AGENTS.md`. Commits somente com o arquivo listado em `Files:` da task.
+- Após a Task 24 aprovada e commitada, no SHA final da branch `feat/ai-multimodal-v4-use-case`:
+
+1. `go build ./...` — Expected: exit 0.
+2. Pacotes-alvo da V4 (sem cache):
+
+```powershell
+go test ./internal/application/usecase/... ./internal/api/handlers/... -count=1
+```
+
+   Expected: PASS (inclui `TestGenerateAIResponse_*`, `TestMultimodalAPI_SetterAndOutputField`, `TestAttachmentInput_JSONTags`, `TestAIHandler_GenerateResponse_ExposesAttachments`, `TestGenerateResponse_HTTPDeadlineLeavesWriteMargin` e a suíte existente).
+3. Gate global explícito do baseline Windows (reutilizado dos planos V1/V2/V3), no mesmo SHA final:
+
+```powershell
+go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...
+```
+
+   Expected: verde. O `-skip` cobre somente os três testes determinísticos pré-existentes do baseline Windows (`TestAdapterTestSuite/TestDescarteSaiNoLog` em `internal/adapters/whatsapp/adapter_test.go:804-844`, `TestInferMimeType/.aac_extension` em `internal/adapters/whatsapp_official/media_test.go:131`, `TestLocalClient_Upload_InvalidDirectory` em `internal/infrastructure/storage/storage_test.go:117-123`). Se `internal/adapters/webchat` falhar em `TestHandleClientMessage_SameSessionKeepsOneConversation` sob carga (flake conhecido do baseline), repetir a suíte global filtrada no **mesmo SHA** e registrar ambos os resultados; não incluir esse flake no `-skip`. Se persistir no rerun, tratar como regressão.
+4. A suíte global **sem filtro** permanece gate do CI Linux no PR F0→`main`; não exigir execução sem filtro no Windows.
+5. Evidência a registrar no relatório do controller: SHA final, saída de `go build ./...`, `go test ./internal/application/usecase/... ./internal/api/handlers/... -count=1`, suíte global filtrada e `git status --porcelain` limpo (exceto docs permitidos).
+
+## Critérios de aceite da spec V4 (verificação)
+
+- [ ] Entrada: anexo vinculado e no escopo chega ao provider assinado; fora do escopo/outra conversa degrada com nota/log distintos; não-custom loga `ai_attachment_not_forwarded_non_custom` e segue texto-only; `MessageID` propagado (Tasks 6–8).
+- [ ] Saída: escalado não grava objetos nem `output_attachments`; aceito grava exatamente os objetos válidos sob `attachments/<tenantID>/ai/<uuid><ext>`, referenciados na auditoria (`promptData["output_attachments"]`, sem `Data`) e no output; rejeições individuais com log e nota visível (Tasks 12–20).
+- [ ] Achado 4: objeto descartado tardiamente é removido **inclusive quando `Upload` retorna erro**, sem bloquear a finalização; teste de escrita parcial + erro após o prazo e antes do prazo (Tasks 14 e 19).
+- [ ] Slot: segunda execução custom espera/cancela respeitando `ctx`; erro/liberação não vazam slot; geração ≤ 45 s + reserva `min(5 s, restante/2)`; `callCtx` ativo até o prazo total (Tasks 9–11).
+- [ ] HTTP: `data.attachments[]` com URL assinada (`sig`/`exp`), filename fallback `image-1*`, `mime_type`, `size_bytes`, sem `data`; request com `content` vazio continua 400; rota real `/api/v1/ai/generate-response` (Task 22); prazo HTTP preserva margem de escrita com servidor real sem reduzir o orçamento NATS (Task 23–24; achado 2).
+- [ ] `go test ./internal/application/usecase/... ./internal/api/handlers/...` verdes (Checkpoint).
