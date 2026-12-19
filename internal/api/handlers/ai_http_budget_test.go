@@ -110,6 +110,33 @@ func TestWithAIGenerateWriteBudget_BoundsPostBindDrainToPreMarginWindow(t *testi
 	}
 }
 
+func TestWithAIGenerateWriteBudget_ExpectContinueUsesFirstValue(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	})
+	srv := httptest.NewUnstartedServer(WithAIGenerateWriteBudget(next))
+	srv.Config.WriteTimeout = time.Second
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	// net/http ignores the second Expect value and drains the withheld body.
+	start := time.Now()
+	_, err = io.WriteString(conn, "POST /api/v1/ai/generate-response HTTP/1.1\r\nHost: test\r\nExpect: \r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(start.Add(2*time.Second)))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "unauthorized\n", string(body))
+	assert.Less(t, time.Since(start), time.Second)
+}
+
 func TestWithAIGenerateWriteBudget_RejectsExpectContinueImmediately(t *testing.T) {
 	for _, sendContinue := range []bool{false, true} {
 		t.Run(fmt.Sprintf("continue=%t", sendContinue), func(t *testing.T) {

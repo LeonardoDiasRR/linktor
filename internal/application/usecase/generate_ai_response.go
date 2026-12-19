@@ -289,12 +289,17 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	}
 	var auditID string
 	var auditErr error
+	auditAttempted := false
 	saveAudit := func() {
 		// FindByMessage filters only by message ID, even for text-only prompts.
 		if prepared.messageLinkRejected {
 			return
 		}
-		auditID, auditErr = uc.saveAIResponse(ctx, input, output, bot, messages)
+		auditErr = ctx.Err()
+		if auditErr == nil {
+			auditAttempted = true
+			auditID, auditErr = uc.saveAIResponse(ctx, input, output, bot, messages)
+		}
 		if auditErr != nil {
 			logger.Warn("ai_response_audit_failed",
 				append(logMessageIDField(input.MessageID),
@@ -310,7 +315,7 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	if !custom {
 		saveAudit()
 	}
-	if len(uploadedOutput) > 0 && callerCtx.Err() != nil && uc.outputUnreferenced(callCtx, auditID, auditErr) {
+	if len(uploadedOutput) > 0 && callerCtx.Err() != nil && uc.outputUnreferenced(callCtx, auditID, auditErr, auditAttempted) {
 		for _, c := range uploadedOutput {
 			uc.deleteOutputDetached(callCtx, &outputInput, string(channel.Type), c.index, c.input.Type, c.input.MimeType, c.key)
 		}
@@ -370,20 +375,18 @@ func (uc *GenerateAIResponseUseCase) calculateConfidence(completion *service.Com
 
 // With uploaded output, a skipped audit has no references and a successful
 // insert references every upload. A lost acknowledgement requires a readback.
-func (uc *GenerateAIResponseUseCase) outputUnreferenced(parent context.Context, auditID string, writeErr error) bool {
-	if auditID == "" {
+func (uc *GenerateAIResponseUseCase) outputUnreferenced(parent context.Context, auditID string, writeErr error, attempted bool) bool {
+	if !attempted {
 		return true
 	}
-	if writeErr == nil {
+	if auditID == "" || writeErr == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+	ctx, cancel := cleanupDeadlineContext(parent, 3*time.Second)
 	defer cancel()
 	saved, err := uc.aiResponseRepo.FindByID(ctx, auditID)
-	if err != nil {
-		return errors.IsNotFound(err)
-	}
-	return saved == nil || saved.Prompt["output_attachments"] == nil
+	// An empty read can precede a late commit of the canceled INSERT.
+	return err == nil && saved != nil && saved.Prompt["output_attachments"] == nil
 }
 
 // Return the attempted ID even if the database acknowledgement was lost.

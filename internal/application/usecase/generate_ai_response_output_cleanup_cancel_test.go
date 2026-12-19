@@ -20,16 +20,13 @@ func TestGenerateAIResponse_OutputCleanupUncertainAudit(t *testing.T) {
 	}{
 		{"committed", nil, false},
 		{"no_references", nil, true},
-		{"not_found", apperrors.NotFound("AI response"), true},
+		{"not_found", apperrors.NotFound("AI response"), false},
+		{"nil_row", nil, false},
 		{"lookup_failed", context.DeadlineExceeded, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			png := []byte("\x89PNG\r\n\x1a\npngdata")
 			store := newMMStore()
-			p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
-				{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))},
-			}}}
-			uc, audit := mmSetup(t, "webchat", mmLinkedRepo(), p, store, nil)
+			uc, audit := mmSetup(t, "webchat", mmLinkedRepo(), cleanupOutputProvider(), store, nil)
 			in := mmInput()
 			in.Bot = mmBot(entity.AIProviderCustom)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -46,7 +43,7 @@ func TestGenerateAIResponse_OutputCleanupUncertainAudit(t *testing.T) {
 				_, bounded := ctx.Deadline()
 				require.True(t, bounded)
 				checkedID = id
-				if tc.lookupErr != nil {
+				if tc.lookupErr != nil || tc.name == "nil_row" {
 					return nil, tc.lookupErr
 				}
 				if tc.remove {
@@ -69,6 +66,47 @@ func TestGenerateAIResponse_OutputCleanupUncertainAudit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func cleanupOutputProvider() *mmProvider {
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	return &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+		{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))},
+	}}}
+}
+
+func TestGenerateAIResponse_OutputCleanupLateCommitAfterNotFound(t *testing.T) {
+	store := newMMStore()
+	uc, audit := mmSetup(t, "webchat", mmLinkedRepo(), cleanupOutputProvider(), store, nil)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var pending *entity.AIResponse
+	audit.create = func(resp *entity.AIResponse) error {
+		pending = resp
+		cancel()
+		return context.Canceled
+	}
+	var checkedID string
+	audit.find = func(ctx context.Context, id string) (*entity.AIResponse, error) {
+		require.NoError(t, ctx.Err())
+		_, bounded := ctx.Deadline()
+		require.True(t, bounded)
+		checkedID = id
+		return nil, apperrors.NotFound("AI response")
+	}
+	out, err := uc.Execute(ctx, in)
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	require.NotEmpty(t, checkedID)
+	require.Equal(t, pending.ID, checkedID)
+	// The INSERT becomes visible only after the other session's empty SELECT.
+	audit.last = pending
+	require.Contains(t, audit.last.Prompt, "output_attachments")
+	require.Len(t, out.Attachments, 1)
+	assert.Len(t, store.snap().objects, 1)
+	assert.Empty(t, store.snap().deleteAttempts)
 }
 
 // Caller cancellation after the first output upload succeeded but before the

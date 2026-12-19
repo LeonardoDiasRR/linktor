@@ -3,9 +3,8 @@ package handlers
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
-
-	"golang.org/x/net/http/httpguts"
 )
 
 // httpGenerateResponseTimeout caps one HTTP generation when the server has no
@@ -79,6 +78,7 @@ func WithAIGenerateWriteBudget(next http.Handler) http.Handler {
 		// ReadTimeout (min of both deadlines applies).
 		stopRead := armAIReadCutoff(w, deadline)
 		defer stopRead()
+		expectContinue := requestExpectsContinue(r)
 		next.ServeHTTP(w, r.WithContext(ctx))
 		// net/http drains unread request bytes in chunkWriter.writeHeader
 		// before writing the response, after the handler and its deferred
@@ -86,11 +86,25 @@ func WithAIGenerateWriteBudget(next http.Handler) http.Handler {
 		// still armed so that pre-response drain cannot consume the write
 		// margin. For Expect or a closing connection net/http can send the
 		// final reply first; Close here could wait for a body that never comes.
-		if r.ProtoMajor == 1 && r.Body != nil && !r.Close &&
-			!httpguts.HeaderValuesContainsToken(r.Header.Values("Expect"), "100-continue") {
+		if r.ProtoMajor == 1 && r.Body != nil && !r.Close && !expectContinue {
 			_ = r.Body.Close()
 		}
 	})
+}
+
+// Match net/http's expectContinueReader setup, including first-value token boundaries.
+func requestExpectsContinue(r *http.Request) bool {
+	if !r.ProtoAtLeast(1, 1) || r.ContentLength == 0 {
+		return false
+	}
+	for token := range strings.FieldsFuncSeq(r.Header.Get("Expect"), func(c rune) bool {
+		return c == ' ' || c == ',' || c == '\t'
+	}) {
+		if strings.EqualFold(token, "100-continue") {
+			return true
+		}
+	}
+	return false
 }
 
 // aiHTTPDeadlineExpired reports whether the HTTP budget is exhausted; it also
