@@ -183,6 +183,12 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to build context messages")
 	}
 
+	prepared, err := uc.prepareInputMessages(ctx, input, conversation, channel, bot, messages)
+	if err != nil {
+		return nil, err
+	}
+	messages = prepared.auditMessages
+
 	// Prepare completion request
 	maxTokens := bot.Config.MaxTokens
 	if maxTokens == 0 {
@@ -195,11 +201,12 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	}
 
 	completionReq := &service.CompletionRequest{
-		Messages:       messages,
+		Messages:       prepared.requestMessages,
 		Model:          bot.Model,
 		MaxTokens:      maxTokens,
 		Temperature:    temperature,
 		ConversationID: input.ConversationID,
+		MessageID:      input.MessageID,
 	}
 
 	// Generate completion
