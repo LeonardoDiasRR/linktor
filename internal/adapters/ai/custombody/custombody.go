@@ -32,13 +32,20 @@ const maxCustomScanDepth = 128
 // an in-band error from the final decode. Field names are keys, never values.
 // Requires one complete JSON value. Keys use encoding/json Unicode folding.
 func ScanJSON(respBody []byte, apiKey string) error {
-	return scanJSON(respBody, apiKey, true)
+	return scanJSON(respBody, apiKey, true, 0, false)
 }
 
 // ScanLegacyJSON preserves literal duplicate-key checks for authenticated
 // custom Chat Completions and Embeddings.
 func ScanLegacyJSON(respBody []byte, apiKey string) error {
-	return scanJSON(respBody, apiKey, false)
+	return scanJSON(respBody, apiKey, false, 0, false)
+}
+
+// ScanCompletionJSON is the custom completion scanner: it keeps the duplicate
+// key/credential checks and caps the token count so a body near the wire limit
+// cannot amplify into millions of tiny tokens/parts.
+func ScanCompletionJSON(respBody []byte, apiKey string, strict bool) error {
+	return scanJSON(respBody, apiKey, strict, 32768, true)
 }
 
 // foldJSONKey picks the smallest rune in each fold cycle, as encoding/json does.
@@ -54,7 +61,7 @@ func foldJSONKey(key string) string {
 	}, key)
 }
 
-func scanJSON(respBody []byte, apiKey string, strict bool) error {
+func scanJSON(respBody []byte, apiKey string, strict bool, maxTokens int, conditionalDup bool) error {
 	type frame struct {
 		object    bool
 		keys      map[string]bool
@@ -65,7 +72,7 @@ func scanJSON(respBody []byte, apiKey string, strict bool) error {
 	dec := json.NewDecoder(bytes.NewReader(respBody))
 	// Keep out-of-range numeric literals from failing the token scan.
 	dec.UseNumber()
-	for {
+	for count := 0; ; count++ {
 		tok, err := dec.Token()
 		if err == io.EOF {
 			if strict && (!seenRoot || len(stack) != 0) {
@@ -74,6 +81,10 @@ func scanJSON(respBody []byte, apiKey string, strict bool) error {
 			return nil
 		}
 		if err != nil {
+			return ErrInvalidResponse
+		}
+		// Checked after EOF so a body with exactly maxTokens tokens is accepted.
+		if maxTokens > 0 && count >= maxTokens {
 			return ErrInvalidResponse
 		}
 		if strict && len(stack) == 0 {
@@ -115,7 +126,7 @@ func scanJSON(respBody []byte, apiKey string, strict bool) error {
 				if strict {
 					key = foldJSONKey(key)
 				}
-				if stack[len(stack)-1].keys[key] {
+				if (!conditionalDup || strict || apiKey != "") && stack[len(stack)-1].keys[key] {
 					return ErrInvalidResponse
 				}
 				stack[len(stack)-1].keys[key] = true
