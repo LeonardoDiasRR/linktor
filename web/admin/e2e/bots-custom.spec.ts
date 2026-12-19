@@ -121,6 +121,10 @@ async function mockBotDetail(page: Page, bot: Bot, caps: DetailCaptures) {
   await page.route('**/api/v1/bots**', (route) =>
     fulfillJson(route, { success: true, data: { data: [], total: 0, page: 1, per_page: 20, total_pages: 0 } }),
   )
+  // Silent discovery for custom bots (GET /models, no inference probe).
+  await page.route('**/api/v1/ai/custom-models', (route) =>
+    fulfillJson(route, { success: true, data: { models: [] } }),
+  )
   await page.route('**/api/v1/bots/bot-1', async (route) => {
     if (route.request().method() === 'PUT') {
       caps.botPuts.push(JSON.parse(route.request().postData() ?? '{}'))
@@ -361,7 +365,13 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_style: 'responses', custom_api_key_revision: 0 }])
+      await expect.poll(() => caps.botPuts).toEqual([{
+        custom_base_url: 'https://api.exemplo.com/v1',
+        custom_api_style: 'responses',
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: '',
+        custom_api_key_revision: 0,
+      }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -410,6 +420,136 @@ test.describe('Bots — custom provider', () => {
       await expect(page.getByText(/Bot saved without an API style/)).toHaveCount(0)
     })
 
+    test('opening a custom bot discovers models without running the inference probe', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const probes: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await page.route('**/api/v1/ai/custom-models', async (route) => {
+        discovery.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        await fulfillJson(route, {
+          success: true,
+          data: { models: [{ id: 'modelo-1' }, { id: 'modelo-2' }] },
+        })
+      })
+      await page.route('**/api/v1/ai/providers/*/validate', async (route) => {
+        probes.push(JSON.parse(route.request().postData() ?? '{}') as Body)
+        await fulfillJson(
+          route,
+          { success: false, error: { code: '502', message: 'custom endpoint returned an unexpected response' } },
+          502,
+        )
+      })
+      await openBotDetail(page)
+
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery).toEqual([{ base_url: 'https://api.exemplo.com/v1', bot_id: 'bot-1' }])
+      expect(probes).toHaveLength(0)
+      // Discovery still populates the model list even if a probe would fail.
+      await page.getByRole('button', { name: 'modelo-1' }).click()
+      await expect(page.getByRole('option', { name: 'modelo-2', exact: true })).toBeVisible()
+    })
+
+    test('redaction marker is not a probe credential and cannot unlock save for a new destination', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const savedBaseUrl = 'https://api.exemplo.com/v1'
+      await mockBotDetail(page, customBot(savedBaseUrl), caps)
+      await mockValidate(page, discovery, undefined, savedBaseUrl)
+      await openBotDetail(page)
+
+      await detailUrlInput(page).fill('https://novo.exemplo.com/v2')
+      await detailTokenInput(page).fill('__redacted__')
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await validateButton(page).click()
+      await expect(page.getByText('Token not accepted by the provider').first()).toBeVisible()
+      await expect.poll(() => discovery.length).toBe(1)
+      // Treated like the backend PUT: keep the stored token, so no literal
+      // marker is sent and the stored token cannot validate the new host (400).
+      expect(discovery[0]).toEqual({
+        base_url: 'https://novo.exemplo.com/v2',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
+      await expect(saveChangesButton(page)).toBeDisabled()
+      expect(caps.botPuts).toHaveLength(0)
+
+      // Back on the stored destination the marker validates the stored token
+      // and the save echoes the revision instead of sending the marker.
+      await detailUrlInput(page).fill(savedBaseUrl)
+      await validateButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({
+        base_url: savedBaseUrl,
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{
+        custom_base_url: savedBaseUrl,
+        custom_api_style: 'chat_completions',
+        original_custom_base_url: savedBaseUrl,
+        original_custom_api_style: '',
+        custom_api_key_revision: 0,
+      }])
+      expect(caps.botPuts[0]).not.toHaveProperty('custom_api_key')
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('save carries the probed endpoint snapshots and a concurrent change returns 409', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const initial = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
+      let concurrentChanged = false
+      await page.route('**/api/v1/bots/bot-1', async (route) => {
+        if (route.request().method() !== 'PUT') {
+          await route.fallback()
+          return
+        }
+        const body = JSON.parse(route.request().postData() ?? '{}') as Body
+        caps.botPuts.push(body)
+        const storedUrl = concurrentChanged ? 'https://outro.exemplo.com/v1' : (initial.config.custom_base_url ?? '')
+        const storedStyle = concurrentChanged ? 'chat_completions' : (initial.config.custom_api_style ?? '')
+        if (body.original_custom_base_url !== storedUrl || body.original_custom_api_style !== storedStyle) {
+          await fulfillJson(route, {
+            success: false,
+            error: { code: '409', message: 'bot or custom endpoint changed; reload before saving' },
+          }, 409)
+          return
+        }
+        await fulfillJson(route, { success: true, data: initial })
+      })
+      await openBotDetail(page)
+
+      await page.getByText('Responses', { exact: true }).click()
+      await detailTokenInput(page).fill('nk-token-9')
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await validateButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://api.exemplo.com/v1',
+        api_key: 'nk-token-9',
+        bot_id: 'bot-1',
+        api_style: 'responses',
+      })
+      await expect(saveChangesButton(page)).toBeEnabled()
+
+      concurrentChanged = true
+      await saveChangesButton(page).click()
+      await expect(page.getByText('bot or custom endpoint changed; reload before saving').first()).toBeVisible()
+      expect(caps.botPuts).toEqual([{
+        custom_base_url: 'https://api.exemplo.com/v1',
+        custom_api_style: 'responses',
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: '',
+        custom_api_key: 'nk-token-9',
+      }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
     test('reconverts an existing custom bot after switching provider away and back, requiring validation', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
@@ -423,9 +563,10 @@ test.describe('Bots — custom provider', () => {
       await page.getByRole('combobox').filter({ hasText: 'OpenAI' }).click()
       await page.getByRole('option', { name: 'Custom', exact: true }).click()
 
-      // No automatic validation request when returning to custom (only the
-      // initial custom load and the switch to OpenAI's auto-load ran).
-      await expect.poll(() => all.length).toBe(2)
+      // No automatic validation request when returning to custom: the custom
+      // page open uses discovery-only /ai/custom-models, and only the switch
+      // to OpenAI's auto-load hit /validate.
+      await expect.poll(() => all.length).toBe(1)
       await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
       await expect(saveChangesButton(page)).toBeDisabled()
 
@@ -439,7 +580,13 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
+      await expect.poll(() => caps.botPuts).toEqual([{
+        custom_base_url: 'https://api.exemplo.com/v1',
+        custom_api_style: 'responses',
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: 'responses',
+        custom_api_key_revision: 0,
+      }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -491,7 +638,13 @@ test.describe('Bots — custom provider', () => {
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
+      await expect.poll(() => caps.botPuts).toEqual([{
+        custom_base_url: 'https://api.exemplo.com/v1',
+        custom_api_style: 'chat_completions',
+        original_custom_base_url: 'https://api.exemplo.com/v1/',
+        original_custom_api_style: '',
+        custom_api_key_revision: 0,
+      }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -513,7 +666,13 @@ test.describe('Bots — custom provider', () => {
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
       await expect(caps.botPuts).toEqual([
-        { custom_base_url: 'https://novo.exemplo.com/v2', custom_api_key: 'nk-token-2' },
+        {
+          custom_base_url: 'https://novo.exemplo.com/v2',
+          custom_api_style: 'chat_completions',
+          original_custom_base_url: 'https://api.exemplo.com/v1',
+          original_custom_api_style: '',
+          custom_api_key: 'nk-token-2',
+        },
       ])
     })
 
@@ -568,8 +727,10 @@ test.describe('Bots — custom provider', () => {
           provider: 'custom',
           model: 'modelo-1',
           custom_base_url: 'https://api.exemplo.com/v1',
-          custom_api_key: 'nk-token-3',
           custom_api_style: 'chat_completions',
+          original_custom_base_url: '',
+          original_custom_api_style: '',
+          custom_api_key: 'nk-token-3',
         },
       ])
     })
@@ -602,8 +763,10 @@ test.describe('Bots — custom provider', () => {
           provider: 'custom',
           model: 'modelo-1',
           custom_base_url: 'https://api.exemplo.com/v1',
-          custom_api_key: 'nk-token-6',
           custom_api_style: 'responses',
+          original_custom_base_url: '',
+          original_custom_api_style: 'responses',
+          custom_api_key: 'nk-token-6',
         },
       ])
     })
@@ -627,7 +790,13 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_style: 'responses', custom_api_key_revision: 0 }])
+      await expect.poll(() => caps.botPuts).toEqual([{
+        custom_base_url: 'https://api.exemplo.com/v1',
+        custom_api_style: 'responses',
+        original_custom_base_url: 'https://api.exemplo.com/v1',
+        original_custom_api_style: '',
+        custom_api_key_revision: 0,
+      }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -779,7 +948,13 @@ test.describe('Bots — custom provider', () => {
       bot.config.custom_api_key_revision = 4 // Another session replaces the token after validation.
       await saveChangesButton(page).click()
       await expect(page.getByText('bot or custom endpoint changed; reload before saving').first()).toBeVisible()
-      const stale = { custom_api_style: 'responses', custom_api_key_revision: 3 }
+      const stale = {
+        custom_base_url: baseUrl,
+        custom_api_style: 'responses',
+        original_custom_base_url: baseUrl,
+        original_custom_api_style: 'chat_completions',
+        custom_api_key_revision: 3,
+      }
       expect(caps.botPuts).toEqual([stale])
       expect(caps.configPuts).toHaveLength(0)
 
@@ -909,8 +1084,10 @@ test.describe('Bots — custom provider', () => {
       expect(caps.botPuts).toEqual([
         {
           custom_base_url: 'https://novo.exemplo.com/v2',
-          custom_api_key: 'nk-token-4',
           custom_api_style: 'responses',
+          original_custom_base_url: 'https://api.exemplo.com/v1',
+          original_custom_api_style: '',
+          custom_api_key: 'nk-token-4',
         },
       ])
       expect(caps.configPuts).toEqual([{ max_tokens: 2048 }])
@@ -919,7 +1096,13 @@ test.describe('Bots — custom provider', () => {
       await expect.poll(() => caps.configPuts.length).toBe(2)
       await expect(saveChangesButton(page)).toBeDisabled()
       expect(caps.botPuts).toHaveLength(2)
-      expect(caps.botPuts[1]).toEqual({ custom_api_key_revision: 1 })
+      expect(caps.botPuts[1]).toEqual({
+        custom_base_url: 'https://novo.exemplo.com/v2',
+        custom_api_style: 'responses',
+        original_custom_base_url: 'https://novo.exemplo.com/v2',
+        original_custom_api_style: 'responses',
+        custom_api_key_revision: 1,
+      })
       expect(caps.configPuts).toEqual([{ max_tokens: 2048 }, { max_tokens: 2048 }])
       for (const payload of caps.configPuts) {
         expect(payload).not.toHaveProperty('custom_api_key')
@@ -960,7 +1143,13 @@ test.describe('Bots — custom provider', () => {
         await saveChangesButton(page).click()
         await expect(saveChangesButton(page)).toBeDisabled()
         await expect(caps.botPuts).toEqual([
-          { custom_base_url: expected, custom_api_key: 'nk-token-1' },
+          {
+            custom_base_url: expected,
+            custom_api_style: 'chat_completions',
+            original_custom_base_url: 'https://salvo.exemplo.com/v1',
+            original_custom_api_style: '',
+            custom_api_key: 'nk-token-1',
+          },
         ])
         expect(caps.configPuts).toHaveLength(0)
       })

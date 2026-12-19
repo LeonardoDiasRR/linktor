@@ -72,8 +72,30 @@ func TestValidate_CustomProbesChosenAPI(t *testing.T) {
 			assert.Equal(t, "Bearer "+apiKey, probeAuth)
 			assert.Equal(t, "modelo-1", probeBody["model"])
 			assert.Equal(t, float64(tc.wantMax), probeBody[tc.wantMaxKey])
+			if tc.style == entity.CustomAPIStyleResponses {
+				store, present := probeBody["store"]
+				require.True(t, present, "store must be sent explicitly")
+				assert.Equal(t, false, store, "responses probe must send store:false")
+			}
 		})
 	}
+}
+
+func TestValidate_CustomRejectsRedactedMarkerAPIKey(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	h, _, _, _, _ := newValidateTest(t)
+	w := callValidate(t, h, "custom", ValidateProviderModelsRequest{
+		BaseURL: srv.URL, APIKey: entity.RedactedSecret, APIStyle: styleJSON(entity.CustomAPIStyleResponses),
+	})
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "custom_api_key must not be the reserved redaction marker")
+	assert.Zero(t, hits.Load(), "the reserved marker must not reach the upstream endpoint")
 }
 
 func TestValidate_CustomStyleDefaultsFromBotOrChatCompletions(t *testing.T) {

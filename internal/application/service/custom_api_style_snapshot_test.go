@@ -203,6 +203,95 @@ func TestBotService_CustomAPIStyleSnapshot(t *testing.T) {
 		assert.Equal(t, entity.AIProviderOpenAI, stored.Provider)
 		assert.Equal(t, originalPrompt, stored.Config.SystemPrompt)
 	})
+
+	t.Run("update config rejects stale provider snapshot before explicit style validation", func(t *testing.T) {
+		botRepo := NewMockBotRepository()
+		bot := seedCustomStyleBot(entity.CustomAPIStyleResponses)
+		// Concurrent conversion already committed before the service read.
+		bot.Provider = entity.AIProviderOpenAI
+		botRepo.Bots[bot.ID] = bot
+		cfg := bot.Config
+		cfg.OriginalProvider = string(entity.AIProviderCustom)
+		cfg.OriginalProviderSet = true
+		cfg.CustomAPIStyle = entity.CustomAPIStyleResponses
+		cfg.CustomAPIStyleSet = true
+
+		svc := newTestBotService(botRepo, nil, envCredFactory())
+		err := svc.UpdateConfig(ctx, bot.ID, cfg, nil)
+		require.Error(t, err)
+		appErr := apperrors.GetAppError(err)
+		require.NotNil(t, appErr)
+		assert.Equal(t, apperrors.ErrCodeConflict, appErr.Code, "stale provider snapshot must 409 before the 400 style check")
+		assert.Equal(t, entity.AIProviderOpenAI, botRepo.Bots[bot.ID].Provider)
+	})
+
+	t.Run("update rejects stale client endpoint snapshots", func(t *testing.T) {
+		bot := seedCustomStyleBot(entity.CustomAPIStyleResponses)
+		svc, repo := newStyleGuardedService(bot, "")
+		// Another session moved URL and style after the page read/probed.
+		stored := *repo.Bots[bot.ID]
+		stored.Config.CustomBaseURL = "https://outro.exemplo.com/v2"
+		stored.Config.CustomAPIStyle = entity.CustomAPIStyleChatCompletions
+		repo.Bots[bot.ID] = &stored
+
+		probedURL := "https://api.exemplo.com/v1"
+		probedStyle := entity.CustomAPIStyleResponses
+		newKey := "sk-new-token"
+		_, err := svc.Update(ctx, bot.ID, &UpdateBotInput{
+			CustomBaseURL: &probedURL, CustomAPIStyle: &probedStyle, CustomAPIKey: &newKey,
+			OriginalCustomBaseURL: &probedURL, OriginalCustomAPIStyle: &probedStyle,
+		})
+		require.Error(t, err)
+		appErr := apperrors.GetAppError(err)
+		require.NotNil(t, appErr)
+		assert.Equal(t, apperrors.ErrCodeConflict, appErr.Code)
+
+		final := repo.Bots[bot.ID]
+		assert.Equal(t, "https://outro.exemplo.com/v2", final.Config.CustomBaseURL)
+		assert.Equal(t, entity.CustomAPIStyleChatCompletions, final.Config.CustomAPIStyle)
+		assert.NotEqual(t, newKey, final.Config.CustomAPIKey)
+	})
+
+	t.Run("update rejects stale client style snapshot alone", func(t *testing.T) {
+		bot := seedCustomStyleBot(entity.CustomAPIStyleResponses)
+		svc, repo := newStyleGuardedService(bot, "")
+		stored := *repo.Bots[bot.ID]
+		stored.Config.CustomAPIStyle = entity.CustomAPIStyleChatCompletions
+		repo.Bots[bot.ID] = &stored
+
+		url := "https://api.exemplo.com/v1"
+		probedStyle := entity.CustomAPIStyleResponses
+		newKey := "sk-new-token"
+		_, err := svc.Update(ctx, bot.ID, &UpdateBotInput{
+			CustomBaseURL: &url, CustomAPIStyle: &probedStyle, CustomAPIKey: &newKey,
+			OriginalCustomBaseURL: &url, OriginalCustomAPIStyle: &probedStyle,
+		})
+		require.Error(t, err)
+		appErr := apperrors.GetAppError(err)
+		require.NotNil(t, appErr)
+		assert.Equal(t, apperrors.ErrCodeConflict, appErr.Code)
+		assert.Equal(t, entity.CustomAPIStyleChatCompletions, repo.Bots[bot.ID].Config.CustomAPIStyle)
+	})
+
+	t.Run("update accepts matching client snapshots and writes carried settings", func(t *testing.T) {
+		bot := seedCustomStyleBot(entity.CustomAPIStyleResponses)
+		svc, repo := newStyleGuardedService(bot, "")
+
+		origURL := "https://api.exemplo.com/v1"
+		origStyle := entity.CustomAPIStyleResponses
+		newURL := "https://novo.exemplo.com/v2"
+		newStyle := entity.CustomAPIStyleChatCompletions
+		newKey := "sk-new-token"
+		_, err := svc.Update(ctx, bot.ID, &UpdateBotInput{
+			CustomBaseURL: &newURL, CustomAPIStyle: &newStyle, CustomAPIKey: &newKey,
+			OriginalCustomBaseURL: &origURL, OriginalCustomAPIStyle: &origStyle,
+		})
+		require.NoError(t, err)
+		stored := repo.Bots[bot.ID]
+		assert.Equal(t, newURL, stored.Config.CustomBaseURL)
+		assert.Equal(t, newStyle, stored.Config.CustomAPIStyle)
+		assert.Equal(t, newKey, stored.Config.CustomAPIKey)
+	})
 }
 
 func TestBotService_Update_CustomAPIKeyRevisionGuard(t *testing.T) {

@@ -86,6 +86,12 @@ type UpdateBotRequest struct {
 	// CustomAPIStyle selects the OpenAI-compatible request shape
 	// ("chat_completions" | "responses"); nil keeps the stored value.
 	CustomAPIStyle *string `json:"custom_api_style"`
+	// OriginalCustomBaseURL and OriginalCustomAPIStyle carry the raw loaded
+	// endpoint settings the caller's probe was bound to. When present, a
+	// concurrent stored URL/style change rejects the write with a conflict;
+	// omitted, the guard stays off.
+	OriginalCustomBaseURL  *string `json:"original_custom_base_url"`
+	OriginalCustomAPIStyle *string `json:"original_custom_api_style"`
 	// CustomAPIKeyRevision echoes the revision of the stored credential loaded
 	// with the bot; when set, a mismatch rejects the write with a conflict.
 	CustomAPIKeyRevision *int `json:"custom_api_key_revision"`
@@ -317,18 +323,20 @@ func (h *BotHandler) Update(c *gin.Context) {
 	}
 
 	input := &service.UpdateBotInput{
-		Name:                 req.Name,
-		Model:                req.Model,
-		SystemPrompt:         req.SystemPrompt,
-		Temperature:          req.Temperature,
-		MaxTokens:            req.MaxTokens,
-		WelcomeMessage:       req.WelcomeMessage,
-		FallbackMessage:      req.FallbackMessage,
-		CustomBaseURL:        req.CustomBaseURL,
-		CustomAPIKey:         req.CustomAPIKey,
-		CustomAPIStyle:       req.CustomAPIStyle,
-		CustomAPIKeyRevision: req.CustomAPIKeyRevision,
-		Tokenless:            req.Tokenless,
+		Name:                   req.Name,
+		Model:                  req.Model,
+		SystemPrompt:           req.SystemPrompt,
+		Temperature:            req.Temperature,
+		MaxTokens:              req.MaxTokens,
+		WelcomeMessage:         req.WelcomeMessage,
+		FallbackMessage:        req.FallbackMessage,
+		CustomBaseURL:          req.CustomBaseURL,
+		CustomAPIKey:           req.CustomAPIKey,
+		CustomAPIStyle:         req.CustomAPIStyle,
+		CustomAPIKeyRevision:   req.CustomAPIKeyRevision,
+		OriginalCustomBaseURL:  req.OriginalCustomBaseURL,
+		OriginalCustomAPIStyle: req.OriginalCustomAPIStyle,
+		Tokenless:              req.Tokenless,
 
 		ProviderAPIKey:      req.ProviderAPIKey,
 		ClearProviderAPIKey: req.ClearProviderAPIKey,
@@ -903,6 +911,11 @@ func resolveCustomValidation(ctx context.Context, c *gin.Context, botService *se
 		}
 	}
 	if apiKey != "" {
+		// The PUT semantics treat the redaction marker as "keep the stored
+		// token"; it must never pass as a literal probe credential.
+		if egress.NormalizeAPIKey(apiKey) == entity.RedactedSecret {
+			return "", "", nil, errors.New(errors.ErrCodeBadRequest, "custom_api_key must not be the reserved redaction marker")
+		}
 		if err := service.ValidateCustomAPIKeyInput(apiKey); err != nil {
 			return "", "", nil, err
 		}
@@ -1026,6 +1039,7 @@ func probeCustomEndpoint(ctx context.Context, policy egress.Policy, baseURL, api
 			"model":             model,
 			"input":             []map[string]string{{"role": "user", "content": "ping"}},
 			"max_output_tokens": custombody.ResponsesMinOutputTokens,
+			"store":             false,
 		}
 	} else {
 		payload = map[string]any{

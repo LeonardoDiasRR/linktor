@@ -4,9 +4,10 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/msgfy/linktor/internal/domain/entity"
+	apperrors "github.com/msgfy/linktor/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/msgfy/linktor/internal/domain/entity"
 )
 
 func TestResolveCustomDiscoveryWithBot(t *testing.T) {
@@ -79,5 +80,13 @@ func TestResolveCustomValidation(t *testing.T) {
 	t.Run("stored token requires same destination", func(t *testing.T) {
 		_, _, _, err := resolveCustomValidation(c.Request.Context(), c, handler.botService, "tenant-1", "https://outro.exemplo.com/v2", "", "bot-1", false)
 		require.Error(t, err)
+	})
+
+	t.Run("redaction marker is rejected as a probe credential", func(t *testing.T) {
+		for _, key := range []string{entity.RedactedSecret, entity.RedactedSecret + " "} {
+			_, _, _, err := resolveCustomValidation(c.Request.Context(), c, handler.botService, "tenant-1", "https://api.exemplo.com/v1/", key, "bot-1", false)
+			require.Error(t, err)
+			assert.True(t, apperrors.IsValidation(err))
+		}
 	})
 }

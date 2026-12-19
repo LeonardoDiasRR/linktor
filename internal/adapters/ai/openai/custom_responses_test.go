@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -19,8 +20,13 @@ func TestProvider_Complete_CustomResponsesStyle(t *testing.T) {
 	var gotPath string
 	var gotBody ResponsesRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
 		var req ResponsesRequest
-		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		assert.NoError(t, json.Unmarshal(raw, &req))
+		var wire map[string]json.RawMessage
+		assert.NoError(t, json.Unmarshal(raw, &wire))
+		assert.Equal(t, json.RawMessage("false"), wire["store"], "store:false must be sent explicitly")
 		mu.Lock()
 		gotPath = r.URL.Path
 		gotBody = req

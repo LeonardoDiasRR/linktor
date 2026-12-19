@@ -79,6 +79,11 @@ func TestBotService_CustomAPIStylePersistence(t *testing.T) {
 		assert.Equal(t, entity.CustomAPIStyleResponses, botRepo.Bots["bot-1"].Config.CustomAPIStyle)
 
 		cfg = botRepo.Bots["bot-1"].Config
+		// Drop the transient snapshots left in the in-memory mock row by the
+		// previous write (a real repository read never returns them).
+		cfg.OriginalCustomAPIStyle, cfg.OriginalCustomAPIStyleSet = "", false
+		cfg.OriginalProvider, cfg.OriginalProviderSet = "", false
+		cfg.OriginalCustomBaseURL, cfg.OriginalCustomBaseURLSet = "", false
 		cfg.CustomAPIStyle = "bogus"
 		err := svc.UpdateConfig(ctx, "bot-1", cfg, nil)
 		require.Error(t, err)

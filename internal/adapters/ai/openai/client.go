@@ -281,6 +281,9 @@ type ResponsesRequest struct {
 	Model           string        `json:"model"`
 	Input           []ChatMessage `json:"input"`
 	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
+	// Store is always serialized as false: the adapter never reads stored
+	// responses, and OpenAI-compatible endpoints default to retaining them.
+	Store bool `json:"store"`
 }
 
 // Responses API payload types live in custombody so the validation probe and
@@ -302,7 +305,10 @@ func (c *Client) CreateResponse(ctx context.Context, req *ResponsesRequest) (*Re
 		return nil, fmt.Errorf("rate limit wait: %w", err)
 	}
 
-	body, err := json.Marshal(req)
+	// Never let a custom endpoint retain responses as application state.
+	payload := *req
+	payload.Store = false
+	body, err := json.Marshal(&payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}

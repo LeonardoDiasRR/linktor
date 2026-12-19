@@ -234,6 +234,95 @@ func TestBotHandler_UpdateConfig_ConcurrentProviderConversionReturnsConflictPres
 	assert.Equal(t, originalPrompt, stored.Config.SystemPrompt, "stale config must not apply")
 }
 
+func TestBotHandler_UpdateConfig_ConcurrentProviderConversionWithExplicitStyleReturnsConflict(t *testing.T) {
+	base := &preservingBotRepository{mockBotRepository: newMockBotRepository()}
+	repo := &rotatingProviderBotRepository{preservingBotRepository: base, rotatedProvider: entity.AIProviderOpenAI}
+	handler := newHandlerWithBotRepo(repo)
+	bot := seedCustomBotForHandler(base)
+	bot.Config.CustomAPIStyle = entity.CustomAPIStyleResponses
+	style := entity.CustomAPIStyleResponses
+
+	// The handler read the bot while it was still custom; a concurrent
+	// PUT /bots/:id converted it to openai before the service read. The
+	// forwarded provider snapshot must 409 before the explicit style is
+	// validated against the freshly loaded non-custom provider (400).
+	w, c := newTestContext(http.MethodPut, "/bots/bot-1/config", UpdateBotConfigRequest{CustomAPIStyle: &style})
+	c.Set("tenant_id", "tenant-1")
+	c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+	handler.UpdateConfig(c)
+
+	assert.Equal(t, http.StatusConflict, w.Code)
+	stored := base.Bots["bot-1"]
+	require.NotNil(t, stored)
+	assert.Equal(t, entity.AIProviderOpenAI, stored.Provider, "conversion must be preserved")
+	assert.Equal(t, entity.CustomAPIStyleResponses, stored.Config.CustomAPIStyle)
+}
+
+func TestBotHandler_Update_StaleEndpointSnapshotsConflict(t *testing.T) {
+	handler, repo := setupPreservingBotHandler(t)
+	seedCustomBotForHandler(repo)
+	// Another session moved the stored endpoint after this page's read/probe.
+	stored := *repo.Bots["bot-1"]
+	stored.Config.CustomBaseURL = "https://outro.exemplo.com/v2"
+	stored.Config.CustomAPIStyle = entity.CustomAPIStyleResponses
+	repo.Bots["bot-1"] = &stored
+
+	probedURL := "https://api.exemplo.com/v1"
+	probedStyle := ""
+	newKey := "sk-new-token"
+	w, c := newTestContext(http.MethodPut, "/bots/bot-1", UpdateBotRequest{
+		CustomBaseURL: &probedURL, CustomAPIStyle: &probedStyle, CustomAPIKey: &newKey,
+		OriginalCustomBaseURL: &probedURL, OriginalCustomAPIStyle: &probedStyle,
+	})
+	c.Set("tenant_id", "tenant-1")
+	c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+	handler.Update(c)
+
+	assert.Equal(t, http.StatusConflict, w.Code)
+	stored = *repo.Bots["bot-1"]
+	assert.Equal(t, "https://outro.exemplo.com/v2", stored.Config.CustomBaseURL)
+	assert.Equal(t, entity.CustomAPIStyleResponses, stored.Config.CustomAPIStyle)
+	assert.Equal(t, "sk-stored", stored.Config.CustomAPIKey)
+}
+
+func TestBotHandler_Update_CarriesProbedEndpointSettings(t *testing.T) {
+	handler, repo := setupPreservingBotHandler(t)
+	seedCustomBotForHandler(repo)
+
+	origURL := "https://api.exemplo.com/v1"
+	origStyle := ""
+	newURL := "https://novo.exemplo.com/v2"
+	newStyle := entity.CustomAPIStyleResponses
+	newKey := "sk-new-token"
+	w, c := newTestContext(http.MethodPut, "/bots/bot-1", UpdateBotRequest{
+		CustomBaseURL: &newURL, CustomAPIStyle: &newStyle, CustomAPIKey: &newKey,
+		OriginalCustomBaseURL: &origURL, OriginalCustomAPIStyle: &origStyle,
+	})
+	c.Set("tenant_id", "tenant-1")
+	c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+	handler.Update(c)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	stored := repo.Bots["bot-1"]
+	assert.Equal(t, newURL, stored.Config.CustomBaseURL)
+	assert.Equal(t, newStyle, stored.Config.CustomAPIStyle)
+	assert.Equal(t, newKey, stored.Config.CustomAPIKey)
+}
+
+func TestBotHandler_Update_RedactedMarkerStillPreservesStoredToken(t *testing.T) {
+	handler, repo := setupPreservingBotHandler(t)
+	seedCustomBotForHandler(repo)
+	redacted := entity.RedactedSecret
+
+	w, c := newTestContext(http.MethodPut, "/bots/bot-1", UpdateBotRequest{CustomAPIKey: &redacted})
+	c.Set("tenant_id", "tenant-1")
+	c.Params = gin.Params{{Key: "id", Value: "bot-1"}}
+	handler.Update(c)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "sk-stored", repo.Bots["bot-1"].Config.CustomAPIKey)
+}
+
 func TestBotHandler_Update_CustomAPIKeyRevision(t *testing.T) {
 	handler, botRepo := setupPreservingBotHandler(t)
 	bot := seedCustomBotForHandler(botRepo)

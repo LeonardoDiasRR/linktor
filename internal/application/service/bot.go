@@ -48,6 +48,11 @@ type UpdateBotInput struct {
 	Provider        *entity.AIProviderType
 	CustomBaseURL   *string
 	CustomAPIStyle  *string
+	// OriginalCustomBaseURL/OriginalCustomAPIStyle are the raw stored endpoint
+	// settings the caller's probe was bound to; when present, a concurrent
+	// change rejects the write with a conflict (omitted: no guard).
+	OriginalCustomBaseURL  *string
+	OriginalCustomAPIStyle *string
 	// CustomAPIKeyRevision echoes the revision of the stored credential
 	// loaded with the bot (custom-only, consumed by Task 17 handlers).
 	CustomAPIKeyRevision *int
@@ -194,6 +199,15 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	oldStyle := bot.Config.CustomAPIStyle
 	oldProvider := loaded.Provider
 	oldRevision := bot.Config.CustomAPIKeyRevision
+	// Endpoint settings the caller probed must still match the stored row;
+	// otherwise a newly typed token would ride unprobed settings. A request
+	// without the snapshots keeps the legacy guard-free behavior.
+	if input.OriginalCustomBaseURL != nil && *input.OriginalCustomBaseURL != oldRawURL {
+		return nil, errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+	}
+	if input.OriginalCustomAPIStyle != nil && *input.OriginalCustomAPIStyle != oldStyle {
+		return nil, errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+	}
 	// OriginalCustomBaseURL carries the pre-edit URL into the repository so the
 	// UPDATE verifies the destination atomically while saving this edit's URL.
 	// The flag marks the snapshot as present even when the URL is empty.
@@ -765,6 +779,15 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	if config.OriginalCustomBaseURLSet && config.OriginalCustomBaseURL != oldRawURL {
 		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 	}
+	// Handler-forwarded style and provider snapshots are stale reads too; they
+	// must win over any content validation against the freshly loaded bot (a
+	// concurrent conversion would otherwise surface as 400 instead of 409).
+	if config.OriginalCustomAPIStyleSet && config.OriginalCustomAPIStyle != oldStyle {
+		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+	}
+	if config.OriginalProviderSet && config.OriginalProvider != string(loaded.Provider) {
+		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+	}
 
 	if err := ValidateCustomAPIKeyInput(config.CustomAPIKey); err != nil {
 		return err
@@ -833,15 +856,6 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	}
 	if err := validateCustomBotConfig(&bot); err != nil {
 		return err
-	}
-	// Handler-forwarded style/provider snapshots, compared against the freshly
-	// loaded values after content validation so an invalid edit still gets its
-	// 400: a mismatch means the caller's read is stale — reject before writing.
-	if config.OriginalCustomAPIStyleSet && config.OriginalCustomAPIStyle != oldStyle {
-		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
-	}
-	if config.OriginalProviderSet && config.OriginalProvider != string(loaded.Provider) {
-		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 	}
 	// Decision 6: same policy check as Update — the preserved override counts
 	// as an effective credential.

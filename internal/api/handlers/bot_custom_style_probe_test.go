@@ -55,11 +55,16 @@ func TestProbeCustomEndpoint_RequestShapeAndAuth(t *testing.T) {
 			assert.Equal(t, "modelo-1", got.body["model"])
 			assert.Equal(t, float64(tc.wantMax), got.body[tc.wantMaxKey])
 			if tc.wantPath == "/v1/responses" {
+				store, present := got.body["store"]
+				require.True(t, present, "store must be sent explicitly")
+				assert.Equal(t, false, store, "responses probe must send store:false")
 				input, ok := got.body["input"].([]any)
 				require.True(t, ok)
 				require.Len(t, input, 1)
 				assert.Equal(t, "ping", input[0].(map[string]any)["content"])
 			} else {
+				_, present := got.body["store"]
+				assert.False(t, present, "chat probe must not send store")
 				messages, ok := got.body["messages"].([]any)
 				require.True(t, ok)
 				require.Len(t, messages, 1)

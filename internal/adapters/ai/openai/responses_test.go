@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -16,13 +17,19 @@ func TestClient_CreateResponse_PostsResponsesAndParsesOutputText(t *testing.T) {
 	var mu sync.Mutex
 	var gotPath, gotAuth string
 	var gotReq ResponsesRequest
+	var gotWire map[string]json.RawMessage
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
 		var req ResponsesRequest
-		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		assert.NoError(t, json.Unmarshal(raw, &req))
+		var wire map[string]json.RawMessage
+		assert.NoError(t, json.Unmarshal(raw, &wire))
 		mu.Lock()
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
 		gotReq = req
+		gotWire = wire
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"resp_1","model":"modelo-1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
@@ -43,6 +50,7 @@ func TestClient_CreateResponse_PostsResponsesAndParsesOutputText(t *testing.T) {
 	assert.Equal(t, "Bearer sk-test-key", gotAuth)
 	assert.Equal(t, "modelo-1", gotReq.Model)
 	assert.Equal(t, 16, gotReq.MaxOutputTokens)
+	assert.Equal(t, json.RawMessage("false"), gotWire["store"], "store:false must be sent explicitly")
 	require.Len(t, gotReq.Input, 1)
 	assert.Equal(t, "user", gotReq.Input[0].Role)
 	assert.Equal(t, "ping", gotReq.Input[0].Content)
