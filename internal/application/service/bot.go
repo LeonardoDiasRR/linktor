@@ -110,6 +110,9 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	if err := validateModel(input.Model); err != nil {
 		return nil, err
 	}
+	if input.Provider != entity.AIProviderCustom && input.CustomAPIStyle != "" {
+		return nil, errors.New(errors.ErrCodeBadRequest, "custom_api_style is only supported by the custom provider")
+	}
 	if err := ValidateCustomAPIKeyInput(input.CustomAPIKey); err != nil {
 		return nil, err
 	}
@@ -141,7 +144,9 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	// Custom (OpenAI-compatible) provider config
 	bot.Config.CustomBaseURL = input.CustomBaseURL
 	bot.Config.CustomAPIKey = input.CustomAPIKey
-	bot.Config.CustomAPIStyle = input.CustomAPIStyle
+	if input.Provider == entity.AIProviderCustom {
+		bot.Config.CustomAPIStyle = input.CustomAPIStyle
+	}
 	// Start the non-secret credential revision at 1 when a token is stored;
 	// the Task 23 SQL UPDATE advances it on later replacements.
 	if input.CustomAPIKey != "" {
@@ -219,11 +224,25 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 		}
 		bot.Provider = *input.Provider
 	}
+	if bot.Provider != entity.AIProviderCustom && input.CustomAPIStyle != nil {
+		return nil, errors.New(errors.ErrCodeBadRequest, "custom_api_style is only supported by the custom provider")
+	}
+	if bot.Provider == entity.AIProviderCustom && input.CustomAPIStyle != nil {
+		bot.Config.CustomAPIStyle = *input.CustomAPIStyle
+	}
+	// custom_api_key_revision echoes the loaded credential revision so the
+	// service can 409 a save whose probe assumed a credential another session
+	// already replaced. Presence is custom-only and only meaningful while
+	// preserving the stored credential.
+	if bot.Provider != entity.AIProviderCustom && input.CustomAPIKeyRevision != nil {
+		return nil, errors.New(errors.ErrCodeBadRequest, "custom_api_key_revision is only supported by the custom provider")
+	}
+	newStoredKey := input.CustomAPIKey != nil && *input.CustomAPIKey != "" && *input.CustomAPIKey != entity.RedactedSecret
+	if input.CustomAPIKeyRevision != nil && (newStoredKey || input.Tokenless) {
+		return nil, errors.New(errors.ErrCodeBadRequest, "custom_api_key_revision is only valid when preserving the stored credential")
+	}
 	if input.CustomBaseURL != nil {
 		bot.Config.CustomBaseURL = *input.CustomBaseURL
-	}
-	if input.CustomAPIStyle != nil {
-		bot.Config.CustomAPIStyle = *input.CustomAPIStyle
 	}
 
 	newKey := ""
