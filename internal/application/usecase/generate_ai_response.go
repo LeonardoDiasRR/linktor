@@ -364,6 +364,16 @@ func (uc *GenerateAIResponseUseCase) saveAIResponse(
 	promptData["model"] = bot.Model
 	promptData["temperature"] = bot.Config.Temperature
 	promptData["max_tokens"] = bot.Config.MaxTokens
+	if len(output.Attachments) > 0 {
+		refs := make([]map[string]interface{}, 0, len(output.Attachments))
+		for _, att := range output.Attachments {
+			refs = append(refs, map[string]interface{}{
+				"type": att.Type, "url": att.URL, "filename": att.Filename,
+				"mime_type": att.MimeType, "size_bytes": att.SizeBytes,
+			})
+		}
+		promptData["output_attachments"] = refs
+	}
 
 	aiResponse := entity.NewAIResponse(
 		input.MessageID,
