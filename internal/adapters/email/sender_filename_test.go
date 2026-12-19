@@ -102,3 +102,30 @@ func TestBuildOutboundEmail_LongFilenameKeepsExtensionAndContentType(t *testing.
 	assert.Contains(t, raw, "Content-Type: image/png; name=\""+att.Filename+"\"")
 	assert.NotContains(t, raw, "application/octet-stream")
 }
+
+func TestBuildOutboundEmail_LongFilenameKeepsWebmanifestExtension(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"name":"test"}`))
+	}))
+	defer srv.Close()
+
+	msg := &outbound.Message{
+		To:      "customer@example.com",
+		Content: outbound.Media{URL: srv.URL + "/media", Filename: strings.Repeat("a", 130) + ".webmanifest", Caption: "see"},
+	}
+
+	em := buildOutboundEmail(context.Background(), msg)
+
+	require.Len(t, em.Attachments, 1)
+	name := em.Attachments[0].Filename
+	assert.True(t, strings.HasSuffix(name, ".webmanifest"), "filename = %q", name)
+	assert.LessOrEqual(t, len([]rune(name)), 120, "filename = %q", name)
+}
+
+func TestSanitizarNomeAnexo_ExtensionBudget(t *testing.T) {
+	base := strings.Repeat("a", 130)
+	maxExt := "." + strings.Repeat("é", 117) + ";"
+
+	assert.Equal(t, "a."+strings.Repeat("é", 117)+"_", sanitizarNomeAnexo(base+maxExt))
+	assert.Equal(t, base[:120], sanitizarNomeAnexo(base+maxExt+"x"))
+}

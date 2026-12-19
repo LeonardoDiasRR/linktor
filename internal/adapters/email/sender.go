@@ -190,7 +190,7 @@ func tipoDoConteudo(doMedia, doMetadata, nome string) string {
 }
 
 // sanitizarNomeAnexo aplica media.SafeFilename (limite de 120 runas), mas se o
-// truncamento cortar a extensão reconhecível do nome bruto, recorta a base
+// truncamento cortar a extensão do nome bruto, recorta a base
 // sanitizada para re-anexá-la dentro do limite. Nomes curtos saem inalterados;
 // sem nome utilizável cai em "file" (sem extensão).
 func sanitizarNomeAnexo(bruto string) string {
@@ -198,15 +198,24 @@ func sanitizarNomeAnexo(bruto string) string {
 	if nome == "" {
 		return "file"
 	}
-	ext := extensaoReconhecivel(bruto)
-	if ext == "" || strings.HasSuffix(nome, ext) {
+	bruto = strings.Trim(strings.TrimSpace(bruto), " .")
+	i := strings.LastIndexByte(bruto, '.')
+	if i <= 0 {
 		return nome
 	}
-	limite := 120 - len([]rune(ext))
-	base := []rune(nome)
+	limite := 120 - len([]rune(bruto[i:]))
 	if limite <= 0 {
 		return nome
 	}
+
+	// As bordas artificiais mantêm os caracteres internos da extensão ao sanitizá-la.
+	sufixo := mediafetch.SafeFilename("x" + bruto[i+1:] + "x")
+	ext := "." + sufixo[1:len(sufixo)-1]
+	if strings.HasSuffix(nome, ext) {
+		return nome
+	}
+
+	base := []rune(nome)
 	if len(base) > limite {
 		base = base[:limite]
 	}
@@ -215,29 +224,6 @@ func sanitizarNomeAnexo(bruto string) string {
 		return nome
 	}
 	return string(base) + ext
-}
-
-// extensaoReconhecivel devolve ".ext" quando o nome bruto termina num ponto
-// com sufixo alfanumérico de até 10 runas e há base utilizável antes dele.
-func extensaoReconhecivel(nome string) string {
-	nome = strings.TrimSpace(nome)
-	i := strings.LastIndexByte(nome, '.')
-	if i <= 0 {
-		return ""
-	}
-	sufixo := nome[i+1:]
-	if sufixo == "" || len([]rune(sufixo)) > 10 {
-		return ""
-	}
-	for _, r := range sufixo {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
-			return ""
-		}
-	}
-	if strings.Trim(nome[:i], " .") == "" {
-		return ""
-	}
-	return nome[i:]
 }
 
 // emailSubjectBody derives the subject (from the "subject"/"email_subject"
