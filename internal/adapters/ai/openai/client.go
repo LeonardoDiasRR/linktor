@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/egress"
 	"golang.org/x/time/rate"
@@ -406,7 +406,7 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 		return fmt.Errorf("could not read custom OpenAI response")
 	}
 	if c.apiKey != "" {
-		if err := checkCustomResponse(respBody, c.apiKey); err != nil {
+		if err := custombody.ScanLegacyJSON(respBody, c.apiKey); err != nil {
 			return err
 		}
 	}
@@ -414,85 +414,6 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 		return fmt.Errorf("invalid custom OpenAI response")
 	}
 	return nil
-}
-
-// maxCustomScanDepth caps JSON nesting scanned by checkCustomResponse so deep
-// bodies are rejected before the scan allocates per-object frame state.
-const maxCustomScanDepth = 128
-
-// checkCustomResponse scans the raw JSON token stream of a custom response:
-// every string value is checked against the credential and duplicate keys in
-// the same object are rejected, so duplicate keys cannot hide a credential
-// from the final struct decode. Field names are keys, never values, so they
-// are never checked; any response shape works (chat, embeddings, custom).
-// UseNumber keeps out-of-range numeric literals from failing the scan, and
-// nesting beyond maxCustomScanDepth is rejected before allocation.
-func checkCustomResponse(respBody []byte, apiKey string) error {
-	type frame struct {
-		object    bool
-		keys      map[string]bool
-		expectKey bool
-	}
-	var stack []frame
-	dec := json.NewDecoder(bytes.NewReader(respBody))
-	dec.UseNumber()
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("invalid custom OpenAI response")
-		}
-		switch t := tok.(type) {
-		case json.Delim:
-			switch t {
-			case '{':
-				if len(stack) >= maxCustomScanDepth {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack = append(stack, frame{object: true, keys: map[string]bool{}, expectKey: true})
-			case '[':
-				if len(stack) >= maxCustomScanDepth {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack = append(stack, frame{})
-			case '}', ']':
-				if len(stack) == 0 {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack[len(stack)-1] = frame{} // release per-object state before dropping the frame
-				stack = stack[:len(stack)-1]
-				if len(stack) > 0 && stack[len(stack)-1].object {
-					stack[len(stack)-1].expectKey = true
-				}
-			case ',':
-				if len(stack) > 0 && stack[len(stack)-1].object {
-					stack[len(stack)-1].expectKey = true
-				}
-			}
-		case string:
-			if len(stack) > 0 && stack[len(stack)-1].object && stack[len(stack)-1].expectKey {
-				// Key position: track duplicates; names are never values.
-				if stack[len(stack)-1].keys[t] {
-					return fmt.Errorf("invalid custom OpenAI response")
-				}
-				stack[len(stack)-1].keys[t] = true
-				stack[len(stack)-1].expectKey = false
-			} else {
-				if len(stack) > 0 && stack[len(stack)-1].object {
-					stack[len(stack)-1].expectKey = true
-				}
-				if strings.Contains(t, apiKey) {
-					return fmt.Errorf("custom OpenAI response contains a credential")
-				}
-			}
-		default:
-			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
-				stack[len(stack)-1].expectKey = true
-			}
-		}
-	}
 }
 
 // setHeaders sets the required headers for API requests
