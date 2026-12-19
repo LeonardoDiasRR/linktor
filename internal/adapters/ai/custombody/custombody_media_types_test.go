@@ -2,6 +2,7 @@ package custombody
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -131,4 +132,40 @@ func TestResponsesUnmarshalJSON_StatusBeforeContentAndTextIsolation(t *testing.T
 	require.Equal(t, "failed", resp.Output[1].Status)
 	require.Equal(t, "in_progress", resp.Output[2].Status)
 	require.Equal(t, "completed", resp.Output[3].Status)
+}
+
+func TestResponsesUnmarshalJSON_SkipsPartsWithNoTextOrMedia(t *testing.T) {
+	var item ResponsesOutputItem
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"message","content":[
+		{},
+		{"type":"summary_text","text":"ignored"},
+		{"type":"output_text","text":"ok"},
+		{},
+		{"type":"output_image","image_url":"https://cdn.example/ok.png"}
+	]}`), &item))
+	// Empty and non-text/non-media parts are not materialized; parts with
+	// content keep their order and exact decoding.
+	require.Len(t, item.Content, 2)
+	require.Equal(t, "output_text", item.Content[0].Type)
+	require.NotNil(t, item.Content[0].Text)
+	require.Equal(t, "ok", *item.Content[0].Text)
+	require.Equal(t, "output_image", item.Content[1].Type)
+	require.Equal(t, URLValue("https://cdn.example/ok.png"), item.Content[1].ImageURL)
+
+	// A body full of tiny empty parts decodes to an empty Content slice.
+	const parts = 20000
+	var sb strings.Builder
+	sb.WriteString(`{"status":"completed","output":[{"type":"message","content":[`)
+	for i := 0; i < parts; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{}`)
+	}
+	sb.WriteString(`]}]}`)
+	var resp ResponsesResponse
+	require.NoError(t, json.Unmarshal([]byte(sb.String()), &resp))
+	require.Empty(t, resp.Output[0].Content)
+	// Empty parts never counted as text, so validation still rejects the body.
+	require.ErrorIs(t, ValidateResponses(&resp, ""), ErrInvalidResponse)
 }

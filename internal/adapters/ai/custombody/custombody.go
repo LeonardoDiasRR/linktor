@@ -254,16 +254,17 @@ func (r *ResponsesResponse) UnmarshalJSON(data []byte) error {
 		}
 		var item ResponsesOutputItem
 		if err := json.Unmarshal(raw, &item); err != nil {
-			if errors.Is(err, ErrInvalidResponse) {
-				return err
-			}
 			switch probe.Type {
 			case "image_generation_call":
-				// Keep its type for the extractor's invalid_media issue.
+				// Keep its type for the extractor's invalid_media issue even
+				// when content decoding failed (e.g. malformed output_text).
 				item = ResponsesOutputItem{Type: probe.Type}
 			case "message":
 				return err
 			default:
+				if errors.Is(err, ErrInvalidResponse) {
+					return err
+				}
 				continue
 			}
 		}
@@ -276,11 +277,13 @@ func (r *ResponsesResponse) UnmarshalJSON(data []byte) error {
 // UnmarshalJSON decodes type and status before interpreting content. Content
 // is parsed part by part: a media part with a wrong-typed field is reduced to
 // its type with no payload (so validation discards only that part) instead of
-// failing the whole response. output_text decodes only text (strict: a
-// malformed text value fails the response) and ignores media fields, matching
-// the previous decoder. Non-terminal image_generation_call items (failed or
-// in_progress) return before content is parsed, so malformed content cannot
-// turn an ignored state into a malformed item.
+// failing the whole response. Parts with neither output_text nor media type
+// carry no validation, extraction or Text() meaning and are not stored.
+// output_text decodes only text (strict: a malformed text value fails the
+// response) and ignores media fields, matching the previous decoder.
+// Non-terminal image_generation_call items (failed or in_progress) return
+// before content is parsed, so malformed content cannot turn an ignored state
+// into a malformed item.
 func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Type    string          `json:"type"`
@@ -306,34 +309,82 @@ func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
 			o.Result = &result
 		}
 	}
-	var rawParts []json.RawMessage
 	if len(wire.Content) > 0 && string(wire.Content) != "null" {
-		if err := json.Unmarshal(wire.Content, &rawParts); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(wire.Content))
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '[' {
+			var parts []json.RawMessage
+			return json.Unmarshal(wire.Content, &parts)
+		}
+		var part contentPart
+		for dec.More() {
+			part = contentPart{}
+			if err := dec.Decode(&part); err != nil {
+				return err
+			}
+			if part.keep {
+				o.Content = append(o.Content, part.item)
+			}
+		}
+		if _, err := dec.Token(); err != nil {
 			return err
 		}
 	}
-	for _, raw := range rawParts {
-		var probe struct {
-			Type string `json:"type"`
-		}
-		_ = json.Unmarshal(raw, &probe)
-		if probe.Type == "output_text" {
-			var text struct {
-				Text *string `json:"text"`
-			}
-			if err := json.Unmarshal(raw, &text); err != nil {
-				return ErrInvalidResponse
-			}
-			o.Content = append(o.Content, ResponsesContentItem{Type: "output_text", Text: text.Text})
-			continue
-		}
-		var part ResponsesContentItem
-		if err := json.Unmarshal(raw, &part); err != nil {
-			part = ResponsesContentItem{Type: probe.Type}
-		}
-		o.Content = append(o.Content, part)
-	}
 	return nil
+}
+
+// contentPart decodes one output[].content[] element, materializing only the
+// parts that carry validation, extraction or Text() meaning.
+type contentPart struct {
+	item  ResponsesContentItem
+	probe struct {
+		Type string `json:"type"`
+	}
+	keep bool
+}
+
+func (p *contentPart) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &p.probe); err != nil {
+		return nil
+	}
+	if p.probe.Type == "output_text" {
+		var text struct {
+			Text *string `json:"text"`
+		}
+		if err := json.Unmarshal(data, &text); err != nil {
+			return ErrInvalidResponse
+		}
+		p.item = ResponsesContentItem{Type: "output_text", Text: text.Text}
+		p.keep = true
+		return nil
+	}
+	if !isResponsesMediaPartType(p.probe.Type) {
+		// Parts with no text or media semantics (empty objects, unknown
+		// types) affect neither validation, extraction nor Text(); dropping
+		// them keeps a body packed with tiny parts from amplifying memory.
+		return nil
+	}
+	if err := json.Unmarshal(data, &p.item); err != nil {
+		p.item = ResponsesContentItem{Type: p.probe.Type}
+	}
+	p.keep = true
+	return nil
+}
+
+// isResponsesMediaPartType reports the content part types handled by
+// ValidateResponsesAndMedia.
+func isResponsesMediaPartType(typ string) bool {
+	switch typ {
+	case "output_image", "input_image", "image_url",
+		"input_audio", "output_audio", "audio_url",
+		"input_file", "output_file", "file_url",
+		"input_video", "output_video", "video_url":
+		return true
+	}
+	return false
 }
 
 // Text returns every output[].content[] part with type "output_text"

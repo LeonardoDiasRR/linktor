@@ -204,6 +204,21 @@ func TestValidateResponsesAndMedia_IgnoresNonCompletedImageGeneration(t *testing
 		require.Equal(t, []MediaDiscard{{Index: 1, Reason: "invalid_media"}}, discarded)
 	})
 
+	t.Run("queued_malformed_output_text_is_invalid_media_and_keeps_valid_text", func(t *testing.T) {
+		raw := `{"status":"completed","output":[
+			{"type":"message","content":[{"type":"output_text","text":"ok"}]},
+			{"type":"image_generation_call","status":"queued","content":[{"type":"output_text","text":123}]}
+		]}`
+		var resp ResponsesResponse
+		require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+		require.Equal(t, "ok", resp.Text())
+		require.Equal(t, ResponsesOutputItem{Type: "image_generation_call"}, resp.Output[1])
+		files, discarded, err := ValidateResponsesAndMedia(&resp, "")
+		require.NoError(t, err)
+		require.Empty(t, files)
+		require.Equal(t, []MediaDiscard{{Index: 1, Reason: "invalid_media"}}, discarded)
+	})
+
 	t.Run("failed_and_in_progress_ignore_malformed_content_via_json", func(t *testing.T) {
 		zeros := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 		raw := `{"status":"completed","output":[
