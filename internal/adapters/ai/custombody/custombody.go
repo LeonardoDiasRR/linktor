@@ -147,18 +147,72 @@ type ResponsesResponse struct {
 	Usage      ResponsesUsage        `json:"usage"`
 }
 
-// ResponsesOutputItem is one entry of output[].
+// ResponsesOutputItem is one entry of output[]. Status/Result carry
+// image_generation_call output; Content carries message parts.
 type ResponsesOutputItem struct {
 	Type    string                 `json:"type"`
+	Status  string                 `json:"status,omitempty"`
+	Result  *string                `json:"result,omitempty"`
 	Content []ResponsesContentItem `json:"content"`
 }
 
-// ResponsesContentItem is one entry of output[].content[]. Text is a pointer
-// so a missing key or explicit null is distinguishable from an explicit empty
-// string (explicit "" is valid; missing/null is not).
+// URLValue decodes a media URL field that may be a JSON string or an object
+// carrying "url" (e.g. {"url": "https://..."}). Unknown shapes are ignored
+// instead of failing the whole response decode.
+type URLValue string
+
+func (v *URLValue) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*v = URLValue(s)
+		return nil
+	}
+	var obj struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		*v = URLValue(obj.URL)
+		return nil
+	}
+	*v = ""
+	return nil
+}
+
+// ResponsesContentItem is one entry of output[].content[]. Text is a pointer so
+// a missing key or explicit null is distinguishable from an explicit empty
+// string (explicit "" is valid; missing/null is not). Media fields mirror the
+// known Responses media parts; citations/annotations are never read.
 type ResponsesContentItem struct {
-	Type string  `json:"type"`
-	Text *string `json:"text"`
+	Type     string          `json:"type"`
+	Text     *string         `json:"text"`
+	ImageURL URLValue        `json:"image_url,omitempty"`
+	AudioURL URLValue        `json:"audio_url,omitempty"`
+	FileURL  URLValue        `json:"file_url,omitempty"`
+	VideoURL URLValue        `json:"video_url,omitempty"`
+	URL      URLValue        `json:"url,omitempty"`
+	FileData string          `json:"file_data,omitempty"`
+	Data     string          `json:"data,omitempty"`
+	Format   json.RawMessage `json:"format,omitempty"`
+	MimeType string          `json:"mime_type,omitempty"`
+	Filename string          `json:"filename,omitempty"`
+}
+
+// FormatMIME extracts a MIME from format when it is a string or {"type":...}.
+func (c ResponsesContentItem) FormatMIME() string {
+	if len(c.Format) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(c.Format, &s); err == nil {
+		return s
+	}
+	var obj struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(c.Format, &obj); err == nil {
+		return obj.Type
+	}
+	return ""
 }
 
 // ResponsesUsage is the Responses API token usage block.
@@ -166,6 +220,109 @@ type ResponsesUsage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
 	TotalTokens  int `json:"total_tokens"`
+}
+
+// UnmarshalJSON isolates malformed media in output[] without weakening the
+// envelope or strict decoding of message content.
+func (r *ResponsesResponse) UnmarshalJSON(data []byte) error {
+	type responseAlias ResponsesResponse
+	var decoded responseAlias
+	wire := struct {
+		*responseAlias
+		Output []json.RawMessage `json:"output"`
+	}{responseAlias: &decoded}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	for _, raw := range wire.Output {
+		var probe struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			continue
+		}
+		var item ResponsesOutputItem
+		if err := json.Unmarshal(raw, &item); err != nil {
+			if errors.Is(err, ErrInvalidResponse) {
+				return err
+			}
+			switch probe.Type {
+			case "image_generation_call":
+				// Keep its type for the extractor's invalid_media issue.
+				item = ResponsesOutputItem{Type: probe.Type}
+			case "message":
+				return err
+			default:
+				continue
+			}
+		}
+		decoded.Output = append(decoded.Output, item)
+	}
+	*r = ResponsesResponse(decoded)
+	return nil
+}
+
+// UnmarshalJSON decodes type and status before interpreting content. Content
+// is parsed part by part: a media part with a wrong-typed field is reduced to
+// its type with no payload (so validation discards only that part) instead of
+// failing the whole response. output_text decodes only text (strict: a
+// malformed text value fails the response) and ignores media fields, matching
+// the previous decoder. Non-terminal image_generation_call items (failed or
+// in_progress) return before content is parsed, so malformed content cannot
+// turn an ignored state into a malformed item.
+func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Type    string          `json:"type"`
+		Status  json.RawMessage `json:"status,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*o = ResponsesOutputItem{Type: wire.Type}
+	if wire.Type == "image_generation_call" && len(wire.Status) > 0 {
+		if err := json.Unmarshal(wire.Status, &o.Status); err != nil {
+			return err
+		}
+		if o.Status == "failed" || o.Status == "in_progress" {
+			return nil
+		}
+	}
+	if len(wire.Result) > 0 && string(wire.Result) != "null" {
+		var result string
+		if err := json.Unmarshal(wire.Result, &result); err == nil {
+			o.Result = &result
+		}
+	}
+	var rawParts []json.RawMessage
+	if len(wire.Content) > 0 && string(wire.Content) != "null" {
+		if err := json.Unmarshal(wire.Content, &rawParts); err != nil {
+			return err
+		}
+	}
+	for _, raw := range rawParts {
+		var probe struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(raw, &probe)
+		if probe.Type == "output_text" {
+			var text struct {
+				Text *string `json:"text"`
+			}
+			if err := json.Unmarshal(raw, &text); err != nil {
+				return ErrInvalidResponse
+			}
+			o.Content = append(o.Content, ResponsesContentItem{Type: "output_text", Text: text.Text})
+			continue
+		}
+		var part ResponsesContentItem
+		if err := json.Unmarshal(raw, &part); err != nil {
+			part = ResponsesContentItem{Type: probe.Type}
+		}
+		o.Content = append(o.Content, part)
+	}
+	return nil
 }
 
 // Text returns every output[].content[] part with type "output_text"
