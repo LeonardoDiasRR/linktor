@@ -145,6 +145,31 @@ type BotConfig struct {
 	ProviderAPIKeyUnavailable bool `json:"-"`
 }
 
+// Custom API styles for the custom provider (BotConfig.CustomAPIStyle).
+const (
+	CustomAPIStyleChatCompletions = "chat_completions"
+	CustomAPIStyleResponses       = "responses"
+)
+
+// ValidCustomAPIStyle reports whether style is empty (legacy default) or one
+// of the supported custom API styles.
+func ValidCustomAPIStyle(style string) bool {
+	switch style {
+	case "", CustomAPIStyleChatCompletions, CustomAPIStyleResponses:
+		return true
+	}
+	return false
+}
+
+// EffectiveCustomAPIStyle resolves the custom API style for runtime use:
+// "responses" when configured, otherwise the legacy default chat_completions.
+func (c BotConfig) EffectiveCustomAPIStyle() string {
+	if c.CustomAPIStyle == CustomAPIStyleResponses {
+		return CustomAPIStyleResponses
+	}
+	return CustomAPIStyleChatCompletions
+}
+
 // Bot represents an AI chatbot configuration
 type Bot struct {
 	ID        string         `json:"id"`
