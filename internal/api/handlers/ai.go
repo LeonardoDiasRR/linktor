@@ -312,7 +312,7 @@ func (h *AIHandler) GenerateResponse(c *gin.Context) {
 		return
 	}
 
-	RespondSuccess(c, response)
+	RespondSuccess(c, h.generateResponseUC.HTTPOutput(response))
 }
 
 // AnalyzeMessage analyzes a message for intent and sentiment
