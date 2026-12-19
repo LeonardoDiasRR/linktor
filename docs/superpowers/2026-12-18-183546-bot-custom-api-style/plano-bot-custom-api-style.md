@@ -17,7 +17,7 @@
 - Contrato de dados: `BotConfig.custom_api_style` (`json:"custom_api_style,omitempty"`): `"chat_completions"` | `"responses"`; ausente/vazio = `chat_completions` (legado). Sem migração (JSONB). Nenhum outro provedor muda.
 - Requests (`internal/api/handlers/bot.go`): `CreateBotRequest`, `UpdateBotRequest`/`UpdateBotConfigRequest` ganham `custom_api_style` (string / `*string`, somente custom). **Escrita custom-only com presença**: Create rejeita `custom_api_style` não vazio com provedor != custom → 400 `"custom_api_style is only supported by the custom provider"`; Update rejeita `input.CustomAPIStyle != nil` (campo presente, mesmo vazio) com provedor resultante != custom → 400 e só grava para custom; UpdateConfig rejeita `config.CustomAPIStyleSet == true` (campo presente no request, mesmo igual ao valor dormente ou vazio) com bot não-custom → 400; omissão no UpdateConfig é aceita e preserva o valor salvo dormente. Para custom, valor fora do conjunto → 400 em `validateCustomBotConfig`; vazio = legado. Em bot convertido para outro provedor o valor salvo fica dormente e não é herdado por outro provedor.
 - Snapshot/guarda atômica de estilo e provedor (mesmo padrão da URL): `BotConfig.OriginalCustomAPIStyle string` + `OriginalCustomAPIStyleSet bool` e `BotConfig.OriginalProvider string` + `OriginalProviderSet bool` (`json:"-"`) carregam o estilo e o provedor lidos antes da edição; `BotRepository.Update` compara `COALESCE(b.config ->> 'custom_api_style','')` com o snapshot de estilo e `b.provider` com o snapshot de provedor quando o respectivo snapshot está presente (senão ignora) e retorna 409 `"bot or custom endpoint changed; reload before saving"` quando nenhuma linha casa; `UpdateConfig` faz a checagem antecipada dos snapshots de estilo e provedor contra a leitura fresca, antes das validações (corrida handler→service → 409), e o handler do `PUT /config` propaga URL, estilo e provedor lidos. `Update`, `UpdateConfig` e `AddEscalationRule` preenchem os dois snapshots, de modo que uma regra salva ou um `PUT /config` obsoleto não restaura o estilo antigo nem o provedor antigo após uma conversão concorrente (URL e estilo dormente inalterados). `CustomAPIStyleSet bool` (`json:"-"`) é só a marca de presença do request no `UpdateConfig`.
-- Revisão da credencial salva: `BotConfig.custom_api_key_revision` (int, `omitempty`, não-secreto) conta as mudanças da credencial armazenada — Create com token inicia 1; o service faz o bump (`+1`) em token novo (não vazio/não redigido) ou tokenless; preservação mantém. `UpdateBotRequest.custom_api_key_revision` (`*int`, presença custom-only): presente em não-custom → 400 `"custom_api_key_revision is only supported by the custom provider"`; junto de token novo/tokenless → 400 `"custom_api_key_revision is only valid when preserving the stored credential"`; ausente → sem guarda (outros clientes não mudam). Em modo preservação, o service rejeita com 409 uma revisão ecoada divergente da lida (a sonda antiga nunca testou a credencial nova) e a guarda atômica SQL (`$20`/`$21`, `COALESCE(b.config ->> 'custom_api_key_revision','0')::int`) cobre a janela até o commit, ativa apenas em preservação. O admin ecoa a revisão carregada com o bot e vincula a chave de sonda a ela em modo manter-credencial.
+- Revisão da credencial salva: `BotConfig.custom_api_key_revision` (int, `omitempty`, não-secreto). Create com token inicia em 1. **Decisão da 13ª revisão (refina a atribuição do incremento na spec, linha 73):** em `Update`, `UpdateConfig` e `AddEscalationRule`, o serviço indica o modo de escrita e o `UPDATE` calcula a revisão da linha corrente: +1 em token novo (não vazio/não redigido) ou tokenless; preservação mantém o par atual. `RETURNING` devolve a revisão gravada. `UpdateBotRequest.custom_api_key_revision` (`*int`, presença custom-only): presente em não-custom → 400 `"custom_api_key_revision is only supported by the custom provider"`; junto de token novo/tokenless → 400 `"custom_api_key_revision is only valid when preserving the stored credential"`; ausente → sem guarda de revisão. Em preservação com eco (inclusive 0), divergência na leitura do serviço ou no `UPDATE` (`$20`/`$21`) → 409. O admin vincula a validação à revisão carregada e a ecoa no PUT.
 - Validação (`internal/api/handlers/ai.go`): `ValidateProviderModelsRequest.api_style` usa `json.RawMessage` para distinguir omissão de `null`. Qualquer campo presente em não-custom → 400 `"api_style is only supported by the custom provider"`; em custom só as strings `"chat_completions"`/`"responses"` são válidas. Omissão → estilo salvo do bot autorizado **somente se esse bot é `custom`**, senão `chat_completions`. O `/validate` usa `resolveCustomValidation`: carrega o `bot_id` autorizado uma vez, inclusive com `api_key` explícita ou `tokenless`; credencial é escolhida separadamente, mantendo a rejeição de novo destino sem chave nova nem tokenless. Só `/ai/custom-models` preserva a precedência da chave explícita sem consultar o bot (`resolveCustomDiscoveryToken` → `resolveCustomDiscoveryWithBot`). Fixtures usam chave válida `sk-test-key`.
 - Validação — `GET {baseURL}/models` continua a fonte da lista. A sonda usa o primeiro modelo; **com lista vazia, usa o `Model` não vazio do bot `custom` autorizado**, sucesso → 200 `models: []`; **sem modelo → 502** (não sonda). Chat envia `max_tokens: 1` e `"ping"`; Responses envia `max_output_tokens: 16` (`custombody.ResponsesMinOutputTokens`) e input equivalente. Ambas as sondas usam `custombody.ScanJSON` (duplicatas com folding Unicode do `encoding/json`); Responses compartilha também `ValidateResponses` com a inferência. No Chat, decodificar mensagens com `openai.ChatMessage`, exigir `choices` não vazio e primeira `message` objeto, sem `error` não nulo no topo nem nas escolhas. Falha → 502 sanitizado (`"custom endpoint returned an invalid response"` para scan/formato/texto, `"custom endpoint returned an unexpected response"` para status/erro/failed). A consulta do bot autorizado, GET `/models` e a sonda compartilham um único deadline total de 12 s (`customValidationTimeout`), abaixo do `WriteTimeout` de 15 s do servidor (`cmd/server/main.go:1834`), com margem para serializar a resposta; prazo esgotado ou contexto cancelado → 502, inclusive após sonda válida com leitura completa (guarda pós-leitura consultada via seam `validationCtxExpired`, testável de forma determinística — a janela CPU-only entre a leitura e a guarda não é alcançável por wall-clock).
 - Inferência (runtime): Chat Completions e Embeddings mantêm o scan literal só com chave (`custombody.ScanLegacyJSON`); `max_tokens` do Chat continua inalterado, inclusive abaixo de 16. Responses usa `POST {baseURL}/responses` (`model`, `input`, `max_output_tokens` com **mínimo 16**). `CreateResponse` usa `custombody.ScanJSON` inclusive em tokenless e `ValidateResponses`: rejeitar `failed`/`error` em HTTP 200 e credencial inclusive no texto concatenado; exigir `text` string em cada parte `output_text` e texto em uma parte ou no `output_text` do topo (ausente/`null` não equivale a `""` explícito). Mapear para `service.CompletionResponse`, preservando parcial válida `incomplete` com `FinishReason: "length"`. Egress policy existente, sem tentar outro endpoint.
@@ -50,12 +50,12 @@
 | `internal/adapters/ai/openai/custom_responses_test.go` | Testes do `Provider.Complete` (roteamento, clamp 16, falhas, token) — vermelho | 12 |
 | `internal/adapters/ai/openai/provider.go` | `ProviderConfig.CustomAPIStyle`; ramo `/responses` com clamp mínimo 16 | 13 |
 | `internal/application/service/custom_api_style_test.go` | Testes de persistência/validação de valor no service — vermelho | 14 |
-| `internal/application/service/bot.go` | (1) inputs + assign/validação + bump/409 da revisão da credencial; (2) guards Create/Update (incl. presença da revisão); (3) guard UpdateConfig por presença; (4) snapshots + `AddEscalationRule` + snapshot de revisão | 15, 17, 19, 21 |
+| `internal/application/service/bot.go` | (1) inputs, validação e revisão inicial; (2) guards Create/Update (incl. presença da revisão); (3) guard UpdateConfig por presença; (4) snapshots, `AddEscalationRule` e 409 apenas com eco para a revisão | 15, 17, 19, 21 |
 | `internal/application/service/custom_api_style_guard_test.go` | Testes custom-only de Create/Update — vermelho | 16 |
 | `internal/application/service/update_config_style_presence_test.go` | Testes de presença omitido×explícito no UpdateConfig — vermelho | 18 |
 | `internal/application/service/custom_api_style_snapshot_test.go` | Testes de snapshot/409 e regressão de `AddEscalationRule` — vermelho | 20 |
 | `internal/infrastructure/database/bot_custom_api_style_guard_integration_test.go` | Teste de integração da guarda SQL de estilo e provedor — vermelho | 22 |
-| `internal/infrastructure/database/bot_repo.go` | Guarda SQL de `custom_api_style`, `provider` e `custom_api_key_revision` (modo preservação) no `UPDATE` + conflito | 23 |
+| `internal/infrastructure/database/bot_repo.go` | `UPDATE` atômico de credencial/revisão, `RETURNING`, guardas de estilo, provedor e revisão (preservação com eco) + conflito | 23 |
 | `cmd/server/custom_provider_style_test.go` | Teste de wiring do provider por estilo — vermelho | 24 |
 | `cmd/server/main.go` | `buildCustomAIProvider` passa `CustomAPIStyle` efetivo | 25 |
 | `internal/api/handlers/bot_custom_style_requests_test.go` | Testes dos requests/handlers (incl. presença, snapshot e revisão da credencial 409/400) — vermelho | 26 |
@@ -110,7 +110,7 @@
 6. **Token final concatenado**: `ValidateResponses` checa `Text()` concatenado; Chat Completions intacto. Tasks 7-11.
 7. **Admin**: estilo no primeiro PUT (incl. conversão com `custom_api_style: "chat_completions"`), `/config` sem `custom_api_style`; com `pendingStyleValidation` ou identidade atual diferente da salva, Salvar depende de `validatedProbeKey === currentProbeKey`, inclusive se a primeira sonda de uma nova URL recebe 400 sem troca de estilo; o bloqueio incide só em Salvar/`handleSave` (`canSave`), mantendo Testar bot em `canSaveModel`. Falha ou mudança de URL/token/tokenless/estilo invalida o sucesso, sem perder o fallback do modelo salvo; ao voltar para custom, o rascunho divergente de `custom_api_style` é descartado e o estilo salvo é restaurado; Radix RadioGroup com foco visível e teste `Tab` + `ArrowLeft`. Em modo preservação a chave de sonda inclui a revisão da credencial salva e o PUT ecoa `custom_api_key_revision` (e2e do 409 com reload). Tasks 40-45.
 8. **TDD e higiene**: teste antes de cada implementação (vermelho registrado no arquivo de teste da task), um arquivo por task, imports completos, capturas sincronizadas, fixtures de chave válidas (`sk-test-key`), precedência da chave explícita em `/ai/custom-models`, verificação cruzada só no Checkpoint final.
-9. **Revisão da credencial salva não deixa sucesso antigo persistir credencial nova**: `custom_api_key_revision` (não-secreto) bumpado no Create (1) e em token novo/tokenless; presença custom-only com 400 (não-custom; junto de token novo/tokenless); 409 no service quando a revisão ecoada diverge da lida; guarda atômica SQL `$20`/`$21` ativa só em modo preservação; a chave de sonda do admin inclui a revisão em modo manter-credencial. Testes: serialização (Tasks 1/2), transitórios (Tasks 5/6), guards (Tasks 16/17), 409/bump no service (Tasks 20/21), integração SQL sem sobrescrever a credencial nova (Tasks 22/23), handler 409 (Tasks 26/27), e2e com 409 e reload (Task 40).
+9. **Uma validação antiga não autoriza salvar com outra credencial**: serialização (Tasks 1/2), transitórios (5/6), Create com token inicia em 1 (15), presença inválida → 400 (16/17), modos dos três escritores e 409 só por revisão ecoada divergente (20/21), incremento SQL concorrente, preservação sem eco e guarda `$20`/`$21` com eco (22/23), handler 409 (26/27), e2e com 409, reload, nova validação e retry parcial (40/44/45).
 
 ---
 
@@ -515,7 +515,7 @@ Expected: PASS.
 	// CustomAPIStyle selects the custom endpoint API: "chat_completions" or
 	// "responses". Empty means the legacy default chat_completions.
 	CustomAPIStyle string `json:"custom_api_style,omitempty"`
-	// CustomAPIKeyRevision is a non-secret counter bumped by the service
+	// CustomAPIKeyRevision is a non-secret counter advanced by the SQL UPDATE
 	// whenever the stored custom credential changes. The admin echoes it back
 	// on save so a cross-session token replacement cannot ride an old probe
 	// success (the backend 409s instead). Never holds key material.
@@ -789,7 +789,7 @@ func ValidateResponses(resp *ResponsesResponse, apiKey string) error {
 
 **Interfaces:**
 - Consumes: `Bot`/`CustomAPIStyle` (Task 36); textos de `en.json` (Task 37).
-- Produces (Tasks 41-45 verificam): cenários: campo só para custom; default `responses` e reset provado mudando antes para `Chat Completions`; teclado `Tab` (foco no radio marcado + rótulo com `focus-within:ring-2`) + `ArrowLeft`; [Validar] envia `api_style` e `bot_id` em custom (inclusive com token digitado ou tokenless); migração de provedor com `filter({ hasText })` (dois comboboxes no modal); bot legado `chat_completions`; padrão salvo em `PUT /bots/:id` (não em `/config`); Salvar bloqueado antes da sonda e após 502; fallback do modelo salvo liberado após validar; editar URL/token após sucesso re-bloqueia Salvar até nova sonda; validar bot existente após alteração independente (sem troca de estilo/provedor) e editar o token re-bloqueia Salvar até revalidar; Test Bot permanece habilitado enquanto Salvar está bloqueado por validação pendente; lista vazia + token digitado/tokenless mantêm `bot_id` e liberam Salvar; save em modo preservação ecoa `custom_api_key_revision` e um 409 de revisão obsoleta (token trocado por outra sessão) é exibido, liberando após reload com a revisão nova; conversão OpenAI→custom envia `custom_api_style: "chat_completions"`; conversão com `responses` dormente envia `responses`; reconversão custom→outro→custom exige validar sem auto-load; reconversão com rascunho divergente restaura o padrão salvo e exige validar; save parcial com estilo no primeiro PUT e retry sem campos custom; paridade de normalização.
+- Produces (Tasks 41-45 verificam): cenários: campo só para custom; default `responses` e reset provado mudando antes para `Chat Completions`; teclado `Tab` (foco no radio marcado + rótulo com `focus-within:ring-2`) + `ArrowLeft`; [Validar] envia `api_style` e `bot_id` em custom (inclusive com token digitado ou tokenless); migração de provedor com `filter({ hasText })` (dois comboboxes no modal); bot legado `chat_completions`; padrão salvo em `PUT /bots/:id` (não em `/config`); Salvar bloqueado antes da sonda e após 502; fallback do modelo salvo liberado após validar; editar URL/token após sucesso re-bloqueia Salvar até nova sonda; validar bot existente após alteração independente (sem troca de estilo/provedor) e editar o token re-bloqueia Salvar até revalidar; Test Bot permanece habilitado enquanto Salvar está bloqueado por validação pendente; lista vazia + token digitado/tokenless mantêm `bot_id` e liberam Salvar; preservação ecoa `custom_api_key_revision`, troca concorrente após a sonda gera 409 e repetir a troca de estilo após reload exige nova validação; conversão OpenAI→custom envia `custom_api_style: "chat_completions"`; conversão com `responses` dormente envia `responses`; reconversão custom→outro→custom exige validar sem auto-load; reconversão com rascunho divergente restaura o padrão salvo e exige validar; save parcial com estilo no primeiro PUT e retry enviando apenas a revisão retornada em `PUT /bots/:id` e os campos pendentes em `/config`; paridade de normalização.
 
 - [ ] **Step 1: Substituir o arquivo** pelo conteúdo completo:
 
@@ -1156,7 +1156,7 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toEqual([{ custom_api_style: 'responses' }])
+      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_style: 'responses', custom_api_key_revision: 0 }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -1234,7 +1234,7 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toHaveLength(0)
+      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -1286,7 +1286,7 @@ test.describe('Bots — custom provider', () => {
 
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toHaveLength(0)
+      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_key_revision: 0 }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -1422,7 +1422,7 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
       await saveChangesButton(page).click()
       await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toEqual([{ custom_api_style: 'responses' }])
+      await expect.poll(() => caps.botPuts).toEqual([{ custom_api_style: 'responses', custom_api_key_revision: 0 }])
       expect(caps.configPuts).toHaveLength(0)
     })
 
@@ -1533,14 +1533,14 @@ test.describe('Bots — custom provider', () => {
       await expect(saveChangesButton(page)).toBeEnabled()
     })
 
-    test('stale credential revision surfaces 409 and reload unblocks save', async ({ page }) => {
+    test('stale credential revision surfaces 409 and requires a new probe after reload', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
-      const bot = customBot('https://api.exemplo.com/v1', 'responses')
+      const discovery: Body[] = []
+      const baseUrl = 'https://api.exemplo.com/v1'
+      const bot = customBot(baseUrl, 'chat_completions')
       bot.config.custom_api_key_revision = 3
       await mockBotDetail(page, bot, caps)
-      // Registered after mockBotDetail so it takes precedence for PUTs. A
-      // preserve-mode save echoes the loaded revision; the backend 409s here
-      // because another session already replaced the token (revision 4).
+      await mockValidate(page, discovery)
       await page.route('**/api/v1/bots/bot-1', async (route) => {
         if (route.request().method() !== 'PUT') {
           await route.fallback()
@@ -1548,31 +1548,44 @@ test.describe('Bots — custom provider', () => {
         }
         const body = JSON.parse(route.request().postData() ?? '{}') as Body
         caps.botPuts.push(body)
-        if (body.custom_api_key_revision === 3) {
+        if (body.custom_api_key_revision !== bot.config.custom_api_key_revision) {
           await fulfillJson(route, {
             success: false,
             error: { code: '409', message: 'bot or custom endpoint changed; reload before saving' },
           }, 409)
           return
         }
+        if (body.custom_api_style === 'responses') bot.config.custom_api_style = 'responses'
         await fulfillJson(route, { success: true, data: bot })
       })
       await openBotDetail(page)
 
-      // Unrelated change enables Save; the preserve-mode save echoes revision 3.
-      await page.locator('input[type="number"]').first().fill('2048')
+      const probe = { base_url: baseUrl, bot_id: 'bot-1', api_style: 'responses' }
+      const switchAndValidate = async (count: number) => {
+        await expect(page.getByRole('radio', { name: 'Chat Completions' })).toHaveAttribute('aria-checked', 'true')
+        await page.getByText('Responses', { exact: true }).click()
+        await expect(saveChangesButton(page)).toBeDisabled()
+        expect(discovery).toHaveLength(count - 1)
+        await validateButton(page).click()
+        await expect.poll(() => discovery).toEqual(Array(count).fill(probe))
+        await expect(saveChangesButton(page)).toBeEnabled()
+      }
+      await switchAndValidate(1)
+      bot.config.custom_api_key_revision = 4 // Another session replaces the token after validation.
       await saveChangesButton(page).click()
       await expect(page.getByText('bot or custom endpoint changed; reload before saving').first()).toBeVisible()
-      expect(caps.botPuts.at(-1)?.custom_api_key_revision).toBe(3)
+      const stale = { custom_api_style: 'responses', custom_api_key_revision: 3 }
+      expect(caps.botPuts).toEqual([stale])
+      expect(caps.configPuts).toHaveLength(0)
 
-      // The token edit happened in another session: after reloading, the bot
-      // comes back with the bumped revision and the same save succeeds.
-      bot.config.custom_api_key_revision = 4
-      await openBotDetail(page)
-      await page.locator('input[type="number"]').first().fill('4096')
+      await page.reload()
+      await switchAndValidate(2)
       await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([stale, { ...stale, custom_api_key_revision: 4 }])
       await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts.at(-1)?.custom_api_key_revision).toBe(4)
+      await page.reload()
+      await expect(page.getByRole('radio', { name: 'Responses' })).toHaveAttribute('aria-checked', 'true')
+      expect(caps.configPuts).toHaveLength(0)
     })
 
     test('empty list validation keeps bot_id with typed token', async ({ page }) => {
@@ -1646,6 +1659,8 @@ test.describe('Bots — custom provider', () => {
                 typeof body.custom_base_url === 'string' ? body.custom_base_url : saved.config.custom_base_url,
               custom_api_key:
                 typeof body.custom_api_key === 'string' ? '__redacted__' : saved.config.custom_api_key,
+              custom_api_key_revision:
+                (saved.config.custom_api_key_revision ?? 0) + (typeof body.custom_api_key === 'string' ? 1 : 0),
               ...(typeof body.custom_api_style === 'string'
                 ? { custom_api_style: body.custom_api_style as 'chat_completions' | 'responses' }
                 : {}),
@@ -1698,7 +1713,8 @@ test.describe('Bots — custom provider', () => {
       await saveChangesButton(page).click()
       await expect.poll(() => caps.configPuts.length).toBe(2)
       await expect(saveChangesButton(page)).toBeDisabled()
-      expect(caps.botPuts).toHaveLength(1)
+      expect(caps.botPuts).toHaveLength(2)
+      expect(caps.botPuts[1]).toEqual({ custom_api_key_revision: 1 })
       expect(caps.configPuts).toEqual([{ max_tokens: 2048 }, { max_tokens: 2048 }])
       for (const payload of caps.configPuts) {
         expect(payload).not.toHaveProperty('custom_api_key')
@@ -2841,7 +2857,7 @@ func TestProvider_Complete_CustomResponsesErrorSanitized(t *testing.T) {
 - Produces (Tasks 16-19 consomem): `CreateBotInput.CustomAPIStyle string`; `UpdateBotInput.CustomAPIStyle *string`; `UpdateBotInput.CustomAPIKeyRevision *int` (eco da revisão da credencial salva carregada com o bot; presença custom-only, Task 17); Create grava `bot.Config.CustomAPIStyle = input.CustomAPIStyle` e inicia `bot.Config.CustomAPIKeyRevision = 1` quando `input.CustomAPIKey != ""`; Update aplica `*input.CustomAPIStyle` quando não-nil; `validateCustomBotConfig` (somente custom) valida `entity.ValidCustomAPIStyle` → 400 `"invalid custom_api_style: must be chat_completions or responses"`.
 
 - [ ] **Step 1:** Em `CreateBotInput`, adicionar após `CustomAPIKey`: `CustomAPIStyle string // "chat_completions" | "responses"; empty = legacy chat_completions`; em `UpdateBotInput`, após `CustomBaseURL`: `CustomAPIStyle *string` e `CustomAPIKeyRevision *int`.
-- [ ] **Step 2:** Em `Create`, após `bot.Config.CustomAPIKey = input.CustomAPIKey`: `bot.Config.CustomAPIStyle = input.CustomAPIStyle` e, quando `input.CustomAPIKey != ""`, `bot.Config.CustomAPIKeyRevision = 1` (contador não-secreto da credencial armazenada; Task 21 faz o bump nas atualizações).
+- [ ] **Step 2:** Em `Create`, após `bot.Config.CustomAPIKey = input.CustomAPIKey`: `bot.Config.CustomAPIStyle = input.CustomAPIStyle` e, quando `input.CustomAPIKey != ""`, `bot.Config.CustomAPIKeyRevision = 1` (contador não-secreto da credencial armazenada; o SQL da Task 23 incrementa nas atualizações).
 - [ ] **Step 3:** Em `Update`, após `if input.CustomBaseURL != nil { ... }`:
 
 ```go
@@ -2869,7 +2885,7 @@ func TestProvider_Complete_CustomResponsesErrorSanitized(t *testing.T) {
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` — imports (l.25-26 e tipos l.58-72), realocar `const [config, setConfig]` (l.362 → após `modelsRequestRef`, l.243), estados/derivações (l.243-327), efeito de auto-load (l.335-359), `clearDiscovery` (l.247-253), `resetModelDraft` (l.377-386), guarda de `handleSave` (l.484), `handleValidate` (l.526-566), botão Testar bot (l.658) e Salvar (l.674), `onValueChange` do provedor (l.742-752), JSX entre o select de provedor (l.765) e o `div space-y-4` (l.767). Depende das Tasks 42/43 apenas para serializar as execuções Playwright que compartilham o `webServer` na porta 3000 (`playwright.config.ts:20–24`); a página de criação não é consumida por este arquivo.
 
-**Verify:** em `web/admin`: `node node_modules/typescript/bin/tsc --noEmit --incremental false --pretty false` — PASS (`canSaveModel` declarado antes de `canSave`); `npx playwright test e2e/bots-custom.spec.ts --grep "changed API style stays|saved Responses bot loads|rejects URLs the backend refuses|reconverts an existing custom bot|blocks save after 400|re-blocks save|stale credential revision|empty list validation keeps bot_id"` — PASS (subset da Task 40: editar só URL antes de qualquer sonda bem-sucedida → Salvar bloqueado antes de [Validar] e após 400, enquanto Test Bot permanece habilitado; corrigir credencial libera Salvar e novas edições re-bloqueiam. Cobre também 502, reconversão sem/com rascunho divergente e editar token após validar sem trocar estilo. A persistência no primeiro PUT fecha na Task 45).
+**Verify:** em `web/admin`: `node node_modules/typescript/bin/tsc --noEmit --incremental false --pretty false` — PASS (`canSaveModel` declarado antes de `canSave`); `npx playwright test e2e/bots-custom.spec.ts --grep "changed API style stays|saved Responses bot loads|rejects URLs the backend refuses|reconverts an existing custom bot restoring|blocks save after 400|re-blocks save|empty list validation keeps bot_id"` — PASS (502, reconversão com rascunho divergente, URL inválida, 400, edição após validar, fallback e Test Bot). Reservar os testes que exigem eco no PUT, inclusive reconversão com save e conflito 409, para a Task 45.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -3323,16 +3339,12 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 	assert.Equal(t, entity.AIProviderOpenAI, stored.Provider, "conversion must not be reverted")
 	assert.Equal(t, "modelo-1", stored.Model, "stale write must not apply")
 
-	// Credential revision guard: a save that still assumes the old stored
-	// token (probed before another session replaced it) must 409 without
-	// overwriting the newer credential or applying the stale write. The
-	// bump itself is service-layer (Task 21); the repository receives the
-	// ready value, so this test seeds the revisions explicitly.
+	// Only Create supplies an absolute revision. Both writers read revision 1.
 	revBot := &entity.Bot{
 		ID: uuid.New().String(), TenantID: tenantID, Name: "bot-revision-guard",
 		Type: entity.BotTypeAI, Provider: entity.AIProviderCustom, Model: "modelo-1",
 		Config: entity.BotConfig{
-			CustomBaseURL: "https://api.exemplo.com/v1", CustomAPIKey: "sk-um",
+			CustomBaseURL: "https://api.exemplo.com/v1", CustomAPIKey: "sk-token-1",
 			CustomAPIStyle: entity.CustomAPIStyleResponses, CustomAPIKeyRevision: 1,
 		},
 	}
@@ -3341,26 +3353,28 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, storedRev.Config.CustomAPIKeyRevision)
 
-	// Concurrent session replaces the stored token (the service bumps the
-	// revision to 2 before handing the entity to the repository).
+	second := *storedRev
 	replaced := *storedRev
-	replaced.Config.CustomAPIKey = "sk-novo"
-	replaced.Config.CustomAPIKeyRevision = 2
+	replaced.Config.CustomAPIKey = "sk-token-2"
 	replaced.Config.OriginalCustomAPIStyle = storedRev.Config.CustomAPIStyle
 	replaced.Config.OriginalCustomAPIStyleSet = true
 	replaced.Config.OriginalProvider = string(storedRev.Provider)
 	replaced.Config.OriginalProviderSet = true
 	require.NoError(t, repo.Update(ctx, &replaced))
+	require.Equal(t, 2, replaced.Config.CustomAPIKeyRevision)
 	storedRev, err = repo.FindByID(ctx, revBot.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 2, storedRev.Config.CustomAPIKeyRevision)
+	require.Equal(t, 2, storedRev.Config.CustomAPIKeyRevision)
+	require.Equal(t, "sk-token-2", storedRev.Config.CustomAPIKey)
 
-	// Stale writer echoes revision 1 while preserving the credential: the
-	// atomic guard must reject it.
+	// The probe observed token 2. The second writer still has snapshot 1.
 	staleRev := *storedRev
+	second.Config.CustomAPIKey = "sk-token-3"
+	require.NoError(t, repo.Update(ctx, &second))
+	require.Equal(t, 3, second.Config.CustomAPIKeyRevision)
 	staleRev.Model = "modelo-obsoleto"
 	staleRev.Config.CustomAPIKey = "" // preserve mode
-	staleRev.Config.OriginalCustomAPIKeyRevision = 1
+	staleRev.Config.OriginalCustomAPIKeyRevision = storedRev.Config.CustomAPIKeyRevision
 	staleRev.Config.OriginalCustomAPIKeyRevisionSet = true
 	staleRev.Config.OriginalCustomAPIStyle = storedRev.Config.CustomAPIStyle
 	staleRev.Config.OriginalCustomAPIStyleSet = true
@@ -3375,7 +3389,67 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 	storedRev, err = repo.FindByID(ctx, revBot.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "modelo-1", storedRev.Model, "stale write must not apply")
-	assert.Equal(t, 2, storedRev.Config.CustomAPIKeyRevision, "newer credential must be preserved")
+	require.Equal(t, 3, storedRev.Config.CustomAPIKeyRevision)
+	require.Equal(t, "sk-token-3", storedRev.Config.CustomAPIKey)
+
+	// Concurrent replacements must return distinct committed revisions.
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	writers := [2]entity.Bot{*storedRev, *storedRev}
+	for i, key := range []string{"sk-token-A", "sk-token-B"} {
+		writers[i].Config.CustomAPIKey = key
+		go func(b *entity.Bot) {
+			<-start
+			results <- repo.Update(ctx, b)
+		}(&writers[i])
+	}
+	close(start)
+	errA, errB := <-results, <-results
+	require.NoError(t, errA)
+	require.NoError(t, errB)
+	require.ElementsMatch(t, []int{4, 5}, []int{
+		writers[0].Config.CustomAPIKeyRevision, writers[1].Config.CustomAPIKeyRevision,
+	})
+	winner := writers[0]
+	if winner.Config.CustomAPIKeyRevision != 5 {
+		winner = writers[1]
+	}
+	// Update without echo, UpdateConfig and AddEscalationRule all pass a
+	// stale config through the same SQL, with no revision guard.
+	staleRev.Config.OriginalCustomAPIKeyRevisionSet = false
+	for _, mode := range []string{"update", "config", "rule"} {
+		write := staleRev
+		switch mode {
+		case "update":
+			write.Config.CustomAPIKey = entity.RedactedSecret
+		case "config":
+			write.Config.SystemPrompt = "config edit"
+		case "rule":
+			write.AddEscalationRule(entity.EscalationRule{})
+		}
+		require.NoError(t, repo.Update(ctx, &write))
+		require.Equal(t, 5, write.Config.CustomAPIKeyRevision)
+		current, err := repo.FindByID(ctx, write.ID)
+		require.NoError(t, err)
+		require.Equal(t, 5, current.Config.CustomAPIKeyRevision)
+		require.Equal(t, winner.Config.CustomAPIKey, current.Config.CustomAPIKey)
+	}
+	// /config replacement and explicit tokenless, both from stale input.
+	config := staleRev
+	config.Config.CustomAPIKey = "sk-config-new"
+	require.NoError(t, repo.Update(ctx, &config))
+	require.Equal(t, 6, config.Config.CustomAPIKeyRevision)
+	current, err := repo.FindByID(ctx, config.ID)
+	require.NoError(t, err)
+	require.Equal(t, "sk-config-new", current.Config.CustomAPIKey)
+	require.Equal(t, 6, current.Config.CustomAPIKeyRevision)
+	clear := staleRev
+	clear.Config.ClearCustomAPIKey = true
+	require.NoError(t, repo.Update(ctx, &clear))
+	current, err = repo.FindByID(ctx, clear.ID)
+	require.NoError(t, err)
+	require.Empty(t, current.Config.CustomAPIKey)
+	require.Equal(t, 7, current.Config.CustomAPIKeyRevision)
 }
 ```
 
@@ -3390,7 +3464,7 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` — `handleSave` (l.483-519): destructuring do config e `botPayload`.
 
-**Verify:** em `web/admin`: `node node_modules/typescript/bin/tsc --noEmit --incremental false --pretty false` — PASS; `npx playwright test e2e/bots-custom.spec.ts --grep "edit detail"` — PASS (edição, incluindo conversão/reconversão e persistência no primeiro PUT). O arquivo inteiro, incluindo `create dialog` da Task 43, roda no Checkpoint final.
+**Verify:** em `web/admin`: `node node_modules/typescript/bin/tsc --noEmit --incremental false --pretty false` — PASS; `npx playwright test e2e/bots-custom.spec.ts --grep "edit detail"` — PASS (inclui `stale credential revision`: validar → 409 → reload → trocar estilo → validar novamente → salvar com revisão nova; inclui também conversão, reconversão e retry parcial com eco). O arquivo inteiro, incluindo `create dialog` da Task 43, roda no Checkpoint final.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -3501,7 +3575,7 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 
 **Interfaces:**
 - Consumes: `BotConfig.OriginalCustomAPIStyle`/`Set` e `OriginalProvider`/`Set` (Task 6); teste da Task 22.
-- Produces: guardas de estilo e provedor no `UPDATE` (`AND (NOT $16::boolean OR COALESCE(b.config ->> 'custom_api_style', '') = $17)` e `AND (NOT $18::boolean OR b.provider = $19)`) e guarda de revisão da credencial (`AND (NOT $20::boolean OR COALESCE(b.config ->> 'custom_api_key_revision', '0')::int = $21)`, ativa apenas quando o update preserva a credencial armazenada); quando um snapshot diverge, `RowsAffected()==0` → `ErrCodeConflict` `"bot or custom endpoint changed; reload before saving"`.
+- Produces: `BotRepository.Update` aplica as guardas de estilo, provedor e revisão (só com eco em preservação), grava token e revisão atomicamente e devolve a revisão efetivamente salva em `bot.Config.CustomAPIKeyRevision`. Um conflito de snapshot resulta em `pgx.ErrNoRows` → `ErrCodeConflict`.
 
 - [ ] **Step 1: Calcular snapshot** (perto de `expectedURL`):
 
@@ -3524,11 +3598,20 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 	// preserves the stored credential: a save that keeps the token assumes the
 	// probed one is still stored, and a cross-session replacement must 409.
 	// A write that replaces or clears the credential needs no revision guard.
-	expectedRevision := bot.Config.CustomAPIKeyRevision
+	expectedRevision := bot.Config.OriginalCustomAPIKeyRevision
 	revisionGuard := bot.Config.OriginalCustomAPIKeyRevisionSet && preserveToken && !clearToken
-	if revisionGuard {
-		expectedRevision = bot.Config.OriginalCustomAPIKeyRevision
-	}
+```
+
+- [ ] **Step 1b: Atualizar o par credencial/revisão no mesmo `SET`.** Trocar `config = CASE` por `config = (CASE` e substituir apenas o `END,` externo antes de `status = $8` pelo trecho abaixo. Manter os três ramos de segredo intactos. `$7` é `preserveToken` (vazio ou redigido); é falso tanto na substituição como na remoção `$6`. Descartar qualquer contador de `$5`; manter a ausência do campo em configs legadas sem revisão. O PostgreSQL recalcula sobre a linha corrente após esperar por outro escritor.
+
+```sql
+			END - 'custom_api_key_revision') || CASE
+				WHEN $7::boolean AND b.config ->> 'custom_api_key_revision' IS NULL
+					THEN '{}'::jsonb
+				ELSE jsonb_build_object('custom_api_key_revision',
+					COALESCE((b.config ->> 'custom_api_key_revision')::int, 0)
+					+ CASE WHEN $7::boolean THEN 0 ELSE 1 END)
+			END,
 ```
 
 - [ ] **Step 2: Estender o `WHERE`**:
@@ -3540,18 +3623,32 @@ func TestBotRepository_Update_CustomAPIStyleSnapshotGuard(t *testing.T) {
 			AND (NOT $16::boolean OR COALESCE(b.config ->> 'custom_api_style', '') = $17)
 			AND (NOT $18::boolean OR b.provider = $19)
 			AND (NOT $20::boolean OR COALESCE(b.config ->> 'custom_api_key_revision', '0')::int = $21)
+		RETURNING COALESCE((b.config ->> 'custom_api_key_revision')::int, 0)
 ```
 
-  e acrescentar `styleGuard, expectedStyle, providerGuard, expectedProvider, revisionGuard, expectedRevision` ao final dos argumentos de `Exec`. Atualizar também o comentário do bloco de guarda explicando que `$18`/`$19` garantem que um `PUT /config` obsoleto não restaure o provedor antigo após uma conversão concorrente e que `$20`/`$21` garantem que um save em modo preservação não avance por cima de uma credencial trocada por outra sessão.
+  Documentar `$18`/`$19` (conversão de provedor) e `$20`/`$21` (revisão ecoada). O `RETURNING` fornece a revisão do primeiro PUT ao admin, inclusive no retry parcial.
 
-- [ ] **Step 3: Detecção de conflito** — substituir o miolo de `if result.RowsAffected() == 0`:
+- [ ] **Step 3: Detecção de conflito** — em `Update`, substituir de `result, err := r.db.Pool.Exec` até o retorno final, mantendo o fechamento da função. `pgx` já está importado:
 
 ```go
+	err = r.db.Pool.QueryRow(ctx, query,
+		bot.Name, string(bot.Type), string(bot.Provider), bot.Model, config,
+		clearToken, preserveToken, string(bot.Status), pq.Array(bot.Channels),
+		bot.UpdatedAt, bot.ID, bot.TenantID, expectedURL, preserveProviderKey,
+		clearProviderKey, styleGuard, expectedStyle, providerGuard, expectedProvider,
+		revisionGuard, expectedRevision,
+	).Scan(&bot.Config.CustomAPIKeyRevision)
+	if err == pgx.ErrNoRows {
 		urlGuardByCaller := (preserveToken || clearToken) && (bot.Config.OriginalCustomBaseURLSet || bot.Config.CustomBaseURL != "")
 		if urlGuardByCaller || styleGuard || providerGuard || revisionGuard {
 			return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 		}
 		return errors.New(errors.ErrCodeNotFound, "bot not found")
+	}
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update bot")
+	}
+	return nil
 ```
 
 - [ ] **Step 4: Rodar a verificação** (`Verify`).
@@ -3822,7 +3919,7 @@ func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AI
 **Files:**
 - Create: `internal/application/service/custom_api_style_snapshot_test.go` — único arquivo desta task.
 
-**Verify:** `go test ./internal/application/service/ -run 'TestBotService_CustomAPIStyleSnapshot|TestBotService_AddEscalationRulePreservesStyle|TestBotService_Update_CustomAPIKeyRevisionGuard' -count=1` — **Expected: FAIL** (sem snapshot/guarda, `AddEscalationRule` sob rotação concorrente sobrescreve o estilo novo; `UpdateConfig` não detecta snapshot divergente, conversão concorrente de provedor nem snapshot de provedor obsoleto do handler; `Update` não conflita revisão de credencial obsoleta nem faz o bump ao trocar o token). Task 21 fecha o verde.
+**Verify:** `go test ./internal/application/service/ -run 'TestBotService_CustomAPIStyleSnapshot|TestBotService_AddEscalationRulePreservesStyle|TestBotService_Update_CustomAPIKeyRevisionGuard' -count=1` — **Expected: FAIL** (faltam snapshots de estilo/provedor, checagem de revisão obsoleta e snapshot com eco). Task 21 fecha o verde. Conferir no mock os modos enviados pelos três escritores; a Task 22 testa o incremento real.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -4088,27 +4185,54 @@ func TestBotService_Update_CustomAPIKeyRevisionGuard(t *testing.T) {
 		_, err := svc.Update(ctx, "bot-rev-2", &UpdateBotInput{CustomAPIKeyRevision: &fresh, SystemPrompt: &prompt})
 		require.NoError(t, err)
 		assert.Equal(t, "novo prompt", botRepo.Bots["bot-rev-2"].Config.SystemPrompt)
+		require.True(t, botRepo.LastUpdate.Config.OriginalCustomAPIKeyRevisionSet)
+		require.Equal(t, fresh, botRepo.LastUpdate.Config.OriginalCustomAPIKeyRevision)
 
 		prompt2 := "sem revisao"
 		_, err = svc.Update(ctx, "bot-rev-2", &UpdateBotInput{SystemPrompt: &prompt2})
 		require.NoError(t, err)
 		assert.Equal(t, "sem revisao", botRepo.Bots["bot-rev-2"].Config.SystemPrompt)
+		require.False(t, botRepo.LastUpdate.Config.OriginalCustomAPIKeyRevisionSet)
+		require.Zero(t, botRepo.LastUpdate.Config.OriginalCustomAPIKeyRevision)
 	})
 
-	t.Run("writing a new token bumps the revision", func(t *testing.T) {
-		botRepo := NewMockBotRepository()
-		bot := entity.NewBot("tenant-1", "Custom Bot 3", entity.BotTypeAI, entity.AIProviderCustom, "modelo-1")
-		bot.ID = "bot-rev-3"
-		bot.Config.CustomBaseURL = "https://api.exemplo.com/v1"
-		bot.Config.CustomAPIKeyRevision = 2
-		botRepo.Bots["bot-rev-3"] = bot
-
-		svc := newTestBotService(botRepo, nil, envCredFactory())
-		newKey := "nk-token-novo-9"
-		_, err := svc.Update(ctx, "bot-rev-3", &UpdateBotInput{CustomAPIKey: &newKey})
-		require.NoError(t, err)
-		assert.Equal(t, 3, botRepo.Bots["bot-rev-3"].Config.CustomAPIKeyRevision, "stored credential change must bump the counter")
-	})
+	for _, tc := range []struct {
+		path, key string
+		clear bool
+	}{
+		{"update", "sk-token-new", false}, {"update", "", true},
+		{"config", "sk-token-new", false}, {"config", "", true},
+		{"config", "", false}, {"rule", "", false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			bot := seedCustomStyleBot(entity.CustomAPIStyleResponses)
+			bot.Config.CustomAPIKey = "sk-token-old"
+			bot.Config.CustomAPIKeyRevision = 2
+			svc, repo := newStyleGuardedService(bot, "")
+			var err error
+			switch tc.path {
+			case "update":
+				_, err = svc.Update(ctx, bot.ID, &UpdateBotInput{CustomAPIKey: &tc.key, Tokenless: tc.clear})
+			case "config":
+				cfg := bot.Config
+				cfg.CustomAPIKey, cfg.ClearCustomAPIKey = tc.key, tc.clear
+				err = svc.UpdateConfig(ctx, bot.ID, cfg, nil)
+			case "rule":
+				err = svc.AddEscalationRule(ctx, bot.ID, entity.EscalationRule{})
+			}
+			require.NoError(t, err)
+			require.NotNil(t, repo.LastUpdate)
+			got := repo.LastUpdate.Config
+			require.False(t, got.OriginalCustomAPIKeyRevisionSet)
+			require.Equal(t, 2, got.CustomAPIKeyRevision, "only SQL advances the counter")
+			require.Equal(t, tc.clear, got.ClearCustomAPIKey)
+			if tc.key == "" && !tc.clear {
+				require.Contains(t, []string{"", entity.RedactedSecret}, got.CustomAPIKey)
+			} else {
+				require.Equal(t, tc.key, got.CustomAPIKey)
+			}
+		})
+	}
 }
 ```
 
@@ -4133,7 +4257,7 @@ func TestBotService_Update_CustomAPIKeyRevisionGuard(t *testing.T) {
 
 **Interfaces:**
 - Consumes: testes das Tasks 18/20.
-- Produces: `Update` captura `oldStyle := bot.Config.CustomAPIStyle`, `oldProvider := loaded.Provider` e `oldRevision := bot.Config.CustomAPIKeyRevision`, preenchendo `bot.Config.OriginalCustomAPIStyle = oldStyle; bot.Config.OriginalCustomAPIStyleSet = true`, `bot.Config.OriginalProvider = string(oldProvider); bot.Config.OriginalProviderSet = true` e `bot.Config.OriginalCustomAPIKeyRevision = oldRevision; bot.Config.OriginalCustomAPIKeyRevisionSet = true`; `Update` rejeita antes das validações `input.CustomAPIKeyRevision != nil && *input.CustomAPIKeyRevision != oldRevision` com 409 (o save assume uma sonda feita contra uma credencial que outra sessão já trocou) e faz o bump do contador (`oldRevision + 1`) quando a credencial armazenada muda (token novo ou tokenless); `UpdateConfig` captura `oldStyle`, rejeita antes das validações `config.OriginalCustomAPIStyleSet && config.OriginalCustomAPIStyle != oldStyle` e `config.OriginalProviderSet && config.OriginalProvider != string(loaded.Provider)` com 409 `"bot or custom endpoint changed; reload before saving"` (corrida handler→service), e após `bot.Config = config` preenche os snapshots com `oldStyle` e `loaded.Provider`; `AddEscalationRule` preenche `updated.Config.OriginalCustomAPIStyle = bot.Config.CustomAPIStyle; updated.Config.OriginalCustomAPIStyleSet = true` e `updated.Config.OriginalProvider = string(bot.Provider); updated.Config.OriginalProviderSet = true` (a revisão viaja no JSONB carregado e é preservada pela reescrita).
+- Produces: `Update`, `UpdateConfig` e `AddEscalationRule` capturam estilo e provedor. `UpdateConfig` compara também os snapshots do handler. Somente `Update` com revisão explícita compara a revisão e ativa sua guarda. Os três métodos mantêm os modos existentes de substituição, remoção e preservação; o repositório calcula a revisão na linha corrente (Task 23).
 
 - [ ] **Step 1: `Update`** — capturar perto de `oldRawURL`/`oldToken`:
 
@@ -4150,30 +4274,23 @@ func TestBotService_Update_CustomAPIKeyRevisionGuard(t *testing.T) {
 	bot.Config.OriginalCustomAPIStyleSet = true
 	bot.Config.OriginalProvider = string(oldProvider)
 	bot.Config.OriginalProviderSet = true
-	bot.Config.OriginalCustomAPIKeyRevision = oldRevision
-	bot.Config.OriginalCustomAPIKeyRevisionSet = true
+	bot.Config.OriginalCustomAPIKeyRevision = 0
+	bot.Config.OriginalCustomAPIKeyRevisionSet = false
 ```
 
-- [ ] **Step 1b: `Update` — checagem precoce e bump da revisão da credencial.** Logo após os guards custom-only (Task 17), antes das validações de `validateCustomBotConfig`, rejeitar com 409 um save cuja sonda assumiu uma credencial que outra sessão já trocou (a leitura do service é a única; não há corrida handler→service aqui):
+- [ ] **Step 1b: `Update` — checagem do eco.** Após os guards da Task 17 (400 tem precedência), antes de `validateCustomBotConfig`:
 
 ```go
-	if input.CustomAPIKeyRevision != nil && *input.CustomAPIKeyRevision != oldRevision {
-		return nil, errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+	if input.CustomAPIKeyRevision != nil {
+		if *input.CustomAPIKeyRevision != oldRevision {
+			return nil, errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+		}
+		bot.Config.OriginalCustomAPIKeyRevision = oldRevision
+		bot.Config.OriginalCustomAPIKeyRevisionSet = true
 	}
 ```
 
-  e, ao aplicar o input, fazer o bump não-secreto do contador quando a credencial armazenada muda de valor (token novo ou tokenless):
-
-```go
-	credentialChanged := newStoredKey || input.Tokenless
-	if credentialChanged {
-		bot.Config.CustomAPIKeyRevision = oldRevision + 1
-	} else {
-		bot.Config.CustomAPIKeyRevision = oldRevision
-	}
-```
-
-  (`newStoredKey` é a variável do guard da Task 17: token novo não vazio/não redigido; `Create` inicia o contador em 1 na Task 15. O snapshot `OriginalCustomAPIKeyRevision` habilita a guarda atômica do repositório na Task 23, aplicada somente em modo preservação.)
+  Zero explícito ativa a guarda. Omissão desativa apenas o conflito por revisão; URL, estilo e provedor continuam protegidos. Manter `applyCustomToken` nos dois updates e retornar o bot atualizado pelo repositório sem recalcular o contador.
 
 - [ ] **Step 2: `UpdateConfig`** — capturar `oldStyle := bot.Config.CustomAPIStyle` no topo (perto de `oldToken`); após a checagem de `OriginalCustomBaseURL`, antes das validações, adicionar:
 
@@ -4193,6 +4310,8 @@ func TestBotService_Update_CustomAPIKeyRevisionGuard(t *testing.T) {
 	bot.Config.OriginalCustomAPIStyleSet = true
 	bot.Config.OriginalProvider = string(loaded.Provider)
 	bot.Config.OriginalProviderSet = true
+	bot.Config.OriginalCustomAPIKeyRevision = 0
+	bot.Config.OriginalCustomAPIKeyRevisionSet = false
 ```
 
 - [ ] **Step 3: `AddEscalationRule`**:
@@ -4206,6 +4325,8 @@ func TestBotService_Update_CustomAPIKeyRevisionGuard(t *testing.T) {
 	updated.Config.OriginalCustomAPIStyleSet = true
 	updated.Config.OriginalProvider = string(bot.Provider)
 	updated.Config.OriginalProviderSet = true
+	updated.Config.OriginalCustomAPIKeyRevision = 0
+	updated.Config.OriginalCustomAPIKeyRevisionSet = false
 	updated.AddEscalationRule(rule)
 	return s.botRepo.Update(ctx, &updated)
 ```
@@ -4478,7 +4599,7 @@ func TestBotHandler_Update_CustomAPIKeyRevision(t *testing.T) {
 	originalModel := bot.Model
 
 	// The page loaded revision 1; another session replaced the stored token
-	// (the service bumps the revision to 2). The save echoing 1 must 409
+	// (the SQL update advances the revision to 2). The save echoing 1 must 409
 	// without applying.
 	stored := botRepo.Bots["bot-1"]
 	stored.Config.CustomAPIKeyRevision = 2
@@ -4537,7 +4658,7 @@ func TestBotHandler_Update_CustomAPIKeyRevision(t *testing.T) {
 ```
 
 - [ ] **Step 1:** Adicionar `CustomAPIStyle string` (`json:"custom_api_style"`) em `CreateBotRequest` (bloco custom), `CustomAPIStyle *string` (`json:"custom_api_style"`) em `UpdateBotRequest` e `UpdateBotConfigRequest`; adicionar `CustomAPIKeyRevision *int` (`json:"custom_api_key_revision"`) em `UpdateBotRequest` (bloco custom).
-- [ ] **Step 2:** Mapear `CustomAPIStyle: req.CustomAPIStyle` nos inputs de `Create` e `Update`, e `CustomAPIKeyRevision: req.CustomAPIKeyRevision` no input de `Update` (o service faz a checagem 409 e o bump; presença/omissão seguem o ponteiro).
+- [ ] **Step 2:** Mapear `CustomAPIStyle: req.CustomAPIStyle` nos inputs de `Create` e `Update`, e `CustomAPIKeyRevision: req.CustomAPIKeyRevision` no input de `Update` (o serviço verifica o eco e o SQL atualiza a revisão; presença/omissão seguem o ponteiro).
 - [ ] **Step 3:** Em `UpdateConfig`, após `config.OriginalCustomBaseURLSet = true`, adicionar os snapshots de estilo e provedor (`config.OriginalCustomAPIStyle = bot.Config.CustomAPIStyle; config.OriginalCustomAPIStyleSet = true` e `config.OriginalProvider = string(bot.Provider); config.OriginalProviderSet = true`); após o bloco `if req.CustomBaseURL != nil` adicionar o merge e a marca de presença acima.
 - [ ] **Step 4: Rodar a verificação** (`Verify`).
 
