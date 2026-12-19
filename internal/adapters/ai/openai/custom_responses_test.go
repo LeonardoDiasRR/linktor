@@ -103,6 +103,7 @@ func TestProvider_Complete_CustomChatKeepsSmallMaxTokens(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"model":"modelo-1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"total_tokens":2}}`))
 			}))
+			defer srv.Close()
 			p := NewProvider(&ProviderConfig{
 				APIKey: "sk-custom-key", BaseURL: srv.URL + "/v1", CustomEndpoint: true, AllowLocalEndpoints: true,
 				CustomAPIStyle: style,
