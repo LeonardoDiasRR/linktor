@@ -22,6 +22,7 @@ import {
   Radio,
 } from 'lucide-react'
 import { Header } from '@/components/layout/header'
+import { CustomApiStyleField } from '@/components/custom-api-style-field'
 import { ProviderTokenField } from '@/components/provider-token-field'
 import { ModelCombobox } from '@/components/model-combobox'
 import { Button } from '@/components/ui/button'
@@ -61,6 +62,7 @@ import type {
   BotTestInput,
   BotTestResult,
   Channel,
+  CustomAPIStyle,
   KnowledgeBase,
   PaginatedResponse,
   EscalationRule,
@@ -242,6 +244,11 @@ export default function BotDetailPage() {
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const modelsRequestRef = useRef(0)
 
+  // Local state for editing
+  const [config, setConfig] = useState<Partial<BotConfig>>({})
+  const [pendingStyleValidation, setPendingStyleValidation] = useState(false)
+  const [validatedProbeKey, setValidatedProbeKey] = useState<string | null>(null)
+
   // Any change to the inputs discovery depends on invalidates the listed
   // models and the selection, and drops any in-flight response.
   const clearDiscovery = () => {
@@ -250,6 +257,7 @@ export default function BotDetailPage() {
     setModelsLoading(false)
     setValidating(false)
     setSelectedModel(null)
+    setValidatedProbeKey(null)
   }
 
   // Fetch bot
@@ -288,6 +296,36 @@ export default function BotDetailPage() {
   // token), so a switched-away model must not stay selected.
   const savedModel = bot && activeProvider === bot.provider ? bot.model : ''
   const activeModel = selectedModel ?? savedModel
+  const savedCustomApiStyle: CustomAPIStyle =
+    bot?.config?.custom_api_style === 'responses' ? 'responses' : 'chat_completions'
+  const hasSavedCustomApiStyle = Boolean(bot?.config?.custom_api_style)
+  // Non-secret counter of the stored credential, loaded with the bot. Echoed
+  // on save (Task 45) and bound into the probe key below so a cross-session
+  // token replacement cannot ride an old probe success.
+  const savedCustomApiKeyRevision = bot?.config?.custom_api_key_revision ?? 0
+  const activeCustomApiStyle: CustomAPIStyle = config.custom_api_style ?? savedCustomApiStyle
+  const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
+  const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
+  const currentCustomBaseUrlRaw = (config.custom_base_url ?? savedCustomBaseUrlRaw).trim()
+  // An unprobed draft may keep the persisted model and credential, but not
+  // silently move them to a different destination. In keep-stored mode the
+  // key also carries the loaded credential revision; a typed token or
+  // tokenless is its own credential and needs no revision binding.
+  const savedProbeKey = JSON.stringify([
+    savedCustomBaseUrl || savedCustomBaseUrlRaw.trim(), '', false, savedCustomApiStyle,
+    savedCustomApiKeyRevision,
+  ])
+  const currentProbeKey = JSON.stringify([
+    normalizeBaseUrl(currentCustomBaseUrlRaw) || currentCustomBaseUrlRaw,
+    token.trim(),
+    customTokenless,
+    activeCustomApiStyle,
+    token.trim() === '' && !customTokenless ? savedCustomApiKeyRevision : 0,
+  ])
+  const styleNeedsValidation =
+    activeProvider === 'custom' &&
+    (pendingStyleValidation || currentProbeKey !== savedProbeKey) &&
+    validatedProbeKey !== currentProbeKey
   // The saved model stays selectable even when the listing fails: it is
   // offered as an option while it is the model saved for this provider.
   const modelOptions =
@@ -325,6 +363,8 @@ export default function BotDetailPage() {
     !token.trim() &&
     !hasOwnToken
   const canSaveModel = validModel && !missingCredential
+  // Validation gating blocks saving only; Test Bot tests the persisted bot.
+  const canSave = canSaveModel && !styleNeedsValidation
 
   // Silent auto-load when the bot opens or the provider changes: the
   // effective credential (the bot's stored override for this provider, then
@@ -334,6 +374,14 @@ export default function BotDetailPage() {
   const loadedBotId = bot?.id
   useEffect(() => {
     if (!loadedBotId) return
+    // No automatic [Validar] when converting or reconverting to custom: the
+    // user must click [Validar] explicitly for the displayed style.
+    if (activeProvider === 'custom' && selectedProvider === 'custom') {
+      modelsRequestRef.current += 1
+      setModels([])
+      setModelsLoading(false)
+      return
+    }
     const requestId = ++modelsRequestRef.current
     const body: Record<string, string | boolean> = { bot_id: botId }
     if (activeProvider === 'custom') {
@@ -358,14 +406,9 @@ export default function BotDetailPage() {
     // URL, tokenless) invalidate the list instead of re-fetching it.
   }, [loadedBotId, activeProvider])
 
-  // Local state for editing
-  const [config, setConfig] = useState<Partial<BotConfig>>({})
   const [selectedChannels, setSelectedChannels] = useState<string[]>([])
   const [draftRules, setEscalationRules] = useState<EscalationRule[] | null>(null)
   const escalationRules = draftRules ?? bot?.config?.escalation_rules ?? []
-
-  const savedCustomBaseUrlRaw = bot?.config?.custom_base_url ?? ''
-  const savedCustomBaseUrl = normalizeBaseUrl(savedCustomBaseUrlRaw)
 
   // Initialize state when bot loads
   useState(() => {
@@ -383,6 +426,8 @@ export default function BotDetailPage() {
     setToken('')
     setClearProviderToken(false)
     setCustomTokenless(false)
+    setPendingStyleValidation(false)
+    setValidatedProbeKey(null)
   }
 
   const updateConfigMutation = useMutation({
@@ -481,7 +526,7 @@ export default function BotDetailPage() {
   })
 
   const handleSave = () => {
-    if (!bot || !canSaveModel) return
+    if (!bot || !canSave) return
     const { custom_base_url, ...generalConfig } = config
     const botPayload: UpdateBotInput = {}
     if (activeProvider !== bot.provider) botPayload.provider = activeProvider
@@ -528,10 +573,11 @@ export default function BotDetailPage() {
     const typedToken = token.trim()
     const body: Record<string, string | boolean> = {}
     if (activeProvider === 'custom') {
-      body.base_url = (config.custom_base_url ?? bot.config?.custom_base_url ?? '').trim()
+      body.base_url = currentCustomBaseUrlRaw
+      body.api_style = activeCustomApiStyle
+      body.bot_id = botId
       if (typedToken) body.api_key = typedToken
       else if (customTokenless) body.tokenless = true
-      else body.bot_id = botId
     } else if (typedToken) {
       body.api_key = typedToken
     } else {
@@ -551,11 +597,16 @@ export default function BotDetailPage() {
       // A picked model not served by the current list is dropped; the
       // untouched state (null) keeps the bot's saved model selected.
       setSelectedModel((prev) => (prev !== null && !list.includes(prev) ? null : prev))
+      if (activeProvider === 'custom') {
+        setPendingStyleValidation(true)
+        setValidatedProbeKey(currentProbeKey)
+      }
       toast({ title: tBots('tokenAccepted') })
     } catch {
       if (requestId !== modelsRequestRef.current) return
       setModels([])
       setSelectedModel(null)
+      setValidatedProbeKey(null)
       toast({ title: tBots('tokenRejected'), variant: 'error' })
     } finally {
       if (requestId === modelsRequestRef.current) {
@@ -671,7 +722,7 @@ export default function BotDetailPage() {
                 {tBots('activate')}
               </Button>
             )}
-            <Button onClick={handleSave} disabled={!hasChanges || !canSaveModel || updateConfigMutation.isPending}>
+            <Button onClick={handleSave} disabled={!hasChanges || !canSave || updateConfigMutation.isPending}>
               <Save className="h-4 w-4 mr-2" />
               {updateConfigMutation.isPending ? t('saving') : t('saveChanges')}
             </Button>
@@ -740,6 +791,20 @@ export default function BotDetailPage() {
                   <Select
                     value={activeProvider}
                     onValueChange={(value: AIProvider) => {
+                      if (value === 'custom' || activeProvider === 'custom') {
+                        setPendingStyleValidation(true)
+                        setValidatedProbeKey(null)
+                      }
+                      if (value === 'custom') {
+                        // Returning to custom restores the saved style instead of
+                        // keeping an abandoned unsaved draft.
+                        setConfig((prev) => {
+                          if (prev.custom_api_style === undefined) return prev
+                          const next = { ...prev }
+                          delete next.custom_api_style
+                          return next
+                        })
+                      }
                       setSelectedProvider(value)
                       // Switching provider clears the typed token, the listed
                       // models and the selection; the previous provider's
@@ -763,6 +828,20 @@ export default function BotDetailPage() {
                     </SelectContent>
                   </Select>
                 </div>
+
+                {activeProvider === 'custom' && (
+                  <CustomApiStyleField
+                    value={activeCustomApiStyle}
+                    legacyNote={!hasSavedCustomApiStyle}
+                    onChange={(style) => {
+                      clearDiscovery()
+                      setConfig({ ...config, custom_api_style: style })
+                      setPendingStyleValidation(true)
+                      setValidatedProbeKey(null)
+                      setHasChanges(true)
+                    }}
+                  />
+                )}
 
                 <div className="space-y-4">
                   {activeProvider === 'custom' && (
