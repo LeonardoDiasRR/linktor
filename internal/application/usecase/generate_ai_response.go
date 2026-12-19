@@ -150,6 +150,25 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 		return nil, errors.New(errors.ErrCodeBadRequest, "bot is not active")
 	}
 
+	callCtx := ctx
+	var callDeadline time.Time
+	var reserve time.Duration
+	if bot.Provider == entity.AIProviderCustom {
+		var cancelCall context.CancelFunc
+		callCtx, cancelCall = context.WithTimeout(ctx, customGenerationTimeout+postGenerationReserve)
+		defer cancelCall()
+		callDeadline, _ = callCtx.Deadline()
+		reserve = min(postGenerationReserve, time.Until(callDeadline)/2)
+		genParent, cancelGen := context.WithDeadline(callCtx, callDeadline.Add(-reserve))
+		defer cancelGen()
+		genCtx, release, slotErr := withCustomGenerationSlot(genParent)
+		if slotErr != nil {
+			return nil, slotErr
+		}
+		defer release()
+		ctx = genCtx
+	}
+
 	// Get AI provider (custom bots resolve to their own endpoint)
 	provider, err := uc.aiFactory.GetForBot(bot)
 	if err != nil {
