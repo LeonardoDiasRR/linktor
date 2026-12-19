@@ -296,14 +296,17 @@ function CreateBotDialog({
 
   // [Validar] sends the typed token (custom trims like today) or, when the
   // field is empty, the effective global/env credential; a custom validate
-  // also carries the endpoint URL.
+  // also carries the endpoint URL and the selected API style.
   const handleValidate = async () => {
     const provider = formData.provider
     const isCustom = provider === 'custom'
     const typedToken = token.trim()
-    const body: { api_key?: string; base_url?: string } = {}
+    const body: { api_key?: string; base_url?: string; api_style?: CustomAPIStyle } = {}
     if (typedToken) body.api_key = typedToken
-    if (isCustom) body.base_url = (formData.custom_base_url ?? '').trim()
+    if (isCustom) {
+      body.base_url = (formData.custom_base_url ?? '').trim()
+      body.api_style = formData.custom_api_style ?? 'responses'
+    }
     const requestId = ++modelsRequestRef.current
     setValidating(true)
     setModelsLoading(true)
@@ -368,6 +371,7 @@ function CreateBotDialog({
         ...payload,
         custom_base_url: (formData.custom_base_url ?? '').trim(),
         custom_api_key: typedToken,
+        custom_api_style: formData.custom_api_style ?? 'responses',
       }
     }
     if (typedToken) payload.provider_api_key = typedToken
