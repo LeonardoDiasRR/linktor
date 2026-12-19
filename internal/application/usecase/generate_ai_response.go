@@ -13,6 +13,8 @@ import (
 	"github.com/msgfy/linktor/internal/infrastructure/nats"
 	storageLib "github.com/msgfy/linktor/internal/infrastructure/storage"
 	"github.com/msgfy/linktor/pkg/errors"
+	"github.com/msgfy/linktor/pkg/logger"
+	"go.uber.org/zap"
 )
 
 // GenerateAIResponseInput represents input for AI response generation
@@ -275,17 +277,27 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 		output.Response = appendResponseNotes(completion.Content, outputNotes)
 	}
 
-	// Add assistant message to context
-	if err := uc.contextService.AddAssistantMessage(ctx, input.ConversationID, output.Response, ""); err != nil {
-		// Log but continue
+	if custom {
+		var cancelFinalize context.CancelFunc
+		ctx, cancelFinalize = context.WithDeadline(callCtx, callDeadline.Add(-reserve/5))
+		defer cancelFinalize()
 	}
-
-	// Save AI response for audit
-	if err := uc.saveAIResponse(ctx, input, output, bot, messages); err != nil {
-		// Log but continue
+	saveAudit := func() {
+		if err := uc.saveAIResponse(ctx, input, output, bot, messages); err != nil {
+			logger.Warn("ai_response_audit_failed",
+				zap.String("message_id", input.MessageID),
+				zap.String("conversation_id", input.ConversationID),
+				zap.String("channel_type", string(channel.Type)),
+				zap.String("reason", "audit_write_failed"))
+		}
 	}
-
-	// Publish response event
+	if custom {
+		saveAudit()
+	}
+	_ = uc.contextService.AddAssistantMessage(ctx, input.ConversationID, output.Response, "")
+	if !custom {
+		saveAudit()
+	}
 	uc.publishResponseEvent(ctx, input, output, bot)
 
 	return output, nil
