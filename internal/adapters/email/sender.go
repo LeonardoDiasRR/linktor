@@ -107,10 +107,7 @@ func buildOutboundEmail(ctx context.Context, msg *outbound.Message) *OutboundEma
 		}
 		data, name, err := mediafetch.FetchMedia(ctx, m.URL, m.Filename)
 		if err == nil && len(data) > 0 {
-			name = mediafetch.SafeFilename(name)
-			if name == "" {
-				name = "file"
-			}
+			name = sanitizarNomeAnexo(name)
 			email.Attachments = append(email.Attachments, &Attachment{
 				Filename:    name,
 				ContentType: tipoDoConteudo(m.MimeType, msg.Meta("mime_type"), name),
@@ -190,6 +187,57 @@ func tipoDoConteudo(doMedia, doMetadata, nome string) string {
 		}
 	}
 	return "application/octet-stream"
+}
+
+// sanitizarNomeAnexo aplica media.SafeFilename (limite de 120 runas), mas se o
+// truncamento cortar a extensão reconhecível do nome bruto, recorta a base
+// sanitizada para re-anexá-la dentro do limite. Nomes curtos saem inalterados;
+// sem nome utilizável cai em "file" (sem extensão).
+func sanitizarNomeAnexo(bruto string) string {
+	nome := mediafetch.SafeFilename(bruto)
+	if nome == "" {
+		return "file"
+	}
+	ext := extensaoReconhecivel(bruto)
+	if ext == "" || strings.HasSuffix(nome, ext) {
+		return nome
+	}
+	limite := 120 - len([]rune(ext))
+	base := []rune(nome)
+	if limite <= 0 {
+		return nome
+	}
+	if len(base) > limite {
+		base = base[:limite]
+	}
+	base = []rune(strings.TrimRight(string(base), " ."))
+	if len(base) == 0 {
+		return nome
+	}
+	return string(base) + ext
+}
+
+// extensaoReconhecivel devolve ".ext" quando o nome bruto termina num ponto
+// com sufixo alfanumérico de até 10 runas e há base utilizável antes dele.
+func extensaoReconhecivel(nome string) string {
+	nome = strings.TrimSpace(nome)
+	i := strings.LastIndexByte(nome, '.')
+	if i <= 0 {
+		return ""
+	}
+	sufixo := nome[i+1:]
+	if sufixo == "" || len([]rune(sufixo)) > 10 {
+		return ""
+	}
+	for _, r := range sufixo {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return ""
+		}
+	}
+	if strings.Trim(nome[:i], " .") == "" {
+		return ""
+	}
+	return nome[i:]
 }
 
 // emailSubjectBody derives the subject (from the "subject"/"email_subject"

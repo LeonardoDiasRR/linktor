@@ -76,3 +76,29 @@ func TestBuildOutboundEmail_SanitizesProviderFilenameHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildOutboundEmail_LongFilenameKeepsExtensionAndContentType(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nfake"))
+	}))
+	defer srv.Close()
+
+	msg := &outbound.Message{
+		To:      "customer@example.com",
+		Content: outbound.Media{URL: srv.URL + "/media", Filename: strings.Repeat("a", 130) + ".png", Caption: "see"},
+	}
+
+	em := buildOutboundEmail(context.Background(), msg)
+
+	require.Len(t, em.Attachments, 1)
+	att := em.Attachments[0]
+	assert.True(t, strings.HasSuffix(att.Filename, ".png"), "filename = %q", att.Filename)
+	assert.LessOrEqual(t, len([]rune(att.Filename)), 120, "filename = %q", att.Filename)
+	assert.Equal(t, "image/png", att.ContentType)
+
+	p, err := NewSESProvider(&Config{Provider: ProviderSES, FromEmail: "from@example.com", SESRegion: "us-east-1"})
+	require.NoError(t, err)
+	raw := p.buildRawMessage(em)
+	assert.Contains(t, raw, "Content-Type: image/png; name=\""+att.Filename+"\"")
+	assert.NotContains(t, raw, "application/octet-stream")
+}
