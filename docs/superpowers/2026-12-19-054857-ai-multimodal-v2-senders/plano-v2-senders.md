@@ -64,7 +64,9 @@ ok  github.com/msgfy/linktor/internal/adapters/ai/openrouter
 **Verify:** `go test ./internal/adapters/ai/openrouter/... -run TestOpenRouterProvider_TextOnlyPayloadByteIdentical -v` — Expected: PASS (guarda de regressão; o baseline atual já é verde).
 
 **Acceptance criteria:**
-- O body HTTP enviado a `/chat/completions` é exatamente `{"model":"modelo-1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":10,"temperature":0.2}`.
+- O body HTTP do único `POST /chat/completions` é exatamente `{"model":"modelo-1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":10,"temperature":0.2}`.
+- Método ou rota divergentes no handler falham o teste visivelmente (via `t.Errorf`), e o handler captura o corpo sem bloquear nem travar `Complete`.
+- Exatamente uma chamada `POST /chat/completions` é capturada antes da comparação dos bytes.
 - O `service.Message` de entrada carrega `attachments` no JSON, mas anexos não vazam para `openai.ChatMessage`/`openai.ChatCompletionRequest`.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
@@ -86,6 +88,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/application/service"
@@ -93,17 +96,27 @@ import (
 )
 
 func TestOpenRouterProvider_TextOnlyPayloadByteIdentical(t *testing.T) {
-	captured := make(chan string, 1)
+	var mu sync.Mutex
+	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/models" {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"id":"modelo-1"}]}`))
-			return
+		case r.Method == http.MethodPost && r.URL.Path == "/chat/completions":
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read chat completion body: %v", err)
+			}
+			mu.Lock()
+			bodies = append(bodies, string(body))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"modelo-1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"total_tokens":2}}`))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
 		}
-		body, _ := io.ReadAll(r.Body)
-		captured <- string(body)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"modelo-1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"total_tokens":2}}`))
 	}))
 	defer srv.Close()
 
@@ -120,9 +133,14 @@ func TestOpenRouterProvider_TextOnlyPayloadByteIdentical(t *testing.T) {
 	p := NewProvider(&ProviderConfig{APIKey: "sk-or-test", baseURL: srv.URL, DefaultModel: "modelo-1"})
 	_, err := p.Complete(context.Background(), &req)
 	require.NoError(t, err)
+
+	mu.Lock()
+	got := append([]string(nil), bodies...)
+	mu.Unlock()
+	require.Len(t, got, 1, "expected exactly one POST /chat/completions call")
 	require.Equal(t,
 		`{"model":"modelo-1","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":10,"temperature":0.2}`,
-		<-captured)
+		got[0])
 }
 ```
 
@@ -516,12 +534,12 @@ Expected: saída vazia, exit code 1.
 **Files:**
 - Delete: `internal/outbound/fetch.go`
 
-**Verify:** `git grep -n -E '\boutbound\.FetchMedia[[:space:]]*\(' -- '*.go'` (Expected: saída vazia, exit 1) e `go test ./internal/adapters/email/... ./internal/adapters/mattermost/... ./internal/adapters/slack/... ./internal/outbound/... ./internal/adapters/ai/openrouter/...` — Expected: PASS.
+**Verify:** `git grep -n -E '\boutbound\.FetchMedia[[:space:]]*\(' -- '*.go'` (Expected: saída vazia, exit 1), `go build ./...` e `go test ./internal/outbound/...` — Expected: PASS (build ok; pacote `ok`).
 
 **Acceptance criteria:**
 - `internal/outbound/fetch.go` e `internal/outbound/fetch_test.go` não existem mais.
 - Nenhuma chamada qualificada `outbound.FetchMedia(` permanece em `*.go`.
-- Os cinco pacotes-alvo da spec passam; `FetchMedia` existe apenas em `internal/media`.
+- `go build ./...` compila (inclui todos os importadores de `internal/outbound`), `internal/outbound` passa nos testes e `FetchMedia` existe apenas em `internal/media`.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -547,10 +565,11 @@ Remove-Item -LiteralPath internal/outbound/fetch.go
 
 ```powershell
 git grep -n -E '\boutbound\.FetchMedia[[:space:]]*\(' -- '*.go'
-go test ./internal/adapters/email/... ./internal/adapters/mattermost/... ./internal/adapters/slack/... ./internal/outbound/... ./internal/adapters/ai/openrouter/...
+go build ./...
+go test ./internal/outbound/...
 ```
 
-Expected: grep sem saída (exit 1); todos os pacotes `ok`.
+Expected: grep sem saída (exit 1); build ok; `internal/outbound` `ok`. (A cobertura do OpenRouter/T44 fica na Task 1 e no checkpoint do controller.)
 
 ---
 
@@ -561,15 +580,21 @@ Expected: grep sem saída (exit 1); todos os pacotes `ok`.
 - **Teste T14 ampliado:** além dos dois casos do monólito (nome explícito malicioso e derivado de URL percent-encoded, agora também com `/`, `\` e `;`), foram adicionados casos de fallback `"file"` para nome que esvazia após `SafeFilename` (explícito `" .. "` e derivado de URL `/%20`), conforme requisito 1 da spec. O teste usa `NewSESProvider`/`(*SESProvider).buildRawMessage` reais e verificado no repo.
 - **Import alias `mediafetch`:** a spec já escreve `mediafetch.FetchMedia`/`mediafetch.SafeFilename`/`mediafetch.ErrorReason`; o import real é `mediafetch "github.com/msgfy/linktor/internal/media"`. O alias é obrigatório na prática em Mattermost/Slack porque `media` é nome de variável/parâmetro local (`media outbound.Media`) em `Send`/`sendMedia`.
 - **Comentário `internal/api/handlers/attachment.go:22`:** menciona `outbound.FetchMedia.` apenas em texto, não é chamada qualificada e está fora do escopo da V2; não é alterado.
+- **Task 7 sem `./internal/adapters/ai/openrouter/...`:** a remoção de `internal/outbound/fetch.go` não depende da Task 1 (T44); rodar OpenRouter ali verificaria um pacote sem aresta de dependência. A Task 7 verifica `go build ./...`, `go test ./internal/outbound/...` e o grep de chamadas; a cobertura OpenRouter fica na Task 1 e no checkpoint do controller (cinco pacotes + suíte global filtrada).
 
-## Checkpoint do controller (validação global)
+## Checkpoint do controller (validação global no SHA final da V2)
 
-Após aprovação das tasks e commits, o controller valida no fechamento da branch com baseline documentado (`b9dafee`: pacotes-alvo verdes):
+Após aprovação das tasks e commits, o controller valida no SHA final da V2 e registra comando, SHA e resultado no ledger `.superpowers/sdd/plano-v2-senders/progress.md` (referência do baseline e dos skips Windows em `plano-v1-legado.md:529–535`):
 
 ```powershell
 go build ./...
 go test ./internal/adapters/email/... ./internal/adapters/mattermost/... ./internal/adapters/slack/... ./internal/outbound/... ./internal/adapters/ai/openrouter/...
 git grep -n -E '\boutbound\.FetchMedia[[:space:]]*\(' -- '*.go'
+go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...
 ```
 
-Expected: build ok; cinco pacotes `ok`; grep vazio (exit 1). Não rodar `go test ./...` sem filtro localmente.
+Expected: build ok; cinco pacotes `ok` (inclui OpenRouter/T44); grep vazio (exit 1); suíte global filtrada `ok` no SHA final. O `-skip` cobre somente os três testes determinísticos pré-existentes do baseline Windows documentados em `plano-v1-legado.md:529–535`.
+
+Se `internal/adapters/webchat` falhar em `TestHandleClientMessage_SameSessionKeepsOneConversation` sob carga (flake conhecido, baseline em `.superpowers/sdd/plano-f0-fundacao/progress.md`, checkpoints 1–3b), o controller repete a suíte global filtrada no **mesmo SHA** e registra ambos os resultados no ledger de execução; não incluir esse flake no `-skip`. Se a falha persistir no rerun no mesmo SHA, tratar como regressão.
+
+Não rodar `go test ./...` sem filtro localmente no Windows; no passo final da decomposição, o CI Linux (`go test -race -count=1 ./...` em `.github/workflows/ci.yml`) permanece gate do PR F0→`main`.
