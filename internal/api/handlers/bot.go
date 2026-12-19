@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
+	"github.com/msgfy/linktor/internal/adapters/ai/openai"
 	"github.com/msgfy/linktor/internal/api/middleware"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -998,6 +1002,122 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 		models = append(models, m)
 	}
 	return models, nil
+}
+
+// probeCustomEndpoint sends a minimal request to the chosen custom endpoint
+// using the selected model, so [Validar] fails on unsupported formats and
+// errors even under HTTP 200. Chat Completions uses max_tokens: 1;
+// the OpenAI Responses API rejects
+// max_output_tokens below 16, so the Responses probe uses
+// custombody.ResponsesMinOutputTokens and shares body validation with inference.
+// The Chat probe uses the inference message type and adds probe-only checks.
+func probeCustomEndpoint(ctx context.Context, policy egress.Policy, baseURL, apiKey, style, model string) error {
+	normalizedKey := egress.NormalizeAPIKey(apiKey)
+	if apiKey != "" && normalizedKey == "" {
+		return errors.New(errors.ErrCodeBadRequest, "api_key must not be blank")
+	}
+	apiKey = normalizedKey
+
+	path := "/chat/completions"
+	var payload any
+	if style == entity.CustomAPIStyleResponses {
+		path = "/responses"
+		payload = map[string]any{
+			"model":             model,
+			"input":             []map[string]string{{"role": "user", "content": "ping"}},
+			"max_output_tokens": custombody.ResponsesMinOutputTokens,
+		}
+	} else {
+		payload = map[string]any{
+			"model":      model,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+			"max_tokens": 1,
+		}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid probe request")
+	}
+	endpoint, err := egress.BuildEndpoint(baseURL, path)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid base_url")
+	}
+
+	// The parent context may carry the validation-wide deadline; this only
+	// caps a single probe request when called directly.
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return errors.New(errors.ErrCodeBadRequest, "invalid base_url")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	client := egress.NewHTTPClient(policy, 10*time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadGateway, "failed to reach the custom endpoint")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+	}
+	respBody, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
+	if err != nil {
+		return errors.New(errors.ErrCodeBadGateway, "failed to read the custom endpoint response")
+	}
+	if err := custombody.ScanJSON(respBody, apiKey); err != nil {
+		return probeValidationError(err)
+	}
+	if style == entity.CustomAPIStyleResponses {
+		var result custombody.ResponsesResponse
+		if err := json.Unmarshal(respBody, &result); err != nil {
+			return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+		}
+		if err := custombody.ValidateResponses(&result, apiKey); err != nil {
+			return probeValidationError(err)
+		}
+		return nil
+	}
+	var result struct {
+		Error   *json.RawMessage `json:"error"`
+		Choices []struct {
+			Error   *json.RawMessage    `json:"error"`
+			Message *openai.ChatMessage `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+	}
+	if result.Error != nil {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+	}
+	if len(result.Choices) == 0 {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+	}
+	for _, choice := range result.Choices {
+		if choice.Error != nil {
+			return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+		}
+	}
+	if result.Choices[0].Message == nil {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
+	}
+	return nil
+}
+
+// probeValidationError maps shared custombody validation failures to the
+// probe's sanitized 502 messages (failed/in-band error is "unexpected";
+// invalid body or credential leak is "invalid" and never echoes the token).
+func probeValidationError(err error) error {
+	if stderrors.Is(err, custombody.ErrResponseFailed) {
+		return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+	}
+	return errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an invalid response")
 }
 
 // RespondPaginated responds with paginated data
