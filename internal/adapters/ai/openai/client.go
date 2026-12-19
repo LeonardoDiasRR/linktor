@@ -275,6 +275,48 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 	return &result, nil
 }
 
+// ResponsesRequest is the request body of the OpenAI Responses API for a
+// custom endpoint.
+type ResponsesRequest struct {
+	Model           string        `json:"model"`
+	Input           []ChatMessage `json:"input"`
+	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
+}
+
+// Responses API payload types live in custombody so the validation probe and
+// the authenticated client share one definition and one validator.
+type (
+	ResponsesResponse    = custombody.ResponsesResponse
+	ResponsesOutputItem  = custombody.ResponsesOutputItem
+	ResponsesContentItem = custombody.ResponsesContentItem
+	ResponsesUsage       = custombody.ResponsesUsage
+)
+
+// CreateResponse calls POST {baseURL}/responses for a custom endpoint. It goes
+// through postCustomWithScan (custom egress policy, ScanJSON duplicate-key/
+// credential scan even for tokenless Responses and sanitized status errors) and
+// then applies the shared Responses body validation (failed/error in HTTP 200,
+// missing output text, credential in the final concatenated text).
+func (c *Client) CreateResponse(ctx context.Context, req *ResponsesRequest) (*ResponsesResponse, error) {
+	if err := c.rateLimiter.Wait(ctx); err != nil {
+		return nil, fmt.Errorf("rate limit wait: %w", err)
+	}
+
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	var result ResponsesResponse
+	if err := c.postCustomWithScan(ctx, "/responses", body, &result, true); err != nil {
+		return nil, err
+	}
+	if err := custombody.ValidateResponses(&result, c.apiKey); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 func (c *Client) decodeCompletion(body []byte, result *ChatCompletionResponse) error {
 	if !c.decodeChoiceErrors {
 		return json.Unmarshal(body, result)
@@ -383,7 +425,13 @@ func (c *Client) transportError(action string, cause error) error {
 	return fmt.Errorf("%s: %w", action, cause)
 }
 
+// postCustom runs the legacy key-gated scan (Chat Completions/Embeddings keep
+// their historical tokenless behavior).
 func (c *Client) postCustom(ctx context.Context, path string, body []byte, result any) error {
+	return c.postCustomWithScan(ctx, path, body, result, false)
+}
+
+func (c *Client) postCustomWithScan(ctx context.Context, path string, body []byte, result any, strictScan bool) error {
 	endpoint, err := egress.BuildEndpoint(c.baseURL, path)
 	if err != nil {
 		return fmt.Errorf("invalid custom OpenAI endpoint")
@@ -405,7 +453,11 @@ func (c *Client) postCustom(ctx context.Context, path string, body []byte, resul
 	if err != nil {
 		return fmt.Errorf("could not read custom OpenAI response")
 	}
-	if c.apiKey != "" {
+	if strictScan {
+		if err := custombody.ScanJSON(respBody, c.apiKey); err != nil {
+			return err
+		}
+	} else if c.apiKey != "" {
 		if err := custombody.ScanLegacyJSON(respBody, c.apiKey); err != nil {
 			return err
 		}
