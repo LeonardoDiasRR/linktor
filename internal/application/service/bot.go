@@ -191,11 +191,24 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	bot := *loaded
 	oldRawURL := bot.Config.CustomBaseURL
 	oldToken := bot.Config.CustomAPIKey
+	oldStyle := bot.Config.CustomAPIStyle
+	oldProvider := loaded.Provider
+	oldRevision := bot.Config.CustomAPIKeyRevision
 	// OriginalCustomBaseURL carries the pre-edit URL into the repository so the
 	// UPDATE verifies the destination atomically while saving this edit's URL.
 	// The flag marks the snapshot as present even when the URL is empty.
+	// Style and provider snapshots guard the same way. The revision snapshot is
+	// disarmed here and armed only by the echo check below (omission never
+	// 409s); the SQL UPDATE recomputes the revision from the current row, so
+	// the service never writes an absolute revision.
 	bot.Config.OriginalCustomBaseURL = oldRawURL
 	bot.Config.OriginalCustomBaseURLSet = true
+	bot.Config.OriginalCustomAPIStyle = oldStyle
+	bot.Config.OriginalCustomAPIStyleSet = true
+	bot.Config.OriginalProvider = string(oldProvider)
+	bot.Config.OriginalProviderSet = true
+	bot.Config.OriginalCustomAPIKeyRevision = 0
+	bot.Config.OriginalCustomAPIKeyRevisionSet = false
 
 	if input.Name != nil {
 		bot.Name = *input.Name
@@ -240,6 +253,17 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	newStoredKey := input.CustomAPIKey != nil && *input.CustomAPIKey != "" && *input.CustomAPIKey != entity.RedactedSecret
 	if input.CustomAPIKeyRevision != nil && (newStoredKey || input.Tokenless) {
 		return nil, errors.New(errors.ErrCodeBadRequest, "custom_api_key_revision is only valid when preserving the stored credential")
+	}
+	// Echo check: a revision the page no longer matches means the credential
+	// was replaced since the read; 409 instead of letting a stale probe ride
+	// the new one. An explicit revision arms the repository snapshot; omission
+	// leaves it unarmed and the SQL UPDATE preserves the current pair.
+	if input.CustomAPIKeyRevision != nil {
+		if *input.CustomAPIKeyRevision != oldRevision {
+			return nil, errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+		}
+		bot.Config.OriginalCustomAPIKeyRevision = oldRevision
+		bot.Config.OriginalCustomAPIKeyRevisionSet = true
 	}
 	if input.CustomBaseURL != nil {
 		bot.Config.CustomBaseURL = *input.CustomBaseURL
@@ -707,6 +731,12 @@ func (s *BotServiceImpl) AddEscalationRule(ctx context.Context, botID string, ru
 	updated.Config.CustomAPIKey = ""
 	updated.Config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
 	updated.Config.OriginalCustomBaseURLSet = true
+	updated.Config.OriginalCustomAPIStyle = bot.Config.CustomAPIStyle
+	updated.Config.OriginalCustomAPIStyleSet = true
+	updated.Config.OriginalProvider = string(bot.Provider)
+	updated.Config.OriginalProviderSet = true
+	updated.Config.OriginalCustomAPIKeyRevision = 0
+	updated.Config.OriginalCustomAPIKeyRevisionSet = false
 	updated.AddEscalationRule(rule)
 	return s.botRepo.Update(ctx, &updated)
 }
@@ -725,6 +755,7 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	bot := *loaded
 	oldRawURL := bot.Config.CustomBaseURL
 	oldToken := bot.Config.CustomAPIKey
+	oldStyle := bot.Config.CustomAPIStyle
 
 	// The caller hands the URL it loaded in OriginalCustomBaseURL, flagged by
 	// OriginalCustomBaseURLSet (a snapshot, not the incoming CustomBaseURL,
@@ -785,6 +816,15 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	// URL so the repository verifies the destination atomically, even when empty.
 	bot.Config.OriginalCustomBaseURL = oldRawURL
 	bot.Config.OriginalCustomBaseURLSet = true
+	// Style and provider snapshots guard the same way, always from the freshly
+	// loaded values. The revision snapshot stays disarmed on this path (no
+	// echo) and the SQL UPDATE recomputes the revision from the current row.
+	bot.Config.OriginalCustomAPIStyle = oldStyle
+	bot.Config.OriginalCustomAPIStyleSet = true
+	bot.Config.OriginalProvider = string(loaded.Provider)
+	bot.Config.OriginalProviderSet = true
+	bot.Config.OriginalCustomAPIKeyRevision = 0
+	bot.Config.OriginalCustomAPIKeyRevisionSet = false
 	if err := normalizeCustomConfig(&bot, urlChanged); err != nil {
 		return err
 	}
@@ -793,6 +833,15 @@ func (s *BotServiceImpl) UpdateConfig(ctx context.Context, botID string, config 
 	}
 	if err := validateCustomBotConfig(&bot); err != nil {
 		return err
+	}
+	// Handler-forwarded style/provider snapshots, compared against the freshly
+	// loaded values after content validation so an invalid edit still gets its
+	// 400: a mismatch means the caller's read is stale — reject before writing.
+	if config.OriginalCustomAPIStyleSet && config.OriginalCustomAPIStyle != oldStyle {
+		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
+	}
+	if config.OriginalProviderSet && config.OriginalProvider != string(loaded.Provider) {
+		return errors.New(errors.ErrCodeConflict, "bot or custom endpoint changed; reload before saving")
 	}
 	// Decision 6: same policy check as Update — the preserved override counts
 	// as an effective credential.
