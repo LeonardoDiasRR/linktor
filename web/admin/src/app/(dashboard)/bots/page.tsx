@@ -26,6 +26,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { ProviderTokenField } from '@/components/provider-token-field'
 import { ModelCombobox } from '@/components/model-combobox'
+import { CustomApiStyleField } from '@/components/custom-api-style-field'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -68,6 +69,7 @@ import type {
   BotType,
   AIProvider,
   CreateBotInput,
+  CustomAPIStyle,
   PaginatedResponse,
   AIProviderInfo,
   AIProviderValidateResponse,
@@ -449,7 +451,11 @@ function CreateBotDialog({
                 onValueChange={(value: AIProvider) => {
                   clearDiscovery()
                   setToken('')
-                  setFormData((prev) => ({ ...prev, provider: value }))
+                  setFormData((prev) => ({
+                    ...prev,
+                    provider: value,
+                    ...(value === 'custom' ? { custom_api_style: 'responses' as CustomAPIStyle } : {}),
+                  }))
                 }}
               >
                 <SelectTrigger>
@@ -464,6 +470,16 @@ function CreateBotDialog({
                 </SelectContent>
               </Select>
             </div>
+
+            {formData.provider === 'custom' && (
+              <CustomApiStyleField
+                value={formData.custom_api_style ?? 'responses'}
+                onChange={(style) => {
+                  clearDiscovery()
+                  setFormData((prev) => ({ ...prev, custom_api_style: style }))
+                }}
+              />
+            )}
 
             <div className="grid gap-4">
               {formData.provider === 'custom' && (
