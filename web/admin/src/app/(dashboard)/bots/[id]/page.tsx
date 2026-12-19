@@ -54,7 +54,7 @@ import { Switch } from '@/components/ui/switch'
 import { useToast } from '@/hooks/use-toast'
 import { useTranslations } from 'next-intl'
 import { cn } from '@/lib/utils'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { queryKeys } from '@/lib/query'
 import type {
   Bot,
@@ -431,6 +431,10 @@ export default function BotDetailPage() {
   }
 
   const updateConfigMutation = useMutation({
+    // The global single-retry default would resend the same stale revision
+    // echo after a 409 and fail identically; a conflict is not transient.
+    retry: (failureCount, error) =>
+      failureCount < 1 && !(error instanceof ApiError && error.status === 409),
     mutationFn: async (data: { config: Partial<BotConfig>; bot: UpdateBotInput }) => {
       const savedBot = Object.keys(data.bot).length
         ? await api.put<Bot>(`/bots/${botId}`, data.bot)
@@ -527,7 +531,7 @@ export default function BotDetailPage() {
 
   const handleSave = () => {
     if (!bot || !canSave) return
-    const { custom_base_url, ...generalConfig } = config
+    const { custom_base_url, custom_api_style, ...generalConfig } = config
     const botPayload: UpdateBotInput = {}
     if (activeProvider !== bot.provider) botPayload.provider = activeProvider
     if (activeModel !== bot.model) botPayload.model = activeModel
@@ -541,10 +545,21 @@ export default function BotDetailPage() {
       if (baseUrl && baseUrl !== savedCustomBaseUrl) {
         botPayload.custom_base_url = baseUrl
       }
+      // Style travels with the inference settings in the first PUT (never in
+      // PUT /config). A conversation from a non-custom provider always writes
+      // the effective style (chat_completions for a legacy bot).
+      if (bot.provider !== 'custom' || activeCustomApiStyle !== savedCustomApiStyle) {
+        botPayload.custom_api_style = activeCustomApiStyle
+      }
       if (customTokenless) {
         botPayload.tokenless = true
       } else if (token.trim()) {
         botPayload.custom_api_key = token.trim()
+      } else {
+        // Preserve mode: echo the loaded credential revision so the backend
+        // 409s if another session replaced the token since this page's read
+        // (the old probe success never tested the new credential).
+        botPayload.custom_api_key_revision = savedCustomApiKeyRevision
       }
     } else if (clearProviderToken) {
       // Pending clear wins over a stale typed token: the two are mutually
