@@ -54,6 +54,9 @@ type CreateBotRequest struct {
 	// Custom provider (provider == "custom")
 	CustomBaseURL string `json:"custom_base_url"`
 	CustomAPIKey  string `json:"custom_api_key"`
+	// CustomAPIStyle selects the OpenAI-compatible request shape
+	// ("chat_completions" | "responses"); empty = legacy chat_completions.
+	CustomAPIStyle string `json:"custom_api_style"`
 
 	// ProviderAPIKey is the optional per-bot credential override for the
 	// bot's provider. Not accepted for custom, which authenticates with
@@ -76,6 +79,12 @@ type UpdateBotRequest struct {
 	CustomBaseURL *string `json:"custom_base_url"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
+	// CustomAPIStyle selects the OpenAI-compatible request shape
+	// ("chat_completions" | "responses"); nil keeps the stored value.
+	CustomAPIStyle *string `json:"custom_api_style"`
+	// CustomAPIKeyRevision echoes the revision of the stored credential loaded
+	// with the bot; when set, a mismatch rejects the write with a conflict.
+	CustomAPIKeyRevision *int `json:"custom_api_key_revision"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
 	Tokenless bool `json:"tokenless"`
 
@@ -99,6 +108,9 @@ type UpdateBotConfigRequest struct {
 	KnowledgeBaseID     *string                 `json:"knowledge_base_id"`
 	Model               *string                 `json:"model"`
 	CustomBaseURL       *string                 `json:"custom_base_url"`
+	// CustomAPIStyle selects the OpenAI-compatible request shape
+	// ("chat_completions" | "responses"); nil keeps the stored value.
+	CustomAPIStyle *string `json:"custom_api_style"`
 	// CustomAPIKey: empty or "__redacted__" preserves the stored token.
 	CustomAPIKey *string `json:"custom_api_key"`
 	// Tokenless explicitly configures the endpoint without a token (clears it).
@@ -222,6 +234,7 @@ func (h *BotHandler) Create(c *gin.Context) {
 		MaxTokens:      req.MaxTokens,
 		CustomBaseURL:  req.CustomBaseURL,
 		CustomAPIKey:   req.CustomAPIKey,
+		CustomAPIStyle: req.CustomAPIStyle,
 		ProviderAPIKey: req.ProviderAPIKey,
 	}
 
@@ -300,16 +313,18 @@ func (h *BotHandler) Update(c *gin.Context) {
 	}
 
 	input := &service.UpdateBotInput{
-		Name:            req.Name,
-		Model:           req.Model,
-		SystemPrompt:    req.SystemPrompt,
-		Temperature:     req.Temperature,
-		MaxTokens:       req.MaxTokens,
-		WelcomeMessage:  req.WelcomeMessage,
-		FallbackMessage: req.FallbackMessage,
-		CustomBaseURL:   req.CustomBaseURL,
-		CustomAPIKey:    req.CustomAPIKey,
-		Tokenless:       req.Tokenless,
+		Name:                 req.Name,
+		Model:                req.Model,
+		SystemPrompt:         req.SystemPrompt,
+		Temperature:          req.Temperature,
+		MaxTokens:            req.MaxTokens,
+		WelcomeMessage:       req.WelcomeMessage,
+		FallbackMessage:      req.FallbackMessage,
+		CustomBaseURL:        req.CustomBaseURL,
+		CustomAPIKey:         req.CustomAPIKey,
+		CustomAPIStyle:       req.CustomAPIStyle,
+		CustomAPIKeyRevision: req.CustomAPIKeyRevision,
+		Tokenless:            req.Tokenless,
 
 		ProviderAPIKey:      req.ProviderAPIKey,
 		ClearProviderAPIKey: req.ClearProviderAPIKey,
@@ -563,6 +578,13 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	// The Set flag distinguishes a loaded empty URL from an absent snapshot.
 	config.OriginalCustomBaseURL = bot.Config.CustomBaseURL
 	config.OriginalCustomBaseURLSet = true
+	// Same snapshot rules for the request style and the provider: a rotation
+	// committed after this handler's read must conflict instead of being
+	// overwritten. The service compares them against freshly loaded values.
+	config.OriginalCustomAPIStyle = bot.Config.CustomAPIStyle
+	config.OriginalCustomAPIStyleSet = true
+	config.OriginalProvider = string(bot.Provider)
+	config.OriginalProviderSet = true
 	var model *string
 	if req.SystemPrompt != nil {
 		config.SystemPrompt = *req.SystemPrompt
@@ -600,6 +622,12 @@ func (h *BotHandler) UpdateConfig(c *gin.Context) {
 	if req.CustomBaseURL != nil {
 		config.CustomBaseURL = *req.CustomBaseURL
 	}
+	// An explicit style replaces the stored one; omission keeps the dormant
+	// stored style (CustomAPIStyleSet flags presence for the service).
+	if req.CustomAPIStyle != nil {
+		config.CustomAPIStyle = *req.CustomAPIStyle
+	}
+	config.CustomAPIStyleSet = req.CustomAPIStyle != nil
 	// Empty or redacted token preserves the stored one (repo preserves
 	// atomically); only a real value replaces it.
 	if req.CustomAPIKey != nil && *req.CustomAPIKey != "" && *req.CustomAPIKey != entity.RedactedSecret {
