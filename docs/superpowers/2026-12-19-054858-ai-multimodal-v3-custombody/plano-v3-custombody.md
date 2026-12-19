@@ -17,7 +17,7 @@
 - Tetos: 64 MiB binários por mídia e agregado inline por direção; **50 MiB** para data URL de áudio no Responses (`media.ResponsesAudioMaxBytes`, medido sobre a URL codificada **antes** do decode); 88 MiB de corpo JSON agregado só nas completions de conversa custom (aplicado pela V6; a V3 só respeita os tetos de decode).
 - Segurança: bytes inline só são válidos com MIME concreto detectável (`media.ResolveInlineMIME` / `media.DetectMIME`); logs/erros nunca incluem credenciais, bytes binários nem URLs; `custombody` não ganha logging nesta fatia.
 - Go 1.26 (`go.mod`), Windows: cada task verifica apenas os pacotes-alvo com `go test ./internal/adapters/ai/custombody/...` (ou `.../openai/...` nas tasks de delegação/scanner). A validação global fica no checkpoint do controller.
-- **Um arquivo por task**; commits somente pelo controller, apenas com o arquivo da task.
+- **Um arquivo por task**; commits somente pelo controller, apenas com o arquivo da task. Antes de **cada commit** o controller atualiza o code graph index (`code-review-graph update`; se o grafo foi construído em outro branch, `build`), conforme `AGENTS.md:7–9` (responsabilidade do controller, ver Checkpoint).
 - Spec-mãe e monólito: o monólito (`plano-ai-multimodal-attachments.md`) está **superado**; dele usa-se só o detalhe de T45–T52, ajustado pela spec V3 (ver seção de divergências, inclusive achado 6).
 
 ## Contratos consumidos da F0 (presentes no branch `feat/ai-multimodal-v3-custombody`, base `65126b0`)
@@ -94,14 +94,14 @@ func (c ResponsesContentItem) FormatMIME() string
    - Resposta só com `failed`/`in_progress` e sem texto: `ErrInvalidResponse`, `files` vazio e `discarded` vazio (sem nota/issue).
    - **Expectativa corrigida do teste do monólito:** o teste T61 do monólito (`TestOutputResponses_Extraction`, no pacote `openai`, V6) esperava `len(AttachmentIssues) == 4` (contando `failed` e `in_progress` como `invalid_media`). Com o achado 6, a expectativa correta passa a ser **2** issues: `invalid_media` (`completed` com `"!!not-base64!!"`) e `undetectable_mime` (24 bytes nulos). A V3 fixa essa expectativa no nível de `custombody` (`TestValidateResponsesAndMedia_MixedResponseCorrectedMonolithT61`, descartes nos índices 6 e 7); a V6 deve adotar 2 issues ao escrever seu plano/teste (a V3 não toca `internal/adapters/ai/openai`).
 2. **`status` de tipo errado via JSON:** `ResponsesOutputItem.UnmarshalJSON` retorna erro ao decodificar `status` não-string; `ResponsesResponse.UnmarshalJSON` isola o item `image_generation_call` malformado reduzindo-o a `{Type: "image_generation_call"}` (status `""`), que a validação classifica como `invalid_media`. Assim o texto e as demais mídias válidas do mesmo `output[]` sobrevivem (é o caso `status: 123` do teste misto T61, issue no índice 3).
-3. **Isolamento de `output[]`:** `ResponsesResponse.UnmarshalJSON` decodifica item a item. Item `image_generation_call` com erro de decode vira `{Type}` (vira `invalid_media` na validação); item `message` com `output_text.text` de tipo errado retorna `ErrInvalidResponse` (derruba a resposta, conforme #16); outros tipos de item com erro de decode são ignorados; entrada de `output[]` que não é objeto é ignorada. `ResponsesOutputItem.UnmarshalJSON` decodifica cada parte de `content[]` isoladamente via `json.RawMessage`: parte de mídia com campo de tipo errado vira `{Type: <tipo>}` sem payload (descartada individualmente na validação); parte `output_text` malformada retorna `ErrInvalidResponse`.
+3. **Isolamento de `output[]`, ordem status→content e texto estrito:** `ResponsesResponse.UnmarshalJSON` decodifica item a item. `ResponsesOutputItem.UnmarshalJSON` lê `type` e `status` **antes** de interpretar `content` (que entra como `json.RawMessage`); para `image_generation_call` com `status == "failed"` ou `"in_progress"`, retorna cedo com `Type`/`Status` preenchidos e ignora `content` (mesmo de tipo incorreto ou com partes malformadas) — a validação então ignora o item sem `invalid_media`, sem `MediaDiscard` e sem consumir índice. Para os demais itens, `content[]` é decodificado por parte via `json.RawMessage`: parte `output_text` decodifica **somente** `text` (`*string`, estrito: `text` de tipo errado → `ErrInvalidResponse`) e ignora campos de mídia na mesma parte (compatível com o decoder atual, `custombody.go:156–162`, que apenas não tinha esses campos); parte de mídia com campo de tipo errado vira `{Type: <tipo>}` sem payload (descartada individualmente na validação). No nível de `output[]`, item `image_generation_call` com erro de decode (ex.: `status` de tipo errado) vira `{Type}` (→ `invalid_media` na validação); item `message` com erro de decode propaga o erro (derruba a resposta, conforme #16); outros tipos com erro são ignorados; entrada de `output[]` não-objeto é ignorada.
 4. **`URLValue`:** aceita string JSON ou objeto com `url` string; qualquer outra forma (número, booleano, array, objeto com `url` não-string, `null`) vira `""` sem erro de decode. `ResponsesContentItem.FormatMIME()` lê `format` como string JSON ou objeto `{"type": string}`; qualquer outra forma vira `""`.
 5. **Índice de `MediaDiscard`:** 1-based, na ordem de aparição em `resp.Output`, contando **todo candidato de mídia** passado por `add` (aceito ou descartado): partes de mídia conhecidas em `content[]` e `image_generation_call` avaliados. Partes não-mídia (texto, citações/anotações) e `image_generation_call` ignorados (`failed`/`in_progress`) não consomem índice. `OutputMedia`/`MediaDiscard` não são usados para alinhar anexos a itens no downstream (o índice só nomeia a nota/log `anexo-<n>`); ainda assim a regra fica fixada pelo teste misto.
-6. **Alternativas e validade inline:** ordem das alternativas: URLs do tipo da parte (campo específico, depois `url`), depois dados inline (`data`, depois `file_data`). Alternativa `data:` é decodificada por `media.ParseBase64DataURL`; alternativa sem prefixo `data:` é tratada como base64 canônico por `media.DecodeBase64`. Ambas usam o limite restante agregado (`remaining`, inicial `media.MaxMediaBytes`); só bytes aceitos debitam `remaining`. A URL http(s) só é aceita com `Scheme` http/https, `Hostname()` não vazio, sem userinfo e sem fragmento. Para bytes inline, `MIME` final = `media.ResolveInlineMIME(declarado(data URL/mime_type), data)`; para URL, `MIME` = `media.NormalizeMIME(p.MimeType)` quando concreto (senão `""`), e `Format` = `FormatMIME()` (o adapter V6 faz o fallback `Format`→MIME). Se nenhuma alternativa vence: `reason = "invalid_media"`, ou `"undetectable_mime"` se alguma alternativa chegou a decodificar bytes e falhou no MIME detectável.
+6. **Alternativas e validade inline:** ordem das alternativas: URLs do tipo da parte (campo específico, depois `url`), depois dados inline (`data`, depois `file_data`). Alternativa `data:` é decodificada por `media.ParseBase64DataURL`; alternativa sem prefixo `data:` é tratada como base64 canônico por `media.DecodeBase64`. Ambas usam o limite restante agregado (`remaining`, inicial `media.MaxMediaBytes`); só bytes aceitos debitam `remaining`. A URL http(s) só é aceita com `Scheme` http/https, `Hostname()` não vazio, sem userinfo e sem fragmento. Para bytes inline, `MIME` final = `media.ResolveInlineMIME(declarado(data URL/mime_type), data)`; para URL, `MIME` = MIME normalizado concreto (`media.NormalizeMIME(p.MimeType)`) ou `""` — nunca o valor cru, nunca `application/octet-stream` (normalização vazia, só espaços, vazia após trim ou `application/octet-stream` viram `""`) —, e `Format` = `FormatMIME()` é sempre preservado (o adapter V6 faz o fallback `Format`→MIME). Se nenhuma alternativa vence: `reason = "invalid_media"`, ou `"undetectable_mime"` se alguma alternativa chegou a decodificar bytes e falhou no MIME detectável.
 7. **Teto de áudio por data URL:** para qualquer parte de mídia com `Kind == "audio"` (`input_audio`, `output_audio`, `audio_url`), uma alternativa que começa com `data:` (após `TrimSpace`) e tem `len(raw) > media.ResponsesAudioMaxBytes` (50 MiB) é rejeitada **antes do decode** e sem consumir `remaining`; uma alternativa válida posterior no mesmo item preserva o anexo. Para tipos não-áudio, data URLs continuam limitadas apenas por `remaining` (≤64 MiB).
 8. **Ordem de validação:** `failed`/`resp.Error != nil` → `ErrResponseFailed`; parte `output_text` com `Text == nil` → `ErrInvalidResponse` (vence a checagem de credencial); credencial em `resp.Text()` (texto concatenado) → `ErrCredentialLeak`; extração; sem texto (`output_text`/top-level) e sem mídia válida → `ErrInvalidResponse` devolvendo os descartes já coletados (para log na V6). `incomplete` com texto ou mídia válida é aceito.
 9. **`ValidateResponses`:** delega uma única vez a `ValidateResponsesAndMedia` (`_, _, err := ...; return err`), preservando assinatura e sentinelas; `openai.Client.CreateResponse` e o probe em `internal/api/handlers/bot.go` passam a aceitar mídia só reconhecível e continuam rejeitando `failed`/`error`/texto null/credencial.
-10. **Scanner:** `ScanCompletionJSON` usa teto de 32.768 tokens de `json.Decoder.Token()` (vírgulas e `:` são elididos pelo decoder; limite inclusivo: 32.768 tokens aceitos, 32.769 rejeitados com `ErrInvalidResponse`). A checagem do teto ocorre **depois** de `dec.Token()` e do tratamento de `io.EOF`, para que o JSON com exatamente o teto não seja rejeitado no EOF. `ScanJSON` mantém `strict=true, maxTokens=0` (duplicidade sempre rejeitada, com folding Unicode); `ScanLegacyJSON` mantém `strict=false, maxTokens=0` (duplicidade literal). A rejeição de duplicidade no `scanJSON` compartilhado passa a ser condicionada a `strict || apiKey != ""` (como no monólito T52): `ScanCompletionJSON(dup, "", false)` aceita duplicatas (Chat tokenless legado; o adapter só chamará com `strict=false`/`apiKey=""` nesse caso) e `ScanCompletionJSON(dup, "sk-...", false)` rejeita; `ScanLegacyJSON(dup, "")` também deixa de rejeitar, mas todos os chamadores reais de `ScanLegacyJSON` passam `apiKey != ""` (comportamento autenticado preservado e coberto pela suíte existente).
+10. **Scanner:** `ScanCompletionJSON` usa teto de 32.768 tokens de `json.Decoder.Token()` (vírgulas e `:` são elididos pelo decoder; limite inclusivo: 32.768 tokens aceitos; o 32.769º token é rejeitado com `ErrInvalidResponse`). A checagem do teto ocorre **depois** de `dec.Token()` e do tratamento de `io.EOF`, para que o JSON com exatamente o teto não seja rejeitado no EOF. `ScanJSON` mantém `strict=true, maxTokens=0` e `ScanLegacyJSON` mantém `strict=false, maxTokens=0`, ambos com o comportamento **atual** de duplicidade incondicional — verificado no código real (`custombody.go:112–122`): `ScanLegacyJSON(dup, "")` rejeita duplicata com `ErrInvalidResponse` (o `strict` só controla folding Unicode; a checagem de duplicata hoje não depende de `apiKey`). A duplicidade condicional (`strict || apiKey != ""`) vale **somente** para `ScanCompletionJSON`, via parâmetro próprio do `scanJSON` (`conditionalDup`): `ScanCompletionJSON(dup, "", false)` aceita duplicatas (Chat tokenless legado) e `ScanCompletionJSON(dup, "sk-...", false)`/`ScanCompletionJSON(dup, "", true)` rejeitam. Os wrappers sem teto (`ScanJSON`/`ScanLegacyJSON`) continuam aceitando JSON grande (>32.768 tokens), coberto em teste.
 11. **Sem mudanças fora do escopo:** `Text()` e `ResponsesResponse` campos/tags permanecem; não há novo logging neste pacote; nenhuma dependência nova.
 
 ## Baseline verificado neste worktree (`65126b0`)
@@ -126,20 +126,21 @@ Arquivos existentes hoje em `internal/adapters/ai/custombody/`: apenas `custombo
 **Files:**
 - Create: `internal/adapters/ai/custombody/custombody_media_types_test.go`
 
-**Verify:** `go test ./internal/adapters/ai/custombody/... -run TestURLValueAndFormatMIME -v` — Expected: FAIL [build failed] — `undefined: URLValue` (também `part.VideoURL`, `item.Status`, `item.Result` e `FormatMIME` ausentes). Red baseline compile-red no pacote; a Task 2 fecha.
+**Verify:** `go test ./internal/adapters/ai/custombody/... -run 'TestURLValueAndFormatMIME|TestResponsesUnmarshalJSON_' -v` — Expected: FAIL [build failed] — `undefined: URLValue` (também `part.VideoURL`, `item.Status`, `item.Result` e `FormatMIME` ausentes). Red baseline compile-red no pacote; a Task 2 fecha.
 
 **Acceptance criteria:**
 - `URLValue` aceita string JSON e `{"url":"..."}`, e forma desconhecida (`123`, `{"url":123}`) vira `""` sem erro de decode.
 - `FormatMIME` lê `format` como string ou `{"type":"..."}`; forma desconhecida vira `""`.
 - `ResponsesOutputItem` expõe `Status` e `Result *string` (string vira ponteiro; `null`/não-string deixa nil) e `ResponsesContentItem` expõe `VideoURL` e demais campos de mídia.
-- `UnmarshalJSON` de `ResponsesOutputItem` isola parte de mídia malformada (`{Type}` sem payload, sem erro) e mantém `output_text.text` estrito (`ErrInvalidResponse`).
+- `UnmarshalJSON` de `ResponsesOutputItem` isola parte de mídia malformada (`{Type}` sem payload, sem erro); em parte `output_text` decodifica só `text` — campos de mídia malformados na mesma parte são ignorados e apenas `text` de tipo errado retorna `ErrInvalidResponse`.
+- `status` é lido antes de `content`: `image_generation_call` `failed`/`in_progress` com `content` de tipo incorreto ou partes malformadas decodifica com `Status` preservado e sem erro.
 - `UnmarshalJSON` de `ResponsesResponse` isola item `image_generation_call` malformado (`{Type}`), preserva texto e itens válidos, e ainda derruba a resposta quando `output_text.text` tem tipo errado.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
 - Consumes: nada de tasks anteriores.
-- Produces: arquivo de teste do pacote `custombody`; define o helper `strPtr(s string) *string` (reutilizado pelas Tasks 3 e 5) e os testes `TestURLValueAndFormatMIME` e `TestResponsesUnmarshalJSON_IsolatesParts`.
+- Produces: arquivo de teste do pacote `custombody`; define o helper `strPtr(s string) *string` (reutilizado pelas Tasks 3 e 5) e os testes `TestURLValueAndFormatMIME`, `TestResponsesUnmarshalJSON_IsolatesParts` e `TestResponsesUnmarshalJSON_StatusBeforeContentAndTextIsolation`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -246,11 +247,47 @@ func TestResponsesUnmarshalJSON_IsolatesParts(t *testing.T) {
 	err = json.Unmarshal([]byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":123}]}]}`), &badResp)
 	require.ErrorIs(t, err, ErrInvalidResponse)
 }
+
+func TestResponsesUnmarshalJSON_StatusBeforeContentAndTextIsolation(t *testing.T) {
+	// output_text decodes only text: malformed media fields on the same part
+	// keep the current decoder behavior (ignored) and never fail the response.
+	var item ResponsesOutputItem
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"message","content":[
+		{"type":"output_text","text":"ok","data":123,"filename":123,"mime_type":123,"image_url":123},
+		{"type":"output_image","image_url":"https://cdn.example/ok.png"}
+	]}`), &item))
+	require.Len(t, item.Content, 2)
+	require.NotNil(t, item.Content[0].Text)
+	require.Equal(t, "ok", *item.Content[0].Text)
+	require.Equal(t, "", item.Content[0].Data)
+	require.Equal(t, "", item.Content[0].Filename)
+	require.Equal(t, "output_image", item.Content[1].Type)
+	require.Equal(t, URLValue("https://cdn.example/ok.png"), item.Content[1].ImageURL)
+
+	var badText ResponsesOutputItem
+	err := json.Unmarshal([]byte(`{"type":"message","content":[{"type":"output_text","text":123,"image_url":"https://cdn.example/ok.png"}]}`), &badText)
+	require.ErrorIs(t, err, ErrInvalidResponse)
+
+	// status is read before content: non-terminal image_generation_call items
+	// with malformed content keep their status and never fail the response.
+	var resp ResponsesResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"status":"completed","output":[
+		{"type":"message","content":[{"type":"output_text","text":"ok"}]},
+		{"type":"image_generation_call","status":"failed","content":123,"result":"AAAA"},
+		{"type":"image_generation_call","status":"in_progress","content":[{"type":"output_text","text":123}]},
+		{"type":"image_generation_call","status":"completed","result":"AAAA"}
+	]}`), &resp))
+	require.Len(t, resp.Output, 4)
+	require.Equal(t, "ok", resp.Text())
+	require.Equal(t, "failed", resp.Output[1].Status)
+	require.Equal(t, "in_progress", resp.Output[2].Status)
+	require.Equal(t, "completed", resp.Output[3].Status)
+}
 ```
 
 - [ ] **Step 2: Run the test and record the failing baseline**
 
-Run: `go test ./internal/adapters/ai/custombody/... -run TestURLValueAndFormatMIME -v`
+Run: `go test ./internal/adapters/ai/custombody/... -run 'TestURLValueAndFormatMIME|TestResponsesUnmarshalJSON_' -v`
 Expected: FAIL [build failed] — `undefined: URLValue` / `part.VideoURL` / `item.Status` / `item.Result`.
 
 ---
@@ -270,7 +307,7 @@ Expected: FAIL [build failed] — `undefined: URLValue` / `part.VideoURL` / `ite
 
 **Acceptance criteria:**
 - Bloco dos tipos substituído exatamente com tags/assinaturas do contrato; `URLValue.UnmarshalJSON` nunca falha; `FormatMIME` cobre string e `{"type":...}`.
-- `ResponsesOutputItem.UnmarshalJSON` decodifica `content[]` por parte; `output_text` malformado retorna `ErrInvalidResponse`; parte de mídia malformada vira `{Type}` sem payload.
+- `ResponsesOutputItem.UnmarshalJSON` lê `type`/`status` antes de `content` (`json.RawMessage`): `image_generation_call` `failed`/`in_progress` retorna antes de interpretar `content`/`result` (ignora mesmo `content` de tipo incorreto ou partes malformadas); nos demais, decodifica `content[]` por parte — `output_text` decodifica só `text` (estrito: tipo errado → `ErrInvalidResponse`) e ignora campos de mídia; parte de mídia malformada vira `{Type}` sem payload.
 - `ResponsesResponse.UnmarshalJSON` preserva os demais campos via alias, isola erro de decode de `image_generation_call` reduzindo a `{Type}`, propaga erro de item `message`, ignora outros tipos com erro e entradas não-objeto.
 - Nenhuma outra parte do arquivo muda (`ScanJSON`/`ScanLegacyJSON`/`ValidateResponses`/`Text` intactos nesta task).
 
@@ -399,17 +436,20 @@ func (r *ResponsesResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// UnmarshalJSON decodes each content[] part in isolation: a media part with a
-// wrong-typed field is reduced to its type with no payload (so validation
-// discards only that part) instead of failing the whole response before text
-// and valid media are read. output_text keeps the strict #16 decode: a
-// malformed text value still fails the response.
+// UnmarshalJSON decodes type and status before interpreting content. Content
+// is parsed part by part: a media part with a wrong-typed field is reduced to
+// its type with no payload (so validation discards only that part) instead of
+// failing the whole response. output_text decodes only text (strict: a
+// malformed text value fails the response) and ignores media fields, matching
+// the previous decoder. Non-terminal image_generation_call items (failed or
+// in_progress) return before content is parsed, so malformed content cannot
+// turn an ignored state into a malformed item.
 func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Type    string            `json:"type"`
-		Status  json.RawMessage   `json:"status,omitempty"`
-		Result  json.RawMessage   `json:"result,omitempty"`
-		Content []json.RawMessage `json:"content"`
+		Type    string          `json:"type"`
+		Status  json.RawMessage `json:"status,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Content json.RawMessage `json:"content"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -419,22 +459,39 @@ func (o *ResponsesOutputItem) UnmarshalJSON(data []byte) error {
 	if wire.Type == "image_generation_call" && len(wire.Status) > 0 {
 		statusErr = json.Unmarshal(wire.Status, &o.Status)
 	}
+	if wire.Type == "image_generation_call" && statusErr == nil &&
+		(o.Status == "failed" || o.Status == "in_progress") {
+		return nil
+	}
 	if len(wire.Result) > 0 && string(wire.Result) != "null" {
 		var result string
 		if err := json.Unmarshal(wire.Result, &result); err == nil {
 			o.Result = &result
 		}
 	}
-	for _, raw := range wire.Content {
-		var part ResponsesContentItem
-		if err := json.Unmarshal(raw, &part); err != nil {
-			var probe struct {
-				Type string `json:"type"`
+	var rawParts []json.RawMessage
+	if len(wire.Content) > 0 && string(wire.Content) != "null" {
+		if err := json.Unmarshal(wire.Content, &rawParts); err != nil {
+			return err
+		}
+	}
+	for _, raw := range rawParts {
+		var probe struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(raw, &probe)
+		if probe.Type == "output_text" {
+			var text struct {
+				Text *string `json:"text"`
 			}
-			_ = json.Unmarshal(raw, &probe)
-			if probe.Type == "output_text" {
+			if err := json.Unmarshal(raw, &text); err != nil {
 				return ErrInvalidResponse
 			}
+			o.Content = append(o.Content, ResponsesContentItem{Type: "output_text", Text: text.Text})
+			continue
+		}
+		var part ResponsesContentItem
+		if err := json.Unmarshal(raw, &part); err != nil {
 			part = ResponsesContentItem{Type: probe.Type}
 		}
 		o.Content = append(o.Content, part)
@@ -468,13 +525,15 @@ Expected: PASS.
 - Partes conhecidas (`output_image`, `input_image`, `output_file`, `output_audio`, `input_file`, `video_url`) aceitas; alternativa URL inválida→válida; `video_url` lido do campo.
 - `failed`/`error`, `output_text` null, credencial e `incomplete` preservados.
 - Data URL de áudio em `audio_url` com exatamente 50 MiB aceita; com 4 bytes a mais rejeitada antes do decode (`invalid_media`), preservando URL alternativa válida no mesmo item.
-- **Achado 6:** `failed` e `in_progress` em `image_generation_call` não geram anexo, `MediaDiscard` nem índice; malformados (`completed` inválido/vazio, status ausente/errado/desconhecido) geram `invalid_media`; resposta mista corrigida (equivalente ao T61 do monólito) retorna 5 mídias e só 2 descartes (`invalid_media` índice 6, `undetectable_mime` índice 7).
+- **Achado 6:** `failed` e `in_progress` em `image_generation_call` não geram anexo, `MediaDiscard` nem índice (inclusive via JSON com `content` de tipo incorreto ou partes malformadas); malformados (`completed` inválido/vazio, status ausente/errado/desconhecido) geram `invalid_media`; resposta mista corrigida (equivalente ao T61 do monólito) retorna 5 mídias e só 2 descartes (`invalid_media` índice 6, `undetectable_mime` índice 7).
+- **Compatibilidade de texto:** parte `output_text` com campo de mídia malformado (`data:123`, `filename:123`, `image_url:123`) é decodificada e preserva o texto; só `text` inválido derruba o decode.
+- **Metadados de URL:** ramo de URL devolve MIME normalizado concreto (`Image/PNG`→`image/png`) ou `""` (vazio, em branco e `application/octet-stream`), preservando `Format` para o fallback da V6.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
 - Consumes: Task 1 (`strPtr` em `custombody_media_types_test.go`), Task 2 (`URLValue`, `Status`/`Result`, `VideoURL`, `FormatMIME`, `UnmarshalJSON`), F0 (`media.ResponsesAudioMaxBytes`).
-- Produces: arquivo de teste com `validateMediaPNG`/`validateWAV` e os testes `TestValidateResponsesAndMedia_MediaOnlyRecognizable`, `_UndetectableRejected`, `_ContentPartsAndAlternatives`, `_KeepsFailuresAndCredentialLeak`, `_IgnoresNonCompletedImageGeneration`, `_MixedResponseCorrectedMonolithT61`, `_AudioDataURLCap`.
+- Produces: arquivo de teste com `validateMediaPNG`/`validateWAV` e os testes `TestValidateResponsesAndMedia_MediaOnlyRecognizable`, `_UndetectableRejected`, `_ContentPartsAndAlternatives`, `_KeepsFailuresAndCredentialLeak`, `_IgnoresNonCompletedImageGeneration`, `_OutputTextMediaFieldIgnored`, `_MixedResponseCorrectedMonolithT61`, `_URLMIMEMetadata`, `_AudioDataURLCap`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -582,6 +641,55 @@ func TestValidateResponsesAndMedia_KeepsFailuresAndCredentialLeak(t *testing.T) 
 	require.NoError(t, err)
 }
 
+func TestValidateResponsesAndMedia_OutputTextMediaFieldIgnored(t *testing.T) {
+	raw := `{"status":"completed","output":[{"type":"message","content":[
+		{"type":"output_text","text":"ok","data":123,"filename":123,"mime_type":123,"image_url":123},
+		{"type":"output_image","image_url":"https://cdn.example/ok.png"}
+	]}]}`
+	var resp ResponsesResponse
+	require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+	files, discarded, err := ValidateResponsesAndMedia(&resp, "")
+	require.NoError(t, err)
+	require.Equal(t, "ok", resp.Text())
+	require.Len(t, files, 1)
+	require.Equal(t, "image", files[0].Kind)
+	require.Empty(t, discarded)
+}
+
+func TestValidateResponsesAndMedia_URLMIMEMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mimeType string
+		wantMIME string
+	}{
+		{"concrete_normalized", " Image/PNG ", "image/png"},
+		{"empty", "", ""},
+		{"octet_stream", "application/octet-stream", ""},
+		{"blank", "   ", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &ResponsesResponse{Output: []ResponsesOutputItem{{Type: "message", Content: []ResponsesContentItem{
+				{Type: "output_image", ImageURL: URLValue("https://cdn.example/a.png"), MimeType: tc.mimeType},
+			}}}}
+			files, discarded, err := ValidateResponsesAndMedia(resp, "")
+			require.NoError(t, err)
+			require.Empty(t, discarded)
+			require.Len(t, files, 1)
+			require.Equal(t, tc.wantMIME, files[0].MIME)
+		})
+	}
+
+	formatFallback := &ResponsesResponse{Output: []ResponsesOutputItem{{Type: "message", Content: []ResponsesContentItem{
+		{Type: "output_audio", AudioURL: URLValue("https://cdn.example/a.wav"), MimeType: "application/octet-stream", Format: json.RawMessage(`{"type":"audio/wav"}`)},
+	}}}}
+	files, discarded, err := ValidateResponsesAndMedia(formatFallback, "")
+	require.NoError(t, err)
+	require.Empty(t, discarded)
+	require.Len(t, files, 1)
+	require.Equal(t, "", files[0].MIME)
+	require.Equal(t, "audio/wav", files[0].Format)
+}
+
 func TestValidateResponsesAndMedia_IgnoresNonCompletedImageGeneration(t *testing.T) {
 	t.Run("failed_and_in_progress_only_are_ignored", func(t *testing.T) {
 		resp := &ResponsesResponse{Output: []ResponsesOutputItem{
@@ -639,6 +747,26 @@ func TestValidateResponsesAndMedia_IgnoresNonCompletedImageGeneration(t *testing
 		require.Len(t, files, 1)
 		require.Equal(t, "image/png", files[0].MIME)
 		require.Equal(t, []MediaDiscard{{Index: 1, Reason: "invalid_media"}}, discarded)
+	})
+
+	t.Run("failed_and_in_progress_ignore_malformed_content_via_json", func(t *testing.T) {
+		zeros := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		raw := `{"status":"completed","output":[
+			{"type":"message","content":[{"type":"output_text","text":"ok"}]},
+			{"type":"image_generation_call","status":"failed","content":123,"result":"` + validateMediaPNG + `"},
+			{"type":"image_generation_call","status":"in_progress","content":[{"type":"output_text","text":123}]},
+			{"type":"image_generation_call","status":"completed","result":"` + validateMediaPNG + `"},
+			{"type":"image_generation_call","status":"completed","result":"` + zeros + `"}
+		]}`
+		var resp ResponsesResponse
+		require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+		require.Equal(t, "failed", resp.Output[1].Status)
+		require.Equal(t, "in_progress", resp.Output[2].Status)
+		files, discarded, err := ValidateResponsesAndMedia(&resp, "")
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		require.Equal(t, "image/png", files[0].MIME)
+		require.Equal(t, []MediaDiscard{{Index: 2, Reason: "undetectable_mime"}}, discarded)
 	})
 }
 
@@ -749,6 +877,7 @@ Expected: FAIL [build failed] — `undefined: ValidateResponsesAndMedia`.
 **Acceptance criteria:**
 - Contrato exato: `OutputMedia{Kind, URL, MIME, Format, Filename string; Data []byte}`, `MediaDiscard{Index int; Reason string}`, `ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]OutputMedia, []MediaDiscard, error)`.
 - Mesma decisão de validade do extrator Chat (`media.ResolveInlineMIME`); alternativas URL/data em ordem; motivos `invalid_media`/`undetectable_mime`; URL só http/https sem host vazio/userinfo/fragmento.
+- Ramo de URL: `MIME` é o MIME normalizado concreto (`media.NormalizeMIME`) ou `""` — nunca o valor cru nem `application/octet-stream` (vazio/branco/octeto viram `""`); `Format` = `FormatMIME()` preservado para o fallback da V6.
 - Teto de áudio (`media.ResponsesAudioMaxBytes`) checado sobre a data URL codificada (após trim) antes do decode, sem descartar o item se outra alternativa for válida.
 - **Achado 6:** `image_generation_call` com `status` `failed`/`in_progress` é ignorado (sem anexo, sem descarte, sem índice); `completed` com `result` não vazio tenta inline; demais estados/result ausente/vazio = item malformado (`invalid_media`, consome índice); `undetectable_mime` quando houve bytes decodificados sem MIME detectável.
 - Sem texto (`output_text`/top-level) e sem mídia válida → `ErrInvalidResponse` retornando `discarded`; ordem de validação preserva `ErrResponseFailed`, `ErrInvalidResponse` de `output_text` null e `ErrCredentialLeak`.
@@ -817,6 +946,10 @@ func ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]Output
 	add := func(meta OutputMedia, urls, datas []string) {
 		index++
 		declared := media.NormalizeMIME(meta.MIME)
+		urlMIME := declared
+		if urlMIME == "application/octet-stream" {
+			urlMIME = ""
+		}
 		undetectable := false
 		tryInline := func(raw string) bool {
 			raw = strings.TrimSpace(raw)
@@ -868,9 +1001,7 @@ func ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]Output
 			}
 			cand := meta
 			cand.URL = raw
-			if declared != "" {
-				cand.MIME = declared
-			}
+			cand.MIME = urlMIME
 			files = append(files, cand)
 			return
 		}
@@ -1100,8 +1231,9 @@ Expected: PASS.
 
 **Acceptance criteria:**
 - `ScanCompletionJSON` aceita JSON pequeno (strict true/false, com/sem apiKey) e rejeita >32.768 tokens com `ErrInvalidResponse` (inclusive `strict=false`).
-- Limite inclusivo: 32.768 tokens (array `[` + 32.766 números + `]`) aceitos em `strict` true e false; 32.772 tokens rejeitados.
-- Duplicidade: `ScanCompletionJSON(dup, "", false)` aceita (tokenless legado); `ScanCompletionJSON(dup, "sk-test", false)` e `ScanCompletionJSON(dup, "", true)` rejeitam; `ScanJSON(dup, "")` rejeita; `ScanLegacyJSON(dup, "sk-test")` rejeita duplicata literal e aceita `model`/`MODEL` distintos.
+- Limite inclusivo: 32.768 tokens (array `[` + 32.766 números + `]`) aceitos em `strict` true e false; 32.769 tokens (primeiro token excedente, array `[` + 32.767 números + `]`) rejeitados em `strict` true e false.
+- Duplicidade condicional só no completion: `ScanCompletionJSON(dup, "", false)` aceita (tokenless legado); `ScanCompletionJSON(dup, "sk-test", false)` e `ScanCompletionJSON(dup, "", true)` rejeitam.
+- Wrappers sem teto mantêm o comportamento atual: `ScanJSON`/`ScanLegacyJSON` aceitam JSON grande (>32.768 tokens, `many`); `ScanJSON(dup, "")`, `ScanJSON(dup, "sk-test")`, `ScanLegacyJSON(dup, "")` e `ScanLegacyJSON(dup, "sk-test")` rejeitam duplicata (comportamento atual incondicional, verificado em `custombody.go:112–122`); `ScanLegacyJSON({"model":"a","MODEL":"b"}, "sk-test")` aceita chaves literais distintas.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -1149,11 +1281,28 @@ func TestScanCompletionJSON_Limit(t *testing.T) {
 	require.NoError(t, ScanCompletionJSON(exact, "", false))
 	require.NoError(t, ScanCompletionJSON(exact, "", true))
 
+	over := []byte{'['}
+	for i := 0; i < 32767; i++ {
+		if i > 0 {
+			over = append(over, ',')
+		}
+		over = append(over, '1')
+	}
+	over = append(over, ']')
+	require.ErrorIs(t, ScanCompletionJSON(over, "", true), ErrInvalidResponse)
+	require.ErrorIs(t, ScanCompletionJSON(over, "", false), ErrInvalidResponse)
+
+	// Wrappers without cap keep scanning large bodies.
+	require.NoError(t, ScanJSON(many, ""))
+	require.NoError(t, ScanLegacyJSON(many, ""))
+
 	dup := []byte(`{"a":1,"a":2}`)
 	require.NoError(t, ScanCompletionJSON(dup, "", false))
 	require.ErrorIs(t, ScanCompletionJSON(dup, "sk-test", false), ErrInvalidResponse)
 	require.ErrorIs(t, ScanCompletionJSON(dup, "", true), ErrInvalidResponse)
 	require.ErrorIs(t, ScanJSON(dup, ""), ErrInvalidResponse)
+	require.ErrorIs(t, ScanJSON(dup, "sk-test"), ErrInvalidResponse)
+	require.ErrorIs(t, ScanLegacyJSON(dup, ""), ErrInvalidResponse)
 	require.ErrorIs(t, ScanLegacyJSON(dup, "sk-test"), ErrInvalidResponse)
 	require.NoError(t, ScanLegacyJSON([]byte(`{"model":"a","MODEL":"b"}`), "sk-test"))
 }
@@ -1175,21 +1324,21 @@ Expected: FAIL [build failed] — `undefined: ScanCompletionJSON`.
 **Depends on:** [7]
 
 **Files:**
-- Modify: `internal/adapters/ai/custombody/custombody.go` — `ScanCompletionJSON(respBody, apiKey, strict)`; `scanJSON` com `maxTokens`; teto de 32.768 tokens; duplicidade condicionada a `strict || apiKey != ""`; `ScanJSON`/`ScanLegacyJSON` com cap 0.
+- Modify: `internal/adapters/ai/custombody/custombody.go` — `ScanCompletionJSON(respBody, apiKey, strict)`; `scanJSON` com `maxTokens` e `conditionalDup`; teto de 32.768 tokens; duplicidade condicional (`strict || apiKey != ""`) só no completion; `ScanJSON`/`ScanLegacyJSON` com cap 0 e duplicidade incondicional (comportamento atual).
 
 **Verify:** `go test ./internal/adapters/ai/custombody/... ./internal/adapters/ai/openai/... -count=1` — Expected: PASS (todos os testes do pacote + suíte do client OpenAI que usa `ScanJSON`/`ScanLegacyJSON`).
 
 **Acceptance criteria:**
-- `ScanCompletionJSON(respBody []byte, apiKey string, strict bool) error` com teto `32768`; 32.768 tokens aceitos, 32.769+ rejeitados via `ErrInvalidResponse` (checagem do teto depois de `dec.Token()`/`io.EOF`).
-- `ScanJSON` = `scanJSON(..., true, 0)`; `ScanLegacyJSON` = `scanJSON(..., false, 0)` — comportamento existente preservado (folding Unicode/duplicata em `ScanJSON`; duplicata literal em `ScanLegacyJSON` autenticado; credencial em valores string; profundidade máxima e JSON completo).
-- Duplicidade só rejeitada quando `strict || apiKey != ""` (também no ramo de chave); `ScanCompletionJSON(dup, "", false)` aceita duplicata.
+- `ScanCompletionJSON(respBody []byte, apiKey string, strict bool) error` chama `scanJSON(respBody, apiKey, strict, 32768, true)`; teto `32768` inclusivo: 32.768 tokens aceitos, 32.769 rejeitados no primeiro token excedente via `ErrInvalidResponse` (checagem do teto depois de `dec.Token()`/`io.EOF`).
+- `ScanJSON` = `scanJSON(..., true, 0, false)`; `ScanLegacyJSON` = `scanJSON(..., false, 0, false)` — cap 0 e comportamento atual preservado (folding Unicode/duplicata incondicional em `ScanJSON`; duplicata literal incondicional em `ScanLegacyJSON`, inclusive `ScanLegacyJSON(dup, "")`; credencial em valores string; profundidade máxima e JSON completo).
+- Duplicidade condicional só quando `conditionalDup` é true: `(strict || apiKey != "") && keys[key]`; `ScanCompletionJSON(dup, "", false)` aceita duplicata e `ScanCompletionJSON(dup, "sk-...", false)`/`(dup, "", true)` rejeitam.
 - Nenhuma outra mudança no arquivo; `ValidateResponsesAndMedia`/`ValidateResponses` permanecem como nas Tasks 4/6.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
 - Consumes: Task 7 (testes); `encoding/json`, `bytes`, `io`, `strings` já importados no arquivo.
-- Produces: `custombody.ScanCompletionJSON(respBody []byte, apiKey string, strict bool) error` (consumido pela V6 em `postCustomWithBudget`); `scanJSON(respBody []byte, apiKey string, strict bool, maxTokens int) error` interno.
+- Produces: `custombody.ScanCompletionJSON(respBody []byte, apiKey string, strict bool) error` (consumido pela V6 em `postCustomWithBudget`); `scanJSON(respBody []byte, apiKey string, strict bool, maxTokens int, conditionalDup bool) error` interno.
 
 - [ ] **Step 1: Replace the scanner block**
 
@@ -1202,23 +1351,23 @@ Em `internal/adapters/ai/custombody/custombody.go`, substituir os wrappers `Scan
 // an in-band error from the final decode. Field names are keys, never values.
 // Requires one complete JSON value. Keys use encoding/json Unicode folding.
 func ScanJSON(respBody []byte, apiKey string) error {
-	return scanJSON(respBody, apiKey, true, 0)
+	return scanJSON(respBody, apiKey, true, 0, false)
 }
 
 // ScanLegacyJSON preserves literal duplicate-key checks for authenticated
 // custom Chat Completions and Embeddings.
 func ScanLegacyJSON(respBody []byte, apiKey string) error {
-	return scanJSON(respBody, apiKey, false, 0)
+	return scanJSON(respBody, apiKey, false, 0, false)
 }
 
 // ScanCompletionJSON is the custom completion scanner: it keeps the duplicate
 // key/credential checks and caps the token count so a body near the wire limit
 // cannot amplify into millions of tiny tokens/parts.
 func ScanCompletionJSON(respBody []byte, apiKey string, strict bool) error {
-	return scanJSON(respBody, apiKey, strict, 32768)
+	return scanJSON(respBody, apiKey, strict, 32768, true)
 }
 
-func scanJSON(respBody []byte, apiKey string, strict bool, maxTokens int) error {
+func scanJSON(respBody []byte, apiKey string, strict bool, maxTokens int, conditionalDup bool) error {
 	type frame struct {
 		object    bool
 		keys      map[string]bool
@@ -1283,7 +1432,7 @@ func scanJSON(respBody []byte, apiKey string, strict bool, maxTokens int) error 
 				if strict {
 					key = foldJSONKey(key)
 				}
-				if (strict || apiKey != "") && stack[len(stack)-1].keys[key] {
+				if (!conditionalDup || strict || apiKey != "") && stack[len(stack)-1].keys[key] {
 					return ErrInvalidResponse
 				}
 				stack[len(stack)-1].keys[key] = true
@@ -1314,9 +1463,16 @@ Expected: PASS.
 
 ## Checkpoint de verificação global (controller)
 
-Após a Task 8 aprovada e commitada, no worktree da branch `feat/ai-multimodal-v3-custombody`:
+- **Antes de cada commit de task** (responsabilidade do controller, conforme `AGENTS.md:7–9`), atualizar o code graph index: rodar `code-review-graph update` no repositório; se o tool reportar grafo construído em outro branch, rodar `code-review-graph build`. Vale para todos os commits deste plano, não só o final.
+- Após a Task 8 aprovada e commitada, no worktree da branch `feat/ai-multimodal-v3-custombody` e no SHA final:
 
 1. `go build ./...` — Expected: exit 0.
-2. `go test ./...` — Expected: verde com o baseline documentado do repositório (**3 skips** esperados, testes dependentes de ambiente) e, se ocorrer o flake conhecido do pacote webchat, reexecutar (rerun) apenas o pacote afetado e registrar a evidência.
-3. `go test ./internal/adapters/ai/custombody/... ./internal/adapters/ai/openai/... -count=1` — Expected: PASS (sem cache).
-4. Aplicar o code graph index antes do commit final (`code-review-graph update` / `build`, conforme `AGENTS.md`).
+2. Gate global explícito do baseline Windows (reutilizado do plano da V1), no mesmo SHA final:
+
+```powershell
+go test -timeout 5m -skip 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_extension|TestLocalClient_Upload_InvalidDirectory' ./...
+```
+
+   Expected: verde. O `-skip` cobre somente os três testes determinísticos pré-existentes do baseline Windows. Se `internal/adapters/webchat` falhar em `TestHandleClientMessage_SameSessionKeepsOneConversation` sob carga (flake conhecido do baseline), repetir a suíte global no mesmo SHA antes de tratar a falha como regressão e registrar ambos os resultados; não incluir esse flake no `-skip`.
+3. A suíte global **sem filtro** permanece gate do CI Linux no PR F0→`main` (`.github/workflows/ci.yml`, `ubuntu-latest`, `go test -race -count=1 ./...`); não exigir execução sem filtro no Windows.
+4. `go test ./internal/adapters/ai/custombody/... ./internal/adapters/ai/openai/... -count=1` — Expected: PASS (sem cache).
