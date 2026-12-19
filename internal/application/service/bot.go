@@ -27,8 +27,9 @@ type CreateBotInput struct {
 	Temperature  float64
 	MaxTokens    int
 	// Custom provider (provider "custom")
-	CustomBaseURL string // OpenAI-compatible base URL
-	CustomAPIKey  string // optional bearer token
+	CustomBaseURL  string // OpenAI-compatible base URL
+	CustomAPIKey   string // optional bearer token
+	CustomAPIStyle string // "chat_completions" | "responses"; empty = legacy chat_completions
 	// ProviderAPIKey is the optional per-bot credential override for the
 	// bot's provider. Not accepted for custom, which authenticates with
 	// CustomAPIKey.
@@ -46,6 +47,10 @@ type UpdateBotInput struct {
 	FallbackMessage *string
 	Provider        *entity.AIProviderType
 	CustomBaseURL   *string
+	CustomAPIStyle  *string
+	// CustomAPIKeyRevision echoes the revision of the stored credential
+	// loaded with the bot (custom-only, consumed by Task 17 handlers).
+	CustomAPIKeyRevision *int
 	// CustomAPIKey: empty or entity.RedactedSecret preserves the stored token;
 	// any other value replaces it.
 	CustomAPIKey *string
@@ -136,6 +141,12 @@ func (s *BotServiceImpl) Create(ctx context.Context, input *CreateBotInput) (*en
 	// Custom (OpenAI-compatible) provider config
 	bot.Config.CustomBaseURL = input.CustomBaseURL
 	bot.Config.CustomAPIKey = input.CustomAPIKey
+	bot.Config.CustomAPIStyle = input.CustomAPIStyle
+	// Start the non-secret credential revision at 1 when a token is stored;
+	// the Task 23 SQL UPDATE advances it on later replacements.
+	if input.CustomAPIKey != "" {
+		bot.Config.CustomAPIKeyRevision = 1
+	}
 	// Per-bot credential override (encrypted by the repository, redacted by
 	// Bot.MarshalJSON).
 	bot.Config.ProviderAPIKey = input.ProviderAPIKey
@@ -210,6 +221,9 @@ func (s *BotServiceImpl) Update(ctx context.Context, id string, input *UpdateBot
 	}
 	if input.CustomBaseURL != nil {
 		bot.Config.CustomBaseURL = *input.CustomBaseURL
+	}
+	if input.CustomAPIStyle != nil {
+		bot.Config.CustomAPIStyle = *input.CustomAPIStyle
 	}
 
 	newKey := ""
@@ -1171,6 +1185,9 @@ func validateCustomBotConfig(bot *entity.Bot) error {
 	}
 	if _, err := egress.NormalizeBaseURL(bot.Config.CustomBaseURL); err != nil {
 		return errors.New(errors.ErrCodeBadRequest, "invalid custom_base_url: "+err.Error())
+	}
+	if !entity.ValidCustomAPIStyle(bot.Config.CustomAPIStyle) {
+		return errors.New(errors.ErrCodeBadRequest, "invalid custom_api_style: must be chat_completions or responses")
 	}
 	return nil
 }
