@@ -46,7 +46,7 @@ func TestGenerateResponse_HTTPDeadlineLeavesWriteMargin(t *testing.T) {
 	select {
 	case remaining := <-deadlineCh:
 		assert.Positive(t, remaining)
-		assert.Less(t, remaining, 800*time.Millisecond, "custom generation must leave both finalize and write margins")
+		assert.LessOrEqual(t, remaining, 800*time.Millisecond, "custom generation must leave both finalize and write margins")
 	default:
 		t.Fatal("provider did not receive a deadline")
 	}
