@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // httpGenerateResponseTimeout caps one HTTP generation when the server has no
@@ -82,8 +84,10 @@ func WithAIGenerateWriteBudget(next http.Handler) http.Handler {
 		// before writing the response, after the handler and its deferred
 		// stopRead have returned. Close the HTTP/1 body while the cutoff is
 		// still armed so that pre-response drain cannot consume the write
-		// margin (or hang on a stalled client).
-		if r.ProtoMajor == 1 && r.Body != nil {
+		// margin. For Expect or a closing connection net/http can send the
+		// final reply first; Close here could wait for a body that never comes.
+		if r.ProtoMajor == 1 && r.Body != nil && !r.Close &&
+			!httpguts.HeaderValuesContainsToken(r.Header.Values("Expect"), "100-continue") {
 			_ = r.Body.Close()
 		}
 	})

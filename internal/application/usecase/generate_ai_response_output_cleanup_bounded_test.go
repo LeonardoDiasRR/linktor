@@ -48,7 +48,7 @@ func TestGenerateAIResponse_OutputCleanupBounded(t *testing.T) {
 			{Type: "image", MimeType: "image/png", Filename: "first.png", Data: full, SizeBytes: int64(len(full))},
 			{Type: "image", MimeType: "image/png", Filename: "second.png", Data: png, SizeBytes: int64(len(png))},
 		}}}
-		uc, audit := mmSetup(t, "sms", &mmMessageRepo{}, p, store, nil)
+		uc, audit := mmSetup(t, "sms", mmLinkedRepo(), p, store, nil)
 		in := mmInput()
 		in.Bot = mmBot(entity.AIProviderCustom)
 		// A geração usa só metade deste prazo curto. A nota do deadline do

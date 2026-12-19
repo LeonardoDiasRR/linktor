@@ -266,6 +266,8 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	// Escalated results are discarded by the NATS callback; do not store output
 	// media for them. Only custom bots process output media.
 	custom := bot.Provider == entity.AIProviderCustom
+	outputInput := *input
+	outputInput.ConversationID = conversation.ID
 	var uploadedOutput []outputCandidate
 	if !output.ShouldEscalate && custom {
 		cleanupParent := callCtx
@@ -273,7 +275,7 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 		cleanupParent, cancelCleanup = context.WithDeadline(callCtx, callDeadline.Add(-2*reserve/5))
 		defer cancelCleanup()
 		outputAttachments, outputNotes, uploaded := uc.processOutputAttachments(
-			ctx, cleanupParent, input, channel, completion.Content, completion.Attachments, completion.AttachmentIssues,
+			ctx, cleanupParent, &outputInput, channel, completion.Content, completion.Attachments, completion.AttachmentIssues,
 		)
 		uploadedOutput = uploaded
 		output.Attachments = outputAttachments
@@ -285,31 +287,32 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 		ctx, cancelFinalize = context.WithDeadline(callCtx, callDeadline.Add(-reserve/5))
 		defer cancelFinalize()
 	}
-	auditSaved := false
-	saveAudit := func() bool {
-		if err := uc.saveAIResponse(ctx, input, output, bot, messages, prepared.messageLinkRejected); err != nil {
+	var auditID string
+	var auditErr error
+	saveAudit := func() {
+		// FindByMessage filters only by message ID, even for text-only prompts.
+		if prepared.messageLinkRejected {
+			return
+		}
+		auditID, auditErr = uc.saveAIResponse(ctx, input, output, bot, messages)
+		if auditErr != nil {
 			logger.Warn("ai_response_audit_failed",
 				append(logMessageIDField(input.MessageID),
-					zap.String("conversation_id", input.ConversationID),
+					zap.String("conversation_id", conversation.ID),
 					zap.String("channel_type", string(channel.Type)),
 					zap.String("reason", "audit_write_failed"))...)
-			return false
 		}
-		return true
 	}
 	if custom {
-		auditSaved = saveAudit()
+		saveAudit()
 	}
 	_ = uc.contextService.AddAssistantMessage(ctx, input.ConversationID, output.Response, "")
 	if !custom {
-		auditSaved = saveAudit()
+		saveAudit()
 	}
-	// A canceled caller discards this result and the audit could not persist
-	// it, so remove the uploaded objects no audit record references. Objects
-	// already referenced by a persisted audit are kept.
-	if custom && !auditSaved && callerCtx.Err() != nil {
+	if len(uploadedOutput) > 0 && callerCtx.Err() != nil && uc.outputUnreferenced(callCtx, auditID, auditErr) {
 		for _, c := range uploadedOutput {
-			uc.deleteOutputDetached(callCtx, input, string(channel.Type), c.index, c.input.Type, c.input.MimeType, c.key)
+			uc.deleteOutputDetached(callCtx, &outputInput, string(channel.Type), c.index, c.input.Type, c.input.MimeType, c.key)
 		}
 		output.Attachments = nil
 	}
@@ -365,24 +368,39 @@ func (uc *GenerateAIResponseUseCase) calculateConfidence(completion *service.Com
 	return confidence
 }
 
-// saveAIResponse saves the AI response for audit purposes
+// With uploaded output, a skipped audit has no references and a successful
+// insert references every upload. A lost acknowledgement requires a readback.
+func (uc *GenerateAIResponseUseCase) outputUnreferenced(parent context.Context, auditID string, writeErr error) bool {
+	if auditID == "" {
+		return true
+	}
+	if writeErr == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+	defer cancel()
+	saved, err := uc.aiResponseRepo.FindByID(ctx, auditID)
+	if err != nil {
+		return errors.IsNotFound(err)
+	}
+	return saved == nil || saved.Prompt["output_attachments"] == nil
+}
+
+// Return the attempted ID even if the database acknowledgement was lost.
 func (uc *GenerateAIResponseUseCase) saveAIResponse(
 	ctx context.Context,
 	input *GenerateAIResponseInput,
 	output *GenerateAIResponseOutput,
 	bot *entity.Bot,
 	messages []service.Message,
-	messageLinkRejected bool,
-) error {
+) (string, error) {
 	// Convert messages to map for storage
 	promptData := make(map[string]interface{})
 	promptData["messages"] = messages
 	promptData["model"] = bot.Model
 	promptData["temperature"] = bot.Config.Temperature
 	promptData["max_tokens"] = bot.Config.MaxTokens
-	// A rejected message link must not attribute output media to a message of
-	// another conversation: FindByMessage queries only the message ID.
-	if len(output.Attachments) > 0 && !messageLinkRejected {
+	if len(output.Attachments) > 0 {
 		refs := make([]map[string]interface{}, 0, len(output.Attachments))
 		for _, att := range output.Attachments {
 			refs = append(refs, map[string]interface{}{
@@ -405,7 +423,7 @@ func (uc *GenerateAIResponseUseCase) saveAIResponse(
 	)
 	aiResponse.ID = uuid.New().String()
 
-	return uc.aiResponseRepo.Create(ctx, aiResponse)
+	return aiResponse.ID, uc.aiResponseRepo.Create(ctx, aiResponse)
 }
 
 // publishResponseEvent publishes the AI response event

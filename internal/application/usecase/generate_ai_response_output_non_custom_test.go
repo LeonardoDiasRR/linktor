@@ -14,7 +14,7 @@ func TestGenerateAIResponse_OutputNonCustomIgnored(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\npngdata")
 	store := newMMStore()
 	p := &mmProvider{name: entity.AIProviderOpenAI, out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
-	uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+	uc, audit := mmSetup(t, "webchat", mmLinkedRepo(), p, store, nil)
 	in := mmInput()
 	in.Bot = mmBot(entity.AIProviderOpenAI)
 	out, err := uc.Execute(context.Background(), in)

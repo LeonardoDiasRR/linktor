@@ -48,7 +48,7 @@ func TestGenerateAIResponse_PartialWriteErrorCleanup(t *testing.T) {
 			{Type: "image", MimeType: "image/png", Filename: "a.png", Data: png, SizeBytes: int64(len(png))},
 			{Type: "image", MimeType: "image/png", Filename: "b.png", Data: png, SizeBytes: int64(len(png))},
 		}}}
-		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		uc, audit := mmSetup(t, "webchat", mmLinkedRepo(), p, store, nil)
 		in := mmInput()
 		in.Bot = mmBot(entity.AIProviderCustom)
 		// Caller budget 2s: generation deadline ~1s, finalize ~1.8s.

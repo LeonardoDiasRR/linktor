@@ -37,6 +37,7 @@ func TestGenerateAIResponse_OutputLogFields(t *testing.T) {
 		assert.NotContains(t, string(b), "sensitive-query-value")
 		assert.NotContains(t, string(b), "hostile-reason")
 		assert.NotContains(t, string(b), "sensitive-token")
+		assert.NotContains(t, string(b), "raw-conversation")
 		return
 	}
 	require.NoError(t, logger.Init("warn", "json"))
@@ -50,6 +51,7 @@ func TestGenerateAIResponse_OutputLogFields(t *testing.T) {
 	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
 	in := mmInput()
 	in.MessageID = mmValidMessageID
+	in.ConversationID = "raw-conversation"
 	in.Bot = mmBot(entity.AIProviderCustom)
 	_, err := uc.Execute(context.Background(), in)
 	require.NoError(t, err)

@@ -64,9 +64,21 @@ type mmResponseRepo struct {
 	repository.AIResponseRepository
 	failErr error
 	last    *entity.AIResponse
+	create  func(*entity.AIResponse) error
+	find    func(context.Context, string) (*entity.AIResponse, error)
+}
+
+func (r *mmResponseRepo) FindByID(ctx context.Context, id string) (*entity.AIResponse, error) {
+	if r.find != nil {
+		return r.find(ctx, id)
+	}
+	return nil, apperrors.NotFound("AI response")
 }
 
 func (r *mmResponseRepo) Create(ctx context.Context, resp *entity.AIResponse) error {
+	if r.create != nil {
+		return r.create(resp)
+	}
 	if r.failErr != nil {
 		return r.failErr
 	}
@@ -149,7 +161,11 @@ func mmInput() *usecase.GenerateAIResponseInput {
 const mmValidMessageID = "3f2b8c1d-4e5a-4b6c-8d7e-9f0a1b2c3d4e"
 
 func mmLinkedRepo() *mmMessageRepo {
+	return mmLinkedRepoFor("msg-1")
+}
+
+func mmLinkedRepoFor(id string) *mmMessageRepo {
 	return &mmMessageRepo{msgs: map[string]*entity.Message{
-		"msg-1": {ID: "msg-1", ConversationID: "conv-1"},
+		id: {ID: id, ConversationID: "conv-1"},
 	}}
 }

@@ -16,7 +16,7 @@ func TestGenerateAIResponse_OutputLifecycle(t *testing.T) {
 	t.Run("escalation_stores_nothing", func(t *testing.T) {
 		store := newMMStore()
 		p := &mmProvider{out: &service.CompletionResponse{Content: "talvez", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
-		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		uc, audit := mmSetup(t, "webchat", mmLinkedRepo(), p, store, nil)
 		in := mmInput()
 		in.Bot = mmBot(entity.AIProviderCustom)
 		in.Bot.Config.ConfidenceThreshold = 0.99

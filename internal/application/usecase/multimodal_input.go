@@ -17,8 +17,7 @@ import (
 type preparedInput struct {
 	auditMessages   []service.Message
 	requestMessages []service.Message
-	// messageLinkRejected marks a missing or foreign message_id: output
-	// attachments must not be attributed to it in the audit.
+	// Never attribute an audit to a missing or foreign message.
 	messageLinkRejected bool
 }
 
@@ -118,7 +117,7 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 				logger.Warn("ai_attachment_not_forwarded_non_custom",
 					append(logMessageIDField(input.MessageID),
 						zap.String("provider", string(bot.Provider)),
-						zap.String("conversation_id", input.ConversationID),
+						zap.String("conversation_id", conversation.ID),
 						zap.Int("attachments", len(msg.Attachments)))...)
 			}
 		}

@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGenerateAIResponse_MultimodalInput_UnlinkedAuditOmitsOutputAttachments(t *testing.T) {
+func TestGenerateAIResponse_MultimodalInput_UnlinkedSkipsAudit(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\npngdata")
 	for _, tc := range []struct {
 		name string
@@ -30,8 +30,7 @@ func TestGenerateAIResponse_MultimodalInput_UnlinkedAuditOmitsOutputAttachments(
 			out, err := uc.Execute(context.Background(), in)
 			require.NoError(t, err)
 			assert.Equal(t, "veja", out.Response, "the delivered text remains")
-			require.NotNil(t, audit.last)
-			assert.NotContains(t, audit.last.Prompt, "output_attachments", "rejected message link must not attribute output media in the audit")
+			assert.Nil(t, audit.last, "neither prompt nor response may be attributed to the rejected message")
 		})
 	}
 }

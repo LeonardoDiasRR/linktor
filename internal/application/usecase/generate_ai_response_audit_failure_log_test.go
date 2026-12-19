@@ -32,15 +32,17 @@ func TestGenerateAIResponse_AuditFailureLog(t *testing.T) {
 		}
 		assert.GreaterOrEqual(t, strings.Count(string(b), `"msg":"ai_response_audit_failed"`), 2, "custom and non-custom audit failures must both log")
 		assert.NotContains(t, string(b), "db down")
+		assert.NotContains(t, string(b), "raw-conversation")
 		return
 	}
 	require.NoError(t, logger.Init("warn", "json"))
 	// custom
 	p := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
-	uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
+	uc, audit := mmSetup(t, "webchat", mmLinkedRepoFor(mmValidMessageID), p, newMMStore(), nil)
 	audit.failErr = errors.New("db down")
 	in := mmInput()
 	in.MessageID = mmValidMessageID
+	in.ConversationID = "raw-conversation"
 	in.Bot = mmBot(entity.AIProviderCustom)
 	out, err := uc.Execute(context.Background(), in)
 	require.NoError(t, err)
@@ -48,7 +50,7 @@ func TestGenerateAIResponse_AuditFailureLog(t *testing.T) {
 	assert.Equal(t, "ok", out.Response)
 	// non-custom
 	p2 := &mmProvider{name: entity.AIProviderOpenAI, out: &service.CompletionResponse{Content: "ok", Model: "m"}}
-	uc2, audit2 := mmSetup(t, "webchat", &mmMessageRepo{}, p2, newMMStore(), nil)
+	uc2, audit2 := mmSetup(t, "webchat", mmLinkedRepoFor(mmValidMessageID), p2, newMMStore(), nil)
 	audit2.failErr = errors.New("db down")
 	in2 := mmInput()
 	in2.MessageID = mmValidMessageID

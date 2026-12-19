@@ -110,6 +110,41 @@ func TestWithAIGenerateWriteBudget_BoundsPostBindDrainToPreMarginWindow(t *testi
 	}
 }
 
+func TestWithAIGenerateWriteBudget_RejectsExpectContinueImmediately(t *testing.T) {
+	for _, sendContinue := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continue=%t", sendContinue), func(t *testing.T) {
+			srv := httptest.NewServer(WithAIGenerateWriteBudget(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if sendContinue {
+					w.WriteHeader(http.StatusContinue)
+				}
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			})))
+			t.Cleanup(srv.Close)
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = io.WriteString(conn, "POST /api/v1/ai/generate-response HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n")
+			require.NoError(t, err)
+			// Withhold the body even if an intermediary already sent 100 Continue.
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+			reader := bufio.NewReader(conn)
+			if sendContinue {
+				interim, err := http.ReadResponse(reader, nil)
+				require.NoError(t, err)
+				interim.Body.Close()
+				require.Equal(t, http.StatusContinue, interim.StatusCode)
+			}
+			resp, err := http.ReadResponse(reader, nil)
+			require.NoError(t, err, "401 must arrive before the 12s read cutoff")
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "unauthorized\n", string(body))
+		})
+	}
+}
+
 func TestWithAIGenerateWriteBudget_RouteDeadlineAndPassthrough(t *testing.T) {
 	deadlineSeen := make(chan bool, 2)
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

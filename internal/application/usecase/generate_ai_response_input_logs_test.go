@@ -187,7 +187,7 @@ func TestGenerateAIResponse_HostileMessageIDNotLogged(t *testing.T) {
 			{Type: "audio", MimeType: "audio/wav", Filename: "no.wav", Data: wav, SizeBytes: int64(len(wav))},
 			{Type: "document", MimeType: "text/html", Filename: "evil.html", Data: []byte("<html>evil</html>")},
 		}}}
-	ucOutput, audit := mmSetup(t, "webchat", &mmMessageRepo{}, outputProvider, newMMStore(), nil)
+	ucOutput, audit := mmSetup(t, "webchat", mmLinkedRepoFor(hostile), outputProvider, newMMStore(), nil)
 	audit.failErr = errors.New("db down")
 	_, err = ucOutput.Execute(context.Background(), input(entity.AIProviderCustom))
 	require.NoError(t, err)
