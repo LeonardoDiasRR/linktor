@@ -654,6 +654,7 @@ export interface FlowTestResult {
 // Bot
 export type BotType = 'customer_service' | 'sales' | 'faq' | 'custom'
 export type AIProvider = 'openai' | 'anthropic' | 'ollama' | 'custom' | 'openrouter' | 'opencode-go' | 'opencode-zen'
+export type CustomAPIStyle = 'chat_completions' | 'responses'
 export type EscalationRuleType = 'low_confidence' | 'sentiment' | 'keyword' | 'intent' | 'user_request'
 
 export type AICredentialPolicy = 'required' | 'optional' | 'none'
@@ -712,6 +713,11 @@ export interface BotConfig {
   // ("__redacted__") ou ausente; em edição, branco preserva o token salvo.
   custom_base_url?: string
   custom_api_key?: string
+  // Padrão da API do endpoint custom; ausente/vazio = chat_completions (legado).
+  custom_api_style?: CustomAPIStyle
+  // Contador não-secreto da credencial salva (backend faz o bump); a edição
+  // ecoa de volta no PUT para o backend recusar saves obsoletos (409).
+  custom_api_key_revision?: number
   // Credencial própria do bot para o provedor do bot. Volta da API redigida
   // ("__redacted__"); ao gravar, vazio ou redigido preserva o valor salvo.
   provider_api_key?: string
@@ -755,6 +761,7 @@ export interface CreateBotInput {
   model: string
   custom_base_url?: string
   custom_api_key?: string
+  custom_api_style?: CustomAPIStyle
   provider_api_key?: string
   config?: Partial<BotConfig>
 }
@@ -766,6 +773,8 @@ export interface UpdateBotInput {
   model?: string
   custom_base_url?: string
   custom_api_key?: string
+  custom_api_style?: CustomAPIStyle
+  custom_api_key_revision?: number
   // Empty or redacted preserves the stored override; clear_provider_api_key
   // removes it.
   provider_api_key?: string
@@ -786,6 +795,7 @@ export interface UpdateBotConfigInput {
   model?: string
   custom_base_url?: string
   custom_api_key?: string
+  custom_api_style?: CustomAPIStyle
   tokenless?: boolean
 }
 
