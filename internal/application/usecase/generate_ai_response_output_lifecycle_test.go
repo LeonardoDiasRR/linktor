@@ -31,7 +31,7 @@ func TestGenerateAIResponse_OutputLifecycle(t *testing.T) {
 	t.Run("accepted_object_referenced_by_audit_and_output", func(t *testing.T) {
 		store := newMMStore()
 		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))}}}}
-		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		uc, audit := mmSetup(t, "webchat", mmLinkedRepo(), p, store, nil)
 		in := mmInput()
 		in.Bot = mmBot(entity.AIProviderCustom)
 		out, err := uc.Execute(context.Background(), in)

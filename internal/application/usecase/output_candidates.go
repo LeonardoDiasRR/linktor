@@ -110,13 +110,12 @@ func outputLogIdentity(att service.MediaAttachment, detectedMIME string) (string
 }
 
 func outputLogFields(input *GenerateAIResponseInput, channelType string, idx int, typ, mimeType, reason string) []zap.Field {
-	fields := []zap.Field{
-		zap.String("message_id", input.MessageID),
+	fields := append(logMessageIDField(input.MessageID),
 		zap.String("conversation_id", input.ConversationID),
 		zap.String("channel_type", channelType),
 		zap.Int("attachment_index", idx),
 		zap.String("reason", reason),
-	}
+	)
 	if typ = outputLogType(typ); typ != "" {
 		fields = append(fields, zap.String("type", typ))
 	}

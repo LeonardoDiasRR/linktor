@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/media"
@@ -16,6 +17,20 @@ import (
 type preparedInput struct {
 	auditMessages   []service.Message
 	requestMessages []service.Message
+	// messageLinkRejected marks a missing or foreign message_id: output
+	// attachments must not be attributed to it in the audit.
+	messageLinkRejected bool
+}
+
+// logMessageIDField returns the message_id log field only for canonical UUIDs,
+// the only format this service issues. A signed URL or credential sent as
+// message_id must never reach the logs.
+func logMessageIDField(raw string) []zap.Field {
+	id, err := uuid.Parse(raw)
+	if err != nil || id.String() != raw {
+		return nil
+	}
+	return []zap.Field{zap.String("message_id", raw)}
 }
 
 // prepareInputMessages loads only the triggering message's attachments, checks
@@ -29,19 +44,20 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 	bot *entity.Bot,
 	messages []service.Message,
 ) (preparedInput, error) {
+	messageLinkRejected := false
 	// Until the V7 wiring installs the multimodal dependencies, custom bots keep
 	// the existing text-only path: no repository means no attachments loaded.
 	if input.MessageID != "" && uc.messageRepo == nil && bot.Provider == entity.AIProviderCustom {
 		logger.Warn("ai_attachment_message_repo_unconfigured",
-			zap.String("message_id", input.MessageID),
-			zap.String("conversation_id", conversation.ID))
+			append(logMessageIDField(input.MessageID), zap.String("conversation_id", conversation.ID))...)
 	}
 	var auditAttachments, requestAttachments []service.MediaAttachment
 	var rejectedInputNotes []string
 	if input.MessageID != "" && uc.messageRepo != nil {
-		fields := []zap.Field{zap.String("message_id", input.MessageID), zap.String("conversation_id", conversation.ID)}
+		fields := append(logMessageIDField(input.MessageID), zap.String("conversation_id", conversation.ID))
 		var appErr *errors.AppError
 		unlinked := func() {
+			messageLinkRejected = true
 			logger.Warn("ai_attachment_message_unlinked", fields...)
 			if bot.Provider == entity.AIProviderCustom {
 				rejectedInputNotes = append(rejectedInputNotes, "[Anexo não enviado ao modelo: mensagem não pertence à conversa atual.]")
@@ -51,6 +67,7 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 		convID, linkErr := uc.messageRepo.FindMessageConversationID(ctx, input.MessageID)
 		switch {
 		case linkErr != nil && stderrors.As(linkErr, &appErr) && appErr.Code == errors.ErrCodeMessageNotFound:
+			messageLinkRejected = true
 			logger.Warn("ai_attachment_message_missing", fields...)
 		case linkErr != nil:
 			logger.Error("ai_attachment_message_lookup_failed", append(fields, zap.String("reason", "link_lookup_failed"))...)
@@ -65,6 +82,7 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 				logger.Error("ai_attachment_message_lookup_failed", fields...)
 				return preparedInput{}, errors.Wrap(mErr, errors.ErrCodeInternal, "failed to load inference message")
 			case msg == nil || mErr != nil:
+				messageLinkRejected = true
 				logger.Warn("ai_attachment_message_missing", fields...)
 				msg = nil
 			case msg.ConversationID != conversation.ID:
@@ -98,10 +116,10 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 				}
 			} else if len(msg.Attachments) > 0 {
 				logger.Warn("ai_attachment_not_forwarded_non_custom",
-					zap.String("provider", string(bot.Provider)),
-					zap.String("message_id", input.MessageID),
-					zap.String("conversation_id", input.ConversationID),
-					zap.Int("attachments", len(msg.Attachments)))
+					append(logMessageIDField(input.MessageID),
+						zap.String("provider", string(bot.Provider)),
+						zap.String("conversation_id", input.ConversationID),
+						zap.Int("attachments", len(msg.Attachments)))...)
 			}
 		}
 	}
@@ -118,7 +136,11 @@ func (uc *GenerateAIResponseUseCase) prepareInputMessages(
 	if len(requestAttachments) > 0 && len(requestMessages) > 0 && requestMessages[len(requestMessages)-1].Role == "user" {
 		requestMessages[len(requestMessages)-1].Attachments = requestAttachments
 	}
-	return preparedInput{auditMessages: auditMessages, requestMessages: requestMessages}, nil
+	return preparedInput{
+		auditMessages:       auditMessages,
+		requestMessages:     requestMessages,
+		messageLinkRejected: messageLinkRejected,
+	}, nil
 }
 
 func appendResponseNotes(base string, notes []string) string {

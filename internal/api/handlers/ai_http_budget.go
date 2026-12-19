@@ -78,6 +78,14 @@ func WithAIGenerateWriteBudget(next http.Handler) http.Handler {
 		stopRead := armAIReadCutoff(w, deadline)
 		defer stopRead()
 		next.ServeHTTP(w, r.WithContext(ctx))
+		// net/http drains unread request bytes in chunkWriter.writeHeader
+		// before writing the response, after the handler and its deferred
+		// stopRead have returned. Close the HTTP/1 body while the cutoff is
+		// still armed so that pre-response drain cannot consume the write
+		// margin (or hang on a stalled client).
+		if r.ProtoMajor == 1 && r.Body != nil {
+			_ = r.Body.Close()
+		}
 	})
 }
 

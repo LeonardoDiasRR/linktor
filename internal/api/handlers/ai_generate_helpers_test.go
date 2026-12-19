@@ -60,7 +60,9 @@ func (hgaMessageRepo) FindMessageConversationID(context.Context, string) (string
 	return "conv-1", nil
 }
 
-func (hgaMessageRepo) FindByID(context.Context, string) (*entity.Message, error) { return nil, nil }
+func (hgaMessageRepo) FindByID(_ context.Context, id string) (*entity.Message, error) {
+	return &entity.Message{ID: id, ConversationID: "conv-1"}, nil
+}
 
 type hgaChannelRepo struct {
 	repository.ChannelRepository

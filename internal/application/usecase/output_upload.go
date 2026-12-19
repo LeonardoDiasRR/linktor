@@ -9,9 +9,41 @@ import (
 	"github.com/msgfy/linktor/pkg/plugin"
 )
 
+// cleanupDeadlineContext detaches cleanup from caller cancellation while
+// keeping the parent's deadline bound (capped at limit), so removals still run
+// during the bounded reserve.
+func cleanupDeadlineContext(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	ctx := context.WithoutCancel(parent)
+	deadline := time.Now().Add(limit)
+	if parentDeadline, ok := parent.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
+// deleteOutputDetached removes an output object in its own bounded context,
+// detached from the caller cancellation and generation deadline, so a storage
+// Delete that ignores ctx cannot block finalize or the response write.
+func (uc *GenerateAIResponseUseCase) deleteOutputDetached(
+	parent context.Context,
+	input *GenerateAIResponseInput,
+	channelType string,
+	index int,
+	typ, mimeType, key string,
+) {
+	go func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+		defer cancel()
+		if err := uc.mediaStore.Delete(cleanupCtx, key); err != nil {
+			uc.logOutputSkipped(input, channelType, index, typ, mimeType, "cleanup_failed")
+		}
+	}()
+}
+
 // processOutputAttachments validates and persists the model's output media.
 // Any candidate discarded after upload is removed from storage; every discard
-// yields a visible note and a structured log.
+// yields a visible note and a structured log. It also returns the uploaded
+// candidates so the caller can remove them if the audit never references them.
 func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 	ctx context.Context,
 	cleanupParent context.Context,
@@ -20,7 +52,7 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 	baseText string,
 	attachments []service.MediaAttachment,
 	issues []service.OutputAttachmentIssue,
-) ([]*AttachmentInput, []string) {
+) ([]*AttachmentInput, []string, []outputCandidate) {
 	channelType := string(channel.Type)
 	channelName := plugin.ChannelDisplayName(channelType)
 	caps := plugin.DeliveryCapabilitiesFor(channelType)
@@ -61,13 +93,7 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 	// removal always runs in its own bounded context detached from the expired
 	// parent, never blocking the finalize/send reserve.
 	deleteDetached := func(key string, index int, typ, mimeType string) {
-		go func() {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(cleanupParent), 3*time.Second)
-			defer cancel()
-			if err := uc.mediaStore.Delete(cleanupCtx, key); err != nil {
-				uc.logOutputSkipped(input, channelType, index, typ, mimeType, "cleanup_failed")
-			}
-		}()
+		uc.deleteOutputDetached(cleanupParent, input, channelType, index, typ, mimeType, key)
 	}
 	// uploadBounded never lets a storage call that ignores ctx consume the
 	// audit/send reserve. The bool reports that the detached cleanup owns the
@@ -133,7 +159,7 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 		i++
 	}
 	if len(discarded) > 0 {
-		cleanupCtx, cancel := context.WithTimeout(cleanupParent, 3*time.Second)
+		cleanupCtx, cancel := cleanupDeadlineContext(cleanupParent, 3*time.Second)
 		defer cancel()
 		type cleanupResult struct {
 			d   deletion
@@ -171,5 +197,5 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 	for _, c := range candidates {
 		out = append(out, c.input)
 	}
-	return out, notes
+	return out, notes, candidates
 }

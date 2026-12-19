@@ -143,3 +143,13 @@ func mmInput() *usecase.GenerateAIResponseInput {
 		MessageID: "msg-1", ConversationID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1", Content: "analise",
 	}
 }
+
+// mmValidMessageID is a canonical UUID: only canonical UUIDs are eligible for
+// the message_id log field.
+const mmValidMessageID = "3f2b8c1d-4e5a-4b6c-8d7e-9f0a1b2c3d4e"
+
+func mmLinkedRepo() *mmMessageRepo {
+	return &mmMessageRepo{msgs: map[string]*entity.Message{
+		"msg-1": {ID: "msg-1", ConversationID: "conv-1"},
+	}}
+}

@@ -10,6 +10,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGenerateAIResponse_MultimodalInput_UnlinkedAuditOmitsOutputAttachments(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\npngdata")
+	for _, tc := range []struct {
+		name string
+		repo *mmMessageRepo
+	}{
+		{"foreign_conversation", &mmMessageRepo{msgs: map[string]*entity.Message{"msg-1": {ID: "msg-1", ConversationID: "other-conv"}}}},
+		{"missing_message", &mmMessageRepo{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMMStore()
+			p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+				{Type: "image", MimeType: "image/png", Filename: "out.png", Data: png, SizeBytes: int64(len(png))},
+			}}}
+			uc, audit := mmSetup(t, "webchat", tc.repo, p, store, nil)
+			in := mmInput()
+			in.Bot = mmBot(entity.AIProviderCustom)
+			out, err := uc.Execute(context.Background(), in)
+			require.NoError(t, err)
+			assert.Equal(t, "veja", out.Response, "the delivered text remains")
+			require.NotNil(t, audit.last)
+			assert.NotContains(t, audit.last.Prompt, "output_attachments", "rejected message link must not attribute output media in the audit")
+		})
+	}
+}
+
 func TestGenerateAIResponse_MultimodalInput_UnlinkedDoesNotRevealAttachments(t *testing.T) {
 	const note = "[Anexo não enviado ao modelo: mensagem não pertence à conversa atual.]"
 	for _, provider := range []entity.AIProviderType{entity.AIProviderCustom, entity.AIProviderOpenAI} {

@@ -23,7 +23,7 @@ func TestGenerateAIResponse_AuditFailureLog(t *testing.T) {
 		require.NoError(t, err, "%s", b)
 		for _, field := range []string{
 			`"msg":"ai_response_audit_failed"`,
-			`"message_id":"msg-1"`,
+			`"message_id":"` + mmValidMessageID + `"`,
 			`"conversation_id":"conv-1"`,
 			`"channel_type":"webchat"`,
 			`"reason":"audit_write_failed"`,
@@ -40,6 +40,7 @@ func TestGenerateAIResponse_AuditFailureLog(t *testing.T) {
 	uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
 	audit.failErr = errors.New("db down")
 	in := mmInput()
+	in.MessageID = mmValidMessageID
 	in.Bot = mmBot(entity.AIProviderCustom)
 	out, err := uc.Execute(context.Background(), in)
 	require.NoError(t, err)
@@ -50,6 +51,7 @@ func TestGenerateAIResponse_AuditFailureLog(t *testing.T) {
 	uc2, audit2 := mmSetup(t, "webchat", &mmMessageRepo{}, p2, newMMStore(), nil)
 	audit2.failErr = errors.New("db down")
 	in2 := mmInput()
+	in2.MessageID = mmValidMessageID
 	in2.Bot = mmBot(entity.AIProviderOpenAI)
 	_, err = uc2.Execute(context.Background(), in2)
 	require.NoError(t, err)

@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/application/usecase"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/infrastructure/storage"
 	"github.com/msgfy/linktor/pkg/logger"
+	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -96,4 +98,97 @@ func TestGenerateAIResponse_MultimodalInput_Logs(t *testing.T) {
 	require.ErrorContains(t, err, "failed to load inference message")
 	require.Nil(t, p6.lastReq)
 	require.Equal(t, []string{"link"}, linkFail.order)
+}
+
+// A hostile message_id (signed URL or credential) must never reach input,
+// output, or audit logs: only canonical UUIDs are logged.
+func TestGenerateAIResponse_HostileMessageIDNotLogged(t *testing.T) {
+	if os.Getenv("AI_USECASE_HOSTILE_MSGID_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGenerateAIResponse_HostileMessageIDNotLogged$")
+		cmd.Env = append(os.Environ(), "AI_USECASE_HOSTILE_MSGID_CHILD=1")
+		b, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", b)
+		out := string(b)
+		for _, want := range []string{
+			`"msg":"ai_attachment_message_repo_unconfigured"`,
+			`"msg":"ai_attachment_message_missing"`,
+			`"msg":"ai_attachment_message_unlinked"`,
+			`"msg":"ai_attachment_degraded"`,
+			`"msg":"ai_attachment_not_forwarded_non_custom"`,
+			`"msg":"ai_attachment_message_lookup_failed"`,
+			`"msg":"ai_output_attachment_skipped"`,
+			`"msg":"ai_output_attachment_rejected"`,
+			`"msg":"ai_response_audit_failed"`,
+		} {
+			assert.Contains(t, out, want)
+		}
+		assert.NotContains(t, out, "signed-secret-credential")
+		assert.NotContains(t, out, "https://api.test/api/v1/media")
+		assert.NotContains(t, out, `"message_id"`)
+		return
+	}
+	require.NoError(t, logger.Init("warn", "json"))
+	const hostile = "https://api.test/api/v1/media/x.png?sig=signed-secret-credential"
+	input := func(provider entity.AIProviderType) *usecase.GenerateAIResponseInput {
+		in := mmInput()
+		in.MessageID = hostile
+		in.Bot = mmBot(provider)
+		return in
+	}
+
+	// Input log emitted by custom bots before the multimodal setter is wired.
+	noSetterProvider := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	service.SetCustomProviderBuilder(func(*entity.Bot) service.AIProvider { return noSetterProvider })
+	t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
+	channel := &entity.Channel{ID: "ch-1", TenantID: "tenant-1", Type: entity.ChannelTypeWebChat, ConnectionStatus: entity.ConnectionStatusConnected, Enabled: true}
+	conv := &entity.Conversation{ID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1"}
+	noSetter := usecase.NewGenerateAIResponseUseCase(
+		service.NewAIProviderFactory(), nil, &mmResponseRepo{},
+		service.NewConversationContextService(mmContextRepo{}, nil), nil, testutil.NewMockProducer(),
+		mmChannelRepo{channel: channel}, mmConversationRepo{conversation: conv},
+	)
+	_, err := noSetter.Execute(context.Background(), input(entity.AIProviderCustom))
+	require.NoError(t, err)
+
+	// Missing message, lookup failure, unlinked and degraded input logs.
+	missingProvider := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	ucMissing, _ := mmSetup(t, "webchat", &mmMessageRepo{}, missingProvider, newMMStore(), nil)
+	_, err = ucMissing.Execute(context.Background(), input(entity.AIProviderCustom))
+	require.NoError(t, err)
+
+	lookupProvider := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	ucLookup, _ := mmSetup(t, "webchat", &mmMessageRepo{linkErr: errors.New("db down")}, lookupProvider, newMMStore(), nil)
+	_, err = ucLookup.Execute(context.Background(), input(entity.AIProviderCustom))
+	require.Error(t, err)
+
+	foreignRepo := &mmMessageRepo{msgs: map[string]*entity.Message{hostile: {ID: hostile, ConversationID: "other-conv"}}}
+	foreignProvider := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	ucForeign, _ := mmSetup(t, "webchat", foreignRepo, foreignProvider, newMMStore(), nil)
+	_, err = ucForeign.Execute(context.Background(), input(entity.AIProviderCustom))
+	require.NoError(t, err)
+
+	scopedRepo := &mmMessageRepo{msgs: map[string]*entity.Message{hostile: {ID: hostile, ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-1", Type: "image", URL: "https://api.test/api/v1/media/attachments/other/x.png"}}}}}
+	scopedProvider := &mmProvider{out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	ucScoped, _ := mmSetup(t, "webchat", scopedRepo, scopedProvider, newMMStore(), nil)
+	_, err = ucScoped.Execute(context.Background(), input(entity.AIProviderCustom))
+	require.NoError(t, err)
+
+	nonCustomRepo := &mmMessageRepo{msgs: map[string]*entity.Message{hostile: {ID: hostile, ConversationID: "conv-1", Attachments: []*entity.MessageAttachment{{ID: "att-2", Type: "image", URL: "https://api.test/a.png"}}}}}
+	nonCustomProvider := &mmProvider{name: entity.AIProviderOpenAI, out: &service.CompletionResponse{Content: "ok", Model: "m"}}
+	ucNonCustom, _ := mmSetup(t, "webchat", nonCustomRepo, nonCustomProvider, newMMStore(), nil)
+	_, err = ucNonCustom.Execute(context.Background(), input(entity.AIProviderOpenAI))
+	require.NoError(t, err)
+
+	// Output attachment logs and audit failure log.
+	wav := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data")
+	outputProvider := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m",
+		AttachmentIssues: []service.OutputAttachmentIssue{{Index: 3, Reason: "hostile-reason"}},
+		Attachments: []service.MediaAttachment{
+			{Type: "audio", MimeType: "audio/wav", Filename: "no.wav", Data: wav, SizeBytes: int64(len(wav))},
+			{Type: "document", MimeType: "text/html", Filename: "evil.html", Data: []byte("<html>evil</html>")},
+		}}}
+	ucOutput, audit := mmSetup(t, "webchat", &mmMessageRepo{}, outputProvider, newMMStore(), nil)
+	audit.failErr = errors.New("db down")
+	_, err = ucOutput.Execute(context.Background(), input(entity.AIProviderCustom))
+	require.NoError(t, err)
 }

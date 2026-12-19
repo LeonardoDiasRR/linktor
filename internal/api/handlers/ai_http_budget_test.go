@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -58,6 +59,54 @@ func TestWithAIGenerateWriteBudget_BoundsBodyReadToPreMarginWindow(t *testing.T)
 		assert.Error(t, err, "body read must fail on the read deadline")
 	case <-time.After(time.Second):
 		t.Fatal("next handler never finished reading the body")
+	}
+}
+
+func TestWithAIGenerateWriteBudget_BoundsPostBindDrainToPreMarginWindow(t *testing.T) {
+	bindErr := make(chan error, 1)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Content string `json:"content"`
+		}
+		err := json.NewDecoder(r.Body).Decode(&body)
+		bindErr <- err
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, body.Content)
+	})
+	srv := httptest.NewUnstartedServer(WithAIGenerateWriteBudget(next))
+	srv.Config.WriteTimeout = time.Second
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	// Complete JSON inside a larger declared body: binding succeeds, but the
+	// remaining bytes never arrive. net/http drains unread body bytes before
+	// writing the response, and that drain must stay inside the pre-margin
+	// window (800ms for WriteTimeout 1s) so the reply still fits the budget.
+	payload := `{"content":"ok"}`
+	_, err = fmt.Fprintf(conn, "POST /api/v1/ai/generate-response HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(payload)+100, payload)
+	require.NoError(t, err)
+	start := time.Now()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err, "complete JSON with body still open must answer within WriteTimeout")
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	respBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(respBody))
+	assert.Less(t, time.Since(start), time.Second, "the reserve margin must remain for the response")
+	select {
+	case err := <-bindErr:
+		assert.NoError(t, err, "complete JSON must bind before the handler responds")
+	case <-time.After(time.Second):
+		t.Fatal("next handler never finished binding")
 	}
 }
 

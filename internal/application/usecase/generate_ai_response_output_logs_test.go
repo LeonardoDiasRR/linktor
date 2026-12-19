@@ -22,7 +22,7 @@ func TestGenerateAIResponse_OutputLogFields(t *testing.T) {
 		for _, field := range []string{
 			`"msg":"ai_output_attachment_rejected"`,
 			`"msg":"ai_output_attachment_skipped"`,
-			`"message_id":"msg-1"`,
+			`"message_id":"` + mmValidMessageID + `"`,
 			`"conversation_id":"conv-1"`,
 			`"channel_type":"webchat"`,
 			`"reason":"capability_rejected"`,
@@ -49,6 +49,7 @@ func TestGenerateAIResponse_OutputLogFields(t *testing.T) {
 		}}}
 	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
 	in := mmInput()
+	in.MessageID = mmValidMessageID
 	in.Bot = mmBot(entity.AIProviderCustom)
 	_, err := uc.Execute(context.Background(), in)
 	require.NoError(t, err)
