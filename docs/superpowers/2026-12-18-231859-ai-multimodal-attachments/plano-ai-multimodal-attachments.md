@@ -19,11 +19,11 @@
 - **Degradação visível (entrada):** tipo/MIME não suportado, URL inválida/fora do escopo, falha de download, arquivo vazio ou tamanho acima do teto nunca silenciosos; nota textual por motivo no prompt + log `ai_attachment_degraded` com `message_id`, `conversation_id`, `attachment_id`, `type` e `reason` (nunca URL/bytes/credencial). Com todos os anexos degradados e sem texto, a mensagem é enviada com as notas. Partes por URL (imagem nos dois estilos, documento no Responses) aplicam 64 MiB ao `SizeBytes` conhecido sem baixar; tamanho 0/ausente é enviado e o provedor decide — 4xx cai no retry texto-only único com nota por parte removida.
 - **Retry texto-only:** se ao menos uma parte de anexo foi montada (`mediaParts > 0`) e o endpoint custom retorna HTTP 4xx, refazer **uma vez** no mesmo endpoint/estilo sem partes de anexo, preservando modelo, histórico, texto e notas anteriores e acrescentando uma nota por parte retirada. Falha no retry propaga erro. Sem retry para transporte, 5xx, validação em HTTP 200 ou 4xx sem mídia enviada. Log `ai_multimodal_retry_text_only`. `APIStatusError` carrega só o status (`API error (<status>)`), nunca corpo/credencial.
 - **Validação/extração de saída unificadas:** bytes inline só são válidos com MIME concreto detectável (`media.ResolveInlineMIME` / `media.DetectMIME`, genérico/octeto é inválido); a mesma decisão vale para aceitação (`ValidateResponsesAndMedia`) e extração (Chat/Responses). Itens inválidos são descartados individualmente com motivo (`invalid_part`, `invalid_media`, `undetectable_mime`), sem invalidar válidos; alternativas de campo/URL são tentadas até uma válida; no Chat o array é decodificado por item; Responses lê `video_url`. `ValidateResponses` delega a `ValidateResponsesAndMedia`; sem TEXT nem mídia válida (ou só mídia inválida) retorna `ErrInvalidResponse`; mantêm-se `failed`/`error`, `text` ausente/null, `incomplete` válido e scan de credencial.
-- **Tetos e orçamentos:** 64 MiB binários por mídia e agregado inline por direção; 50 MiB por data URL de `audio_url` em Responses; 88 MiB de corpo JSON inteiro por direção somente nas completions custom (inclusive entrada texto-only); demais usos do helper custom mantêm 4 MiB; OpenRouter mantém 8 MiB; OpenAI nativo mantém `io.ReadAll`. `FitsBase64` confere tamanho decodificado (padding incluído) antes de decodificar; `ParseBase64DataURL` lê metadados por busca direta (sem `Split` proporcional a separadores). Scanner de completion limitado a 32.768 tokens JSON além do limite de profundidade; duplicidade só exigida quando `strict || apiKey != ""` para preservar Chat tokenless legado. Provisionar ≥512 MiB de heap transitório; estimativa, não limite de RSS; medir em staging.
-- **Concorrência e prazo total:** um slot por processo para completion custom e outro para geração custom. Toda espera é cancelável; liberar em qualquer saída. `SubscribeBotResponse` limita a 50 s desde a entrega (`AckWait` 60 s), incluindo espera pela conversa e envio. Até `MaxAckPending` workers; excedente no servidor. Geração custom de até 45 s, com reserva de `min(5 s, restante/2)` no contexto pai. As exclusões compartilham até 3 s, com corte antes dos 2/5 finais da reserva. Finalização prioriza auditoria, registra `ai_response_audit_failed` em falha e preserva o último quinto para envio.
-- **Ciclo de vida de saída:** resultado com `ShouldEscalate == true` não processa, não baixa, não valida, não persiste nem referencia anexos de saída (nenhum objeto órfão no fluxo NATS nem no HTTP). Resultado não escalado: resolver bytes (`Data` ou URL com egresso da IA), aplicar `media.ValidateOutputMedia` (MIME detectado vs declarado + allowlist não ativa: PNG/JPEG/GIF/WebP; WAV/MP3/MP4/OGG/WebM áudio; MP4/WebM/QuickTime vídeo; texto puro — rejeita HTML/SVG/PDF/desconhecido), sanitizar filename (`media.SafeFilename`; fallback `<tipo>-<n>.<ext>`), pré-validar capability + `BodyBytes` do primeiro restante com o texto+notas final, subir somente aprovados para `attachments/<tenantID>/ai/<uuid><ext>` e usar URL durável de proxy (mesmo para `LocalClient`). Toda falha gera log (`ai_output_attachment_skipped`/`ai_output_attachment_rejected` com motivo sanitizado) e nota `[Anexo "<filename>" não enviado: <motivo> no canal <ChannelDisplayName>.]`; objeto já gravado que precise ser descartado é removido; revalidação do primeiro restante após nova nota/corpo. Anexos aceitos compõem `GenerateAIResponseOutput.Attachments` (URL durável), referenciados em `promptData["output_attachments"]` (sem `Data`) e entregues pelo pipeline outbound (NATS) ou devolvidos assinados por `HTTPOutput` em `POST /ai/generate` (URL durável preservada no output/auditoria).
+- **Tetos e orçamentos:** 64 MiB binários por mídia e agregado inline por direção; 50 MiB por data URL de `audio_url` em Responses (`media.ResponsesAudioMaxBytes`, verificado sobre a URL codificada antes do decode); 88 MiB de corpo JSON inteiro por direção somente nas completions custom (inclusive entrada texto-only); demais usos do helper custom mantêm 4 MiB; OpenRouter mantém 8 MiB; OpenAI nativo mantém `io.ReadAll`. `FitsBase64` confere tamanho decodificado (padding incluído) antes de decodificar; `ParseBase64DataURL` lê metadados por busca direta (sem `Split` proporcional a separadores). Scanner de completion limitado a 32.768 tokens JSON além do limite de profundidade; duplicidade só exigida quando `strict || apiKey != ""` para preservar Chat tokenless legado. Provisionar ≥512 MiB de heap transitório; estimativa, não limite de RSS; medir em staging.
+- **Concorrência e prazo total:** um slot por processo para completion custom e outro para geração custom. Toda espera é cancelável; liberar em qualquer saída. `SubscribeBotResponse` limita a 50 s desde a entrega (`AckWait` 60 s), incluindo espera pela conversa e envio. Até `MaxAckPending` workers; excedente no servidor. Geração custom de até 45 s, com reserva de `min(5 s, restante/2)` no contexto pai. As exclusões compartilham até 3 s, com corte antes dos 2/5 finais da reserva. Finalização prioriza auditoria, registra `ai_response_audit_failed` em falha e preserva o último quinto para envio. Operações de storage que ignoram `ctx` (`LocalClient`) são aguardadas com limite (o `Execute` deixa de esperar em `ctx.Done()`/no cutoff da limpeza); upload abandonado que conclua com sucesso depois do retorno é removido em contexto próprio limitado a 3 s. Sucesso do handler do consumer de resposta é sempre ACKado; só entrega interrompida em shutdown fica sem ACK para redelivery.
+- **Ciclo de vida de saída:** resultado com `ShouldEscalate == true` não processa, não baixa, não valida, não persiste nem referencia anexos de saída (nenhum objeto órfão no fluxo NATS nem no HTTP). Resultado não escalado: resolver bytes (`Data` ou URL com egresso da IA), aplicar `media.ValidateOutputMedia` (MIME detectado vs declarado + allowlist não ativa: PNG/JPEG/GIF/WebP; WAV/MP3/MP4/OGG/WebM áudio; MP4/WebM/QuickTime vídeo; texto puro — rejeita HTML/SVG/PDF/desconhecido), sanitizar filename (`media.SafeFilename`; fallback `<tipo>-<n>.<ext>`), pré-validar capability + `BodyBytes` do primeiro restante com o texto+notas final, subir somente aprovados para `attachments/<tenantID>/ai/<uuid><ext>` e usar URL durável de proxy (mesmo para `LocalClient`). Toda falha gera log (`ai_output_attachment_skipped`/`ai_output_attachment_rejected` com motivo sanitizado) e nota `[Anexo "<filename>" não enviado: <motivo> no canal <ChannelDisplayName>.]`; objeto já gravado que precise ser descartado é removido; revalidação do primeiro restante após nova nota/corpo (inclusive na nota de deadline de geração, antes da auditoria) removendo o objeto descartado. Anexos aceitos compõem `GenerateAIResponseOutput.Attachments` (URL durável), referenciados em `promptData["output_attachments"]` (sem `Data`) e entregues pelo pipeline outbound (NATS) ou devolvidos assinados por `HTTPOutput` em `POST /ai/generate` (URL durável preservada no output/auditoria).
 - **Segurança de filename:** `filename` vindo do provedor/URL é metadado não confiável; `media.SafeFilename` substitui CR/LF/controles C0/C1, aspas, `;`, `/` e `\` por `_`, limita a 120 runas e devolve `""` quando vazio/`.`/`..`; aplicado na extração do adapter, no use case antes de persistir/encaminhar e no sender de email sobre nomes derivados de fallback/URL antes dos cabeçalhos MIME.
-- **Logs:** nunca incluem URLs, corpos de erro brutos de fetch, bytes ou credenciais. Anexos de entrada usam `attachment_id` real; saída usa `attachment_index`/`reason`/`channel_type`; campos comuns `message_id`, `conversation_id`, `type` normalizado. Exceção: se toda a resposta for rejeitada no adapter (T74/T75), `ai_output_attachment_skipped` registra IDs, índice e motivo, sem `channel_type`, indisponível nessa camada.
+- **Logs:** nunca incluem URLs, corpos de erro brutos de fetch, bytes ou credenciais. Anexos de entrada usam `attachment_id` real; logs de saída (`ai_output_attachment_skipped`/`ai_output_attachment_rejected`) usam `message_id`, `conversation_id`, `channel_type`, `attachment_index`, `reason`, `type` e `mime_type` normalizados quando conhecidos (metadados brutos, parâmetros, controles e query nunca são logados). Exceção: se toda a resposta for rejeitada no adapter (T74/T75), `ai_output_attachment_skipped` registra IDs, índice e motivo, sem `channel_type`, indisponível nessa camada.
 - **Wiring explícito:** `SetMultimodalDeps` obrigatório no servidor retorna erro sem `messageRepo` e `Execute` falha fechado para custom com `MessageID` sem configuração. Construtor de `GenerateAIResponseUseCase` preservado. `POST /ai/generate` continua exigindo `content`; entrada só de anexos é exercitada no callback NATS.
 
 ---
@@ -462,7 +462,7 @@ Expected: FAIL [build failed] — `undefined: URLValue`, `part.VideoURL undefine
 
 **Interfaces:**
 - Consumes: Task 1 (`AIConsumer`/`EnsureStream`/`subscribe`/`NewClient` existentes), `jetstream.Msg`/`Metadata`, `config.NATSConfig`.
-- Produces: 7 mensagens para 5 workers com `AckWait: 2s`; prazo comum de 1,5 s para saturar, drenar e confirmar ACKs via `AckFloor`, metadados obrigatórios, IDs únicos e observação ≥ `AckWait`. Em cancelamento com capacidade cheia, interrompe handlers e não inicia as mensagens que ficaram no servidor.
+- Produces: 7 mensagens para 5 workers com `AckWait: 2s`; prazo comum de 1,5 s para saturar, drenar e confirmar ACKs via `AckFloor`, metadados obrigatórios, IDs únicos e observação ≥ `AckWait`. Em cancelamento, exercita separadamente: (a) entregas concluídas com sucesso antes do retorno continuam ACKadas (mesmo com a inscrição cancelada, sem redelivery) e (b) entregas ainda incompletas que retornam erro por cancelamento ficam sem ACK e sem iniciar mensagens que ficaram no servidor.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -507,10 +507,11 @@ func TestAIConsumerBurst(t *testing.T) {
 		err error
 	}
 	for _, tc := range []struct {
-		name string
-		cancelFull bool
-	}{{"ack", false}, {"cancel_full", true}} {
+		name         string
+		shutdownMode string // "", "incomplete" or "success"
+	}{{"ack", ""}, {"cancel_incomplete", "incomplete"}, {"cancel_success_acks", "success"}} {
 		t.Run(tc.name, func(t *testing.T) {
+			cancelFull := tc.shutdownMode != ""
 			consumeCtx, cancelConsume := context.WithCancel(ctx)
 			defer cancelConsume()
 			subject := SubjectBotResponse(fmt.Sprintf("burst-%d", time.Now().UnixNano()))
@@ -531,6 +532,11 @@ func TestAIConsumerBurst(t *testing.T) {
 				defer func() { finished <- struct{}{} }()
 				select {
 				case <-consumeCtx.Done():
+					if tc.shutdownMode == "success" {
+						// The callback already published the outbound and
+						// returns success after the subscription was canceled.
+						return nil
+					}
 					return consumeCtx.Err()
 				case <-release:
 					return err
@@ -580,13 +586,30 @@ func TestAIConsumerBurst(t *testing.T) {
 			require.Equal(t, capacity, info.NumAckPending)
 			require.Equal(t, uint64(burst-capacity), info.NumPending, "overflow stays on the server")
 
-			if tc.cancelFull {
+			if cancelFull {
 				cancelConsume()
 				for i := 0; i < capacity; i++ {
 					select {
 					case <-finished:
 					case <-budget.Done():
 						t.Fatal("in-flight handler did not stop on cancellation")
+					}
+				}
+				if tc.shutdownMode == "success" {
+					tick := time.NewTicker(10 * time.Millisecond)
+					defer tick.Stop()
+					for {
+						info, err = consumer.Info(budget)
+						require.NoError(t, err)
+						if info.AckFloor.Consumer == capacity &&
+							info.NumAckPending == 0 && info.NumPending == burst-capacity {
+							break
+						}
+						select {
+						case <-tick.C:
+						case <-budget.Done():
+							t.Fatal("successful completed deliveries must be ACKed even on shutdown")
+						}
 					}
 				}
 			} else {
@@ -618,9 +641,17 @@ func TestAIConsumerBurst(t *testing.T) {
 			info, err = consumer.Info(ctx)
 			require.NoError(t, err)
 			require.Zero(t, info.NumRedelivered)
-			if tc.cancelFull {
+			switch tc.shutdownMode {
+			case "incomplete":
+				// Still unfinished when shutdown hit: un-acked for redelivery.
 				require.Zero(t, info.AckFloor.Consumer)
-			} else {
+			case "success":
+				// Completed with success before shutdown took the worker down:
+				// confirmed ACK, no redelivery and overflow left on the server.
+				require.Equal(t, uint64(capacity), info.AckFloor.Consumer)
+				require.Equal(t, uint64(capacity), info.Delivered.Consumer)
+				require.Equal(t, uint64(burst-capacity), info.NumPending)
+			default:
 				require.Equal(t, uint64(burst), info.Delivered.Consumer)
 			}
 		})
@@ -753,7 +784,7 @@ Expected: PASS.
 
 **Interfaces:**
 - Consumes: Task 4 (testes).
-- Produces: `media.MaxMediaBytes = 64 << 20`; `media.FitsBase64(raw string, limit int) bool`; `media.DecodeBase64(raw string, limit int) ([]byte, bool)`; `media.ParseBase64DataURL(raw string, limit int) (declared string, data []byte, ok bool)` — parse por `IndexByte`/sufixo `;base64` sem `Split`, limite antes do decode; `MaxMediaBytes` é criado aqui (antes da Task 48, que já depende desta task) para ser consumido por `dataurl.go`, `fetch.go`, `custombody` e pelo extrator do adapter.
+- Produces: `media.MaxMediaBytes = 64 << 20`; `media.ResponsesAudioMaxBytes = 50 << 20`; `media.FitsBase64(raw string, limit int) bool`; `media.DecodeBase64(raw string, limit int) ([]byte, bool)`; `media.ParseBase64DataURL(raw string, limit int) (declared string, data []byte, ok bool)` — parse por `IndexByte`/sufixo `;base64` sem `Split`, limite antes do decode; `MaxMediaBytes` é criado aqui (antes da Task 48, que já depende desta task) para ser consumido por `dataurl.go`, `fetch.go`, `custombody` e pelo extrator do adapter; `ResponsesAudioMaxBytes` centraliza o teto da data URL de áudio Responses usado por `custombody` e pelo adapter OpenAI.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -769,6 +800,10 @@ import (
 
 // MaxMediaBytes caps download/base64 media (64 MiB).
 const MaxMediaBytes = 64 << 20
+
+// ResponsesAudioMaxBytes caps the encoded data URL for Responses audio
+// (50 MiB), including the data: prefix and base64 payload.
+const ResponsesAudioMaxBytes = 50 << 20
 
 // FitsBase64 reports whether raw is canonical base64 (length multiple of 4 and
 // no line breaks) whose decoded size is in (0, limit].
@@ -1023,28 +1058,47 @@ Expected: PASS.
 
 **Interfaces:**
 - Consumes: Task 83 (teste), `ConsumerConfig.MaxAckPending`, `deliveryExhausted`, `deadLetter`.
-- Produces: máximo de `MaxAckPending` workers de resposta; capacidade adquirida antes do pull; timeout desde a entrega cobre a espera cancelável pela mesma conversa para todos os provedores; erros continuam pelo Ack/Nak/dead-letter normal, exceto no shutdown (entregas não concluídas ficam sem ACK para redelivery). Sem lock distribuído: a proteção vale na inscrição local, não entre réplicas nem para produtores de atualização externos ao consumer de resposta.
+- Produces: máximo de `MaxAckPending` workers de resposta; capacidade adquirida antes do pull; timeout desde a entrega cobre a espera cancelável pela mesma conversa para todos os provedores; a espera pelo slot é **FIFO por ordem de chegada**, preservando a ordem das primeiras entregas por tenant+conversa dentro da inscrição; sucesso do handler é sempre ACKado (mesmo em shutdown, pois o outbound já foi publicado), e só trabalho interrompido em shutdown fica sem ACK para redelivery; erros continuam pelo Ack/Nak/dead-letter normal. Sem lock distribuído: a proteção vale na inscrição local, não entre réplicas nem para produtores de atualização externos ao consumer de resposta.
 
 - [ ] **Step 1: Pull only when a worker is free and serialize each conversation**
 
 Em `internal/infrastructure/nats/ai_consumer.go`, importar `sync`. Adicionar antes de `SubscribeBotResponse`:
 
 ```go
+// botResponseSlot serializes the responses of one tenant+conversation. Waiters
+// are served FIFO, so the first delivery to reach acquire takes the slot first
+// and two responses of the same conversation cannot overtake each other within
+// one subscription. No distributed ordering is claimed across replicas.
 type botResponseSlot struct {
-	held chan struct{}
-	refs int
+	mu    sync.Mutex
+	held  bool
+	queue []chan struct{}
+	refs  int
 }
 
 type botResponseSlots struct {
-	mu sync.Mutex
+	mu             sync.Mutex
 	byConversation map[[2]string]*botResponseSlot
+}
+
+// handoff transfers the slot to the FIFO head, or frees it when no one waits.
+func (s *botResponseSlot) handoff() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) > 0 {
+		next := s.queue[0]
+		s.queue = s.queue[1:]
+		close(next)
+		return
+	}
+	s.held = false
 }
 
 func (s *botResponseSlots) acquire(ctx context.Context, key [2]string) (func(), error) {
 	s.mu.Lock()
 	slot := s.byConversation[key]
 	if slot == nil {
-		slot = &botResponseSlot{held: make(chan struct{}, 1)}
+		slot = &botResponseSlot{}
 		s.byConversation[key] = slot
 	}
 	slot.refs++
@@ -1057,17 +1111,47 @@ func (s *botResponseSlots) acquire(ctx context.Context, key [2]string) (func(), 
 			delete(s.byConversation, key)
 		}
 	}
-	select {
-	case <-ctx.Done():
-		dropRef()
-		return nil, ctx.Err()
-	case slot.held <- struct{}{}:
-		release := func() { <-slot.held; dropRef() }
+	release := func() { slot.handoff(); dropRef() }
+
+	slot.mu.Lock()
+	if !slot.held && len(slot.queue) == 0 {
+		slot.held = true
+		slot.mu.Unlock()
 		if err := ctx.Err(); err != nil {
 			release()
 			return nil, err
 		}
 		return release, nil
+	}
+	ready := make(chan struct{})
+	slot.queue = append(slot.queue, ready)
+	slot.mu.Unlock()
+
+	select {
+	case <-ready:
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	case <-ctx.Done():
+		slot.mu.Lock()
+		removed := false
+		for i, w := range slot.queue {
+			if w == ready {
+				slot.queue = append(slot.queue[:i], slot.queue[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		slot.mu.Unlock()
+		if removed {
+			dropRef()
+		} else {
+			// The slot was handed to us just as ctx ended; pass it on.
+			release()
+		}
+		return nil, ctx.Err()
 	}
 }
 ```
@@ -1095,12 +1179,19 @@ Em `subscribe`, após `c.consumers = append(c.consumers, consumer)`, extrair o b
 ```go
 	handle := func(msg jetstream.Msg) {
 		err := handler(msg)
+		if err == nil {
+			// The outbound is already published when the handler succeeds: ack
+			// even during shutdown, so redelivery cannot duplicate the response.
+			_ = msg.Ack()
+			return
+		}
 		if cfg.Name == ConsumerAIResponder && ctx.Err() != nil {
+			// Interrupted by shutdown before completing: leave un-acked for
+			// redelivery. Business errors while the subscription is live still
+			// follow the normal Nak/dead-letter path.
 			return
 		}
 		switch {
-		case err == nil:
-			_ = msg.Ack()
 		case deliveryExhausted(msg, cfg.MaxDeliver):
 			deadLetter(ctx, c.client, cfg.Name, msg, err)
 		default:
@@ -1471,7 +1562,7 @@ Expected: PASS. Deve continuar verde ao fim do plano.
 
 ### Task 47: Testes do validador/extrator de mídia do Responses
 
-**Depends on:** [46]
+**Depends on:** [46, 5]
 
 **Files:**
 - Create: `internal/adapters/ai/custombody/custombody_media_validate_test.go`
@@ -1481,8 +1572,8 @@ Expected: PASS. Deve continuar verde ao fim do plano.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 46 (tipos estendidos).
-- Produces: testes de `ValidateResponsesAndMedia`: mídia só reconhecível (PNG real) aceita; bytes nulos/sem MIME detectável rejeitados com `undetectable_mime` (sozinhos → `ErrInvalidResponse`; com texto → descarte); partes conhecidas (imagem/arquivo/áudio/`video_url` lendo o campo) aceitas; alternativas URL inválida→válida; `failed`/`error`/`output_text` null/credencial/`incomplete`.
+- Consumes: Task 46 (tipos estendidos), Task 5 (`media.ResponsesAudioMaxBytes`).
+- Produces: testes de `ValidateResponsesAndMedia`: mídia só reconhecível (PNG real) aceita; bytes nulos/sem MIME detectável rejeitados com `undetectable_mime` (sozinhos → `ErrInvalidResponse`; com texto → descarte); partes conhecidas (imagem/arquivo/áudio/`video_url` lendo o campo) aceitas; alternativas URL inválida→válida; `failed`/`error`/`output_text` null/credencial/`incomplete`; data URL de áudio em `audio_url` com exatamente 50 MiB é aceita e com 4 bytes a mais é rejeitada antes do decode (`invalid_media`), preservando uma URL alternativa válida no mesmo item.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1492,9 +1583,11 @@ Criar `internal/adapters/ai/custombody/custombody_media_validate_test.go`:
 package custombody
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"testing"
 
+	"github.com/msgfy/linktor/internal/media"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1584,6 +1677,53 @@ func TestValidateResponsesAndMedia_KeepsFailuresAndCredentialLeak(t *testing.T) 
 	incomplete := &ResponsesResponse{Status: "incomplete", Output: []ResponsesOutputItem{media}}
 	_, _, err = ValidateResponsesAndMedia(incomplete, "")
 	require.NoError(t, err)
+}
+
+func TestValidateResponsesAndMedia_AudioDataURLCap(t *testing.T) {
+	const prefix = "data:audio/x-wav;base64," // 24 bytes (multiple of 4)
+	payloadLen := media.ResponsesAudioMaxBytes - len(prefix)
+	require.Zero(t, payloadLen%4)
+	decodedLen := payloadLen / 4 * 3
+	decoded := make([]byte, decodedLen)
+	copy(decoded, []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data"))
+	exact := prefix + base64.StdEncoding.EncodeToString(decoded)
+	require.Len(t, exact, media.ResponsesAudioMaxBytes)
+
+	t.Run("exact_value_accepted", func(t *testing.T) {
+		resp := &ResponsesResponse{Output: []ResponsesOutputItem{{Type: "message", Content: []ResponsesContentItem{
+			{Type: "output_audio", AudioURL: URLValue(exact)},
+		}}}}
+		files, discarded, err := ValidateResponsesAndMedia(resp, "")
+		require.NoError(t, err)
+		require.Empty(t, discarded)
+		require.Len(t, files, 1)
+		require.Equal(t, "audio", files[0].Kind)
+		require.Equal(t, "audio/wav", files[0].MIME)
+	})
+
+	t.Run("first_value_above_rejected_before_decode", func(t *testing.T) {
+		over := exact + "AAAA"
+		require.Len(t, over, media.ResponsesAudioMaxBytes+4)
+		resp := &ResponsesResponse{Output: []ResponsesOutputItem{{Type: "message", Content: []ResponsesContentItem{
+			{Type: "output_audio", AudioURL: URLValue(over)},
+		}}}}
+		files, discarded, err := ValidateResponsesAndMedia(resp, "")
+		require.ErrorIs(t, err, ErrInvalidResponse)
+		require.Empty(t, files)
+		require.Len(t, discarded, 1)
+		require.Equal(t, "invalid_media", discarded[0].Reason)
+	})
+
+	t.Run("oversized_data_url_does_not_hide_valid_alternative", func(t *testing.T) {
+		resp := &ResponsesResponse{Output: []ResponsesOutputItem{{Type: "message", Content: []ResponsesContentItem{
+			{Type: "output_audio", AudioURL: URLValue(exact + "AAAA"), URL: URLValue("https://cdn.example/a.wav")},
+		}}}}
+		files, discarded, err := ValidateResponsesAndMedia(resp, "")
+		require.NoError(t, err)
+		require.Empty(t, discarded)
+		require.Len(t, files, 1)
+		require.Equal(t, "https://cdn.example/a.wav", files[0].URL)
+	})
 }
 ```
 
@@ -1906,7 +2046,7 @@ Expected: PASS.
 
 ### Task 54: Implementar tipos isolados do caminho custom multimodal (OpenAI)
 
-**Depends on:** [53]
+**Depends on:** [53, 5]
 
 **Files:**
 - Create: `internal/adapters/ai/openai/multimodal_types.go`
@@ -1916,8 +2056,8 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 53 (testes).
-- Produces: constantes de degradação e `responsesAudioMax`; `customContent`/`textContent`/`chatPartsContent`/`responsesPartsContent`; tipos privados `customChatRequest`/`customChatMessage`/`customChatPart`/`customImageURL`/`customInputAudio`/`customFile`/`customResponsesRequest`/`customResponsesMessage`/`customResponsesPart`/`customAudioFormat`; `mappedMessage{role,text,notes,retryNotes,parts}`.
+- Consumes: Task 53 (testes), Task 5 (`media.ResponsesAudioMaxBytes`).
+- Produces: constantes de degradação e `responsesAudioMax = media.ResponsesAudioMaxBytes`; `customContent`/`textContent`/`chatPartsContent`/`responsesPartsContent`; tipos privados `customChatRequest`/`customChatMessage`/`customChatPart`/`customImageURL`/`customInputAudio`/`customFile`/`customResponsesRequest`/`customResponsesMessage`/`customResponsesPart`/`customAudioFormat`; `mappedMessage{role,text,notes,retryNotes,parts}`.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -1926,10 +2066,14 @@ Criar `internal/adapters/ai/openai/multimodal_types.go`:
 ```go
 package openai
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/msgfy/linktor/internal/media"
+)
 
 const (
-	responsesAudioMax = 50 << 20 // data URL ceiling for input_audio in Responses
+	responsesAudioMax = media.ResponsesAudioMaxBytes // data URL ceiling for input_audio in Responses
 
 	degradeUnsupportedType = "unsupported_type"
 	degradeUnsupportedMIME = "unsupported_mime"
@@ -2203,7 +2347,9 @@ func (s *mmStore) Upload(ctx context.Context, key string, data []byte, contentTy
 func (s *mmStore) Delete(ctx context.Context, key string) error {
 	if s.waitDeleteCtx {
 		if ctx.Err() == nil {
+			s.mu.Lock()
 			s.deleteLive++
+			s.mu.Unlock()
 		}
 		<-ctx.Done()
 		return ctx.Err()
@@ -2369,8 +2515,8 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 47 (testes), Tasks 5/7 (`media.ParseBase64DataURL`, `media.DecodeBase64`, `media.ResolveInlineMIME`, `media.MaxMediaBytes`).
-- Produces: `custombody.OutputMedia{Kind, URL, MIME, Format, Filename string; Data []byte}`; `custombody.MediaDiscard{Index int; Reason string}`; `custombody.ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]OutputMedia, []MediaDiscard, error)` — mesma decisão de validade do extrator Chat, alternativas URLs/datas em ordem, `video_url` lido, motivos `invalid_media`/`undetectable_mime`.
+- Consumes: Task 47 (testes), Tasks 5/7 (`media.ParseBase64DataURL`, `media.DecodeBase64`, `media.ResolveInlineMIME`, `media.MaxMediaBytes`, `media.ResponsesAudioMaxBytes`).
+- Produces: `custombody.OutputMedia{Kind, URL, MIME, Format, Filename string; Data []byte}`; `custombody.MediaDiscard{Index int; Reason string}`; `custombody.ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]OutputMedia, []MediaDiscard, error)` — mesma decisão de validade do extrator Chat, alternativas URLs/datas em ordem, `video_url` lido, motivos `invalid_media`/`undetectable_mime`; data URL de áudio (`input_audio`/`output_audio`/`audio_url`) acima de `media.ResponsesAudioMaxBytes` (50 MiB) é rejeitada pelo tamanho da URL codificada antes do decode, sem descartar o item se outra alternativa for válida.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -2434,6 +2580,12 @@ func ValidateResponsesAndMedia(resp *ResponsesResponse, apiKey string) ([]Output
 		tryInline := func(raw, dataMime string) bool {
 			raw = strings.TrimSpace(raw)
 			if raw == "" {
+				return false
+			}
+			// Responses audio data URLs have their own encoded-size ceiling
+			// (50 MiB), checked before decoding; another alternative in the
+			// same item may still be valid.
+			if meta.Kind == "audio" && strings.HasPrefix(raw, "data:") && len(raw) > media.ResponsesAudioMaxBytes {
 				return false
 			}
 			var data []byte
@@ -3423,7 +3575,7 @@ Expected: FAIL em runtime — payload atual não contém `"input_image"`.
 
 **Interfaces:**
 - Consumes: Task 54; `micServer`/`micProvider`/`micChatReply` (Task 55).
-- Produces: testes de extração Chat: `content` array com texto/imagem/áudio WAV/PDF/vídeo; parte com JSON inválido (`file:123`) isolada sem invalidar válidas; alt `image_url` FTP inválida → `url` válida; `message.audio`/`message.images`; bytes nulos sem MIME descartados com motivo `undetectable_mime` (também com texto presente); só mídia válida aceita; só mídia inválida retorna erro e registra `ai_output_attachment_skipped` sanitizado antes do erro; issues com motivos.
+- Produces: testes de extração Chat: `content` array com texto/imagem/áudio WAV/PDF/vídeo; parte com JSON inválido (`file:123`) isolada sem invalidar válidas; alt `image_url` FTP inválida → `url` válida; `message.audio`/`message.images`; bytes nulos sem MIME descartados com motivo `undetectable_mime` (também com texto presente); só mídia válida aceita; só mídia inválida retorna erro e registra `ai_output_attachment_skipped` sanitizado antes do erro; issues com motivos; credencial (`sk-test`) dividida entre partes de texto é rejeitada com `ErrCredentialLeak` no texto final.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3440,6 +3592,7 @@ import (
 	"os/exec"
 	"testing"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/pkg/logger"
@@ -3605,6 +3758,17 @@ func TestOutputChat_AllInvalidLogsSanitized(t *testing.T) {
 	p, _ := outputReplyProvider(t, entity.CustomAPIStyleChatCompletions, reply)
 	_, err := p.Complete(context.Background(), &service.CompletionRequest{MessageID: "m-log", ConversationID: "conv-log", Model: "m", Messages: []service.Message{{Role: "user", Content: "x"}}})
 	require.Error(t, err)
+}
+
+func TestOutputChat_CredentialSplitAcrossParts(t *testing.T) {
+	// "sk-" + "test" only forms the apiKey after the text parts are concatenated;
+	// the per-string wire scanner cannot see it, so completeCustomChat must
+	// re-check the final text and reject with ErrCredentialLeak.
+	reply := `{"model":"m","choices":[{"finish_reason":"stop","message":{"role":"assistant",
+		"content":[{"type":"text","text":"sk-"},{"type":"text","text":"test"}]}}]}`
+	p, _ := outputReplyProvider(t, entity.CustomAPIStyleChatCompletions, reply)
+	_, err := p.Complete(context.Background(), &service.CompletionRequest{Model: "m", Messages: []service.Message{{Role: "user", Content: "x"}}})
+	require.ErrorIs(t, err, custombody.ErrCredentialLeak)
 }
 ```
 
@@ -4175,7 +4339,7 @@ Expected: PASS.
 
 ### Task 61: Testes de extração de saída Responses (mídia reconhecível, `video_url`, descartes)
 
-**Depends on:** [54, 55, 60]
+**Depends on:** [54, 55, 60, 46]
 
 **Files:**
 - Create: `internal/adapters/ai/openai/multimodal_output_responses_test.go`
@@ -4185,7 +4349,7 @@ Expected: PASS.
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: Task 54; `outputReplyProvider`/`mocPNG`/`micWAV` (Task 60); `mirResponsesReply` (Task 56); Task 46 (`ResponsesOutputItem.UnmarshalJSON` isolado por parte).
+- Consumes: Task 54; `outputReplyProvider`/`mocPNG`/`micWAV` (Task 60); `mirResponsesReply` (Task 56); Task 46 (`ResponsesOutputItem.UnmarshalJSON` isolado por parte, pressuposto pelo baseline de resposta mista).
 - Produces: testes de extração Responses via provider: `output_text` + mídia em ordem, `image_generation_call` completed/failed/in_progress, alternativa URL inválida→válida, `video_url` lido do campo, bytes nulos (`data` sem MIME) → `undetectable_mime`, citações não viram anexo, só mídia reconhecível aceita (filenames `image-1`/`image-2`), só mídia malformada retorna erro; resposta MISTA (parte de mídia com campo de tipo errado + texto válido + mídia válida) preserva texto/mídia e descarta só a parte inválida, mantendo `output_text` malformado rejeitado; log sanitizado `ai_output_attachment_skipped` quando toda a mídia é inválida e a resposta inteira é rejeitada.
 
 - [ ] **Step 1: Write the failing test**
@@ -6534,13 +6698,13 @@ Expected: PASS (compilação; a extração Chat é importada na Task 72 e exerci
 **Files:**
 - Create: `internal/application/usecase/generate_ai_response_output_security_test.go`
 
-**Verify:** `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputSecurityAndFilename` — Expected: FAIL em runtime (`Execute` ainda não processa `completion.Attachments`). Red baseline desta task.
+**Verify:** `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_OutputSecurityAndFilename|TestGenerateAIResponse_OutputLogFields'` — Expected: FAIL em runtime (`Execute` ainda não processa `completion.Attachments`). Red baseline desta task.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
 - Consumes: Task 17 (harness), Task 25.
-- Produces: testes de saída: issues geram nota; HTML/SVG/declarado divergente/bytes sem MIME rejeitados antes do upload; filename do provedor sanitizado (sem CR/LF/aspas/barras, sufixo preservado, fallback) antes de persistir/encaminhar; storage nil, falha de upload e URL inválida com notas distintas; somente válidos sobem.
+- Produces: testes de saída: issues geram nota; HTML/SVG/declarado divergente/bytes sem MIME rejeitados antes do upload; filename do provedor sanitizado (sem CR/LF/aspas/barras, sufixo preservado, fallback) antes de persistir/encaminhar; storage nil, falha de upload e URL inválida com notas distintas; somente válidos sobem; logs `ai_output_attachment_skipped` e `ai_output_attachment_rejected` carregam `message_id`, `conversation_id`, `channel_type`, `attachment_index`, `type` e `mime_type` normalizados quando conhecidos e `reason`, sem metadados brutos/parâmetros/query.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -6551,12 +6715,14 @@ package usecase_test
 
 import (
 	"context"
-	"encoding/json"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -6623,11 +6789,47 @@ func TestGenerateAIResponse_OutputSecurityAndFilename(t *testing.T) {
 		assert.Contains(t, o.Response, "URL inválida")
 	})
 }
+
+func TestGenerateAIResponse_OutputLogFields(t *testing.T) {
+	if os.Getenv("AI_USECASE_OUTPUT_LOG_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGenerateAIResponse_OutputLogFields$")
+		cmd.Env = append(os.Environ(), "AI_USECASE_OUTPUT_LOG_CHILD=1")
+		b, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", b)
+		for _, field := range []string{
+			`"msg":"ai_output_attachment_rejected"`,
+			`"msg":"ai_output_attachment_skipped"`,
+			`"message_id":"msg-1"`,
+			`"conversation_id":"conv-1"`,
+			`"channel_type":"webchat"`,
+			`"reason":"capability_rejected"`,
+			`"reason":"mime_rejected"`,
+			`"type":"audio"`, `"mime_type":"audio/wav"`,
+			`"type":"document"`, `"mime_type":"text/html"`,
+		} {
+			assert.Contains(t, string(b), field)
+		}
+		assert.NotContains(t, string(b), "x-evil-param")
+		assert.NotContains(t, string(b), "sensitive-query-value")
+		return
+	}
+	require.NoError(t, logger.Init("warn", "json"))
+	wav := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data")
+	p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+		{Type: "audio", MimeType: "audio/wav", Filename: "no.wav", Data: wav, SizeBytes: int64(len(wav))},
+		{Type: "document", MimeType: "text/html; x-evil-param=1", Filename: "evil.html?sig=sensitive-query-value", Data: []byte("<html>evil</html>")},
+	}}}
+	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, newMMStore(), nil)
+	in := mmInput()
+	in.Bot = mmBot(entity.AIProviderCustom)
+	_, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+}
 ```
 
 - [ ] **Step 2: Run the test and record the failing baseline**
 
-Run: `go test ./internal/application/usecase/... -run TestGenerateAIResponse_OutputSecurityAndFilename -v`
+Run: `go test ./internal/application/usecase/... -run 'TestGenerateAIResponse_OutputSecurityAndFilename|TestGenerateAIResponse_OutputLogFields' -v`
 Expected: FAIL em runtime — `out.Attachments` vazio / sem notas.
 
 ---
@@ -6645,7 +6847,8 @@ Expected: FAIL em runtime — `out.Attachments` vazio / sem notas.
 
 **Interfaces:**
 - Consumes: Task 17 (harness, incluindo `failAt`/`waitUploadAt`/`waitDeleteCtx`/`deleted`), Task 25.
-- Produces: testes de rejeição individual de canal (áudio WAV rejeitado no Webchat mantendo imagem), `BodyBytes` do primeiro restante com texto de 1 MiB (SMS), rejeição tardia após falha de upload do segundo removendo objeto já publicado (`store.objects` vazio, `deleted` não vazio, notas para os dois), remoção EFETIVA do objeto já publicado após o deadline de geração (upload do segundo estoura o prazo de geração; a limpeza sob o contexto pai ainda remove o objeto do storage fake, que honra `ctx.Err()` como o MinIO), limpeza com contexto limitado (store que bloqueia em `<-ctx.Done()` não trava o `Execute` após deadline de 80 ms).
+- Cenário de expiração tardia: o primeiro upload sobrevive, o segundo falha e exige limpeza, o terceiro aguarda o fim da geração. O `Delete` consome a janela compartilhada de limpeza. Exigir que a auditoria registre apenas a URL durável e os metadados do sobrevivente e que ainda reste tempo para envio.
+- Produces: testes de rejeição individual de canal (áudio WAV rejeitado no Webchat mantendo imagem), `BodyBytes` do primeiro restante com texto de 1 MiB (SMS), rejeição tardia após falha de upload do segundo removendo objeto já publicado (`store.objects` vazio, `deleted` não vazio, notas para os dois), remoção EFETIVA do objeto já publicado após o deadline de geração (upload do segundo estoura o prazo de geração; a nota de deadline revalida o primeiro já gravado, descarta e remove o objeto, com auditoria preservada), limpeza com contexto limitado (store que bloqueia em `<-ctx.Done()` não trava o `Execute` após deadline de 80 ms), remoção lenta com orçamento preservado para auditoria, e storage local que ignora ctx (upload bloqueado além do prazo/reserva): `Execute` retorna dentro do prazo do chamador com auditoria preservada, nenhum upload novo é iniciado após o deadline e, quando o upload abandonado conclui com sucesso depois do cancelamento do chamador, o objeto é removido sem ficar órfão.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -6656,8 +6859,8 @@ package usecase_test
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -6756,11 +6959,11 @@ func TestGenerateAIResponse_OutputBudgetAndCleanup(t *testing.T) {
 			{Type: "image", MimeType: "image/png", Filename: "first.png", Data: full, SizeBytes: int64(len(full))},
 			{Type: "image", MimeType: "image/png", Filename: "second.png", Data: png, SizeBytes: int64(len(png))},
 		}}}
-		uc, _ := mmSetup(t, "sms", &mmMessageRepo{}, p, store, nil)
+		uc, audit := mmSetup(t, "sms", &mmMessageRepo{}, p, store, nil)
 		in := mmInput()
 		in.Bot = mmBot(entity.AIProviderCustom)
-		// A geração usa só metade deste prazo curto. A revalidação descarta
-		// o primeiro depois de expirar o contexto do segundo upload.
+		// A geração usa só metade deste prazo curto. A nota do deadline do
+		// segundo upload revalida o primeiro já gravado e o descarta.
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		out, err := uc.Execute(ctx, in)
@@ -6771,13 +6974,17 @@ func TestGenerateAIResponse_OutputBudgetAndCleanup(t *testing.T) {
 		assert.NotEmpty(t, store.deleted)
 		assert.Contains(t, out.Response, `[Anexo "second.png" não enviado: falha ao salvar no armazenamento`)
 		assert.Contains(t, out.Response, `[Anexo "first.png" não enviado:`)
+		require.NotNil(t, audit.last, "audit must still run in the reserved window")
+		assert.NotContains(t, audit.last.Prompt, "output_attachments")
 	})
-	t.Run("late_upload_and_slow_cleanup_leave_budget_for_survivor_audit", func(t *testing.T) {
+	t.Run("late_timeout_and_slow_cleanup_leave_budget_for_survivor_audit", func(t *testing.T) {
 		store := newMMStore()
-		store.waitUploadAt = 2
+		store.failAt = 2       // Enfileira uma exclusão antes de expirar a geração.
+		store.waitUploadAt = 3 // Só retorna quando o contexto da geração expira.
 		store.waitDeleteCtx = true
 		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
 			{Type: "image", MimeType: "image/png", Filename: "survivor.png", Data: png, SizeBytes: int64(len(png))},
+			{Type: "image", MimeType: "image/png", Filename: "failed.png", Data: png, SizeBytes: int64(len(png))},
 			{Type: "image", MimeType: "image/png", Filename: "slow.png", Data: png, SizeBytes: int64(len(png))},
 		}}}
 		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
@@ -6791,16 +6998,100 @@ func TestGenerateAIResponse_OutputBudgetAndCleanup(t *testing.T) {
 		deadline, ok := ctx.Deadline()
 		require.True(t, ok)
 		require.Greater(t, time.Until(deadline), 150*time.Millisecond, "leave a usable send budget")
-		require.Equal(t, 1, store.deleteLive, "cleanup must start under a live context and consume its own window")
+		store.mu.Lock()
+		uploads, liveDeletes, objects := store.uploads, store.deleteLive, len(store.objects)
+		store.mu.Unlock()
+		require.Equal(t, 3, uploads)
+		require.Equal(t, 1, liveDeletes, "cleanup must start under a live context after generation expires")
 		require.Len(t, out.Attachments, 1)
-		require.Len(t, store.objects, 1)
+		require.Equal(t, 1, objects)
 		assert.Equal(t, "survivor.png", out.Attachments[0].Filename)
+		assert.Contains(t, out.Response, `[Anexo "failed.png" não enviado:`)
 		assert.Contains(t, out.Response, `[Anexo "slow.png" não enviado:`)
 		require.NotNil(t, audit.last, "the repository rejects writes with an expired generation context")
-		refs, err := json.Marshal(audit.last.Prompt["output_attachments"])
-		require.NoError(t, err)
-		assert.Contains(t, string(refs), out.Attachments[0].URL)
+		refs, ok := audit.last.Prompt["output_attachments"].([]map[string]interface{})
+		require.True(t, ok)
+		require.Len(t, refs, 1)
+		require.NotEmpty(t, out.Attachments[0].URL)
+		assert.Equal(t, out.Attachments[0].URL, refs[0]["url"])
+		assert.Equal(t, "survivor.png", refs[0]["filename"])
 	})
+	t.Run("upload_ignoring_ctx_beyond_reserve_leaves_no_orphan", func(t *testing.T) {
+		// LocalClient Upload/Delete ignore ctx. The first upload blocks past
+		// the whole reserve: Execute must still return within the caller
+		// deadline with audit preserved, never start the second upload, and
+		// remove the object once the abandoned upload finally succeeds.
+		base := newMMStore()
+		store := &localCtxStore{mmStore: base, started: make(chan struct{}), block: make(chan struct{})}
+		unblock := sync.OnceFunc(func() { close(store.block) })
+		defer unblock()
+		p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m", Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "a.png", Data: png, SizeBytes: int64(len(png))},
+			{Type: "image", MimeType: "image/png", Filename: "b.png", Data: png, SizeBytes: int64(len(png))},
+		}}}
+		uc, audit := mmSetup(t, "webchat", &mmMessageRepo{}, p, store, nil)
+		in := mmInput()
+		in.Bot = mmBot(entity.AIProviderCustom)
+		// Caller budget 2s: generation deadline ~1s, finalize cutoff ~1.8s.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		type result struct {
+			count int
+			resp  string
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			o, err := uc.Execute(ctx, in)
+			r := result{err: err}
+			if o != nil {
+				r.count = len(o.Attachments)
+				r.resp = o.Response
+			}
+			done <- r
+		}()
+		select {
+		case <-store.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first upload never started")
+		}
+		var res result
+		select {
+		case res = <-done:
+		case <-time.After(1700 * time.Millisecond):
+			t.Fatal("Execute blocked on a storage operation that ignores ctx")
+		}
+		require.NoError(t, res.err)
+		require.NoError(t, ctx.Err(), "caller budget must survive for finalize/send")
+		assert.Zero(t, res.count)
+		assert.Contains(t, res.resp, `[Anexo "a.png" não enviado:`)
+		assert.Contains(t, res.resp, `[Anexo "b.png" não enviado:`)
+		require.NotNil(t, audit.last, "audit must still run in the reserved finalize window")
+		// Cancel the caller before the abandoned upload finishes: cleanup must
+		// still remove the late object with its own bounded context.
+		cancel()
+		unblock()
+		require.Eventually(t, func() bool {
+			base.mu.Lock()
+			defer base.mu.Unlock()
+			return base.uploads == 1 && len(base.objects) == 0 && len(base.deleted) == 1
+		}, 2*time.Second, 10*time.Millisecond, "late upload object must be removed without orphan")
+	})
+}
+
+// localCtxStore mimics LocalClient (MEDIA_UPLOAD_DIR): Upload ignores ctx and
+// only finishes when block is closed, then stores the object.
+type localCtxStore struct {
+	*mmStore
+	started chan struct{}
+	block   chan struct{}
+	once    sync.Once
+}
+
+func (s *localCtxStore) Upload(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.block
+	return s.mmStore.Upload(ctx, key, data, contentType)
 }
 ```
 
@@ -7344,7 +7635,7 @@ Expected: PASS (compilação; extração Chat ainda não é chamada até a Task 
 
 **Interfaces:**
 - Consumes: Tasks 5/7/9/11/13 (`media` helpers), Tasks 26-29 (testes de saída); `plugin.DeliveryCapabilitiesFor`/`ValidateAttachment`/`ChannelDisplayName`; `uuid`.
-- Produces: `outputCandidate{input *AttachmentInput; index int; key string; data []byte; uploaded bool}`; `outputFilename` (SafeFilename + fallback `<tipo>-<n>.<ext>` via `media.CanonicalType`/`ExtensionForMIME`); `outputNote`; `validOutputURL`; `validMediaOrigin`; logs `ai_output_attachment_skipped`/`ai_output_attachment_rejected`; `collectOutputCandidates` — issues viram notas; fetch com política de egresso e teto; vazio/URL inválida/tamanho; `media.ValidateOutputMedia` (MIME/bytes/ativo); storage nil; origem pública; pré-validação de capability antes de upload; chave `attachments/<tenantID>/ai/<uuid><ext>`; URL durável `media.ProxyURL`; agregado `remaining` 64 MiB.
+- Produces: `outputCandidate{input *AttachmentInput; index int; key string; data []byte; uploaded bool}`; `outputFilename` (SafeFilename + fallback `<tipo>-<n>.<ext>` via `media.CanonicalType`/`ExtensionForMIME`); `outputNote`; `validOutputURL`; `validMediaOrigin`; `outputLogMIME`/`outputLogType`/`outputLogIdentity`/`outputLogFields` normalizam `type` e `mime_type` (metadados brutos nunca vão ao log); logs `ai_output_attachment_skipped`/`ai_output_attachment_rejected` carregam `message_id`, `conversation_id`, `channel_type`, `attachment_index`, `type` e `mime_type` quando conhecidos e `reason`; `collectOutputCandidates` — issues viram notas; fetch com política de egresso e teto; vazio/URL inválida/tamanho; `media.ValidateOutputMedia` (MIME/bytes/ativo); storage nil; origem pública; pré-validação de capability antes de upload; chave `attachments/<tenantID>/ai/<uuid><ext>`; URL durável `media.ProxyURL`; agregado `remaining` 64 MiB.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -7417,21 +7708,63 @@ func validMediaOrigin(base string) bool {
 		origin.RawQuery == "" && origin.Fragment == ""
 }
 
-func (uc *GenerateAIResponseUseCase) logOutputSkipped(input *GenerateAIResponseInput, channelType string, idx int, reason string) {
-	logger.Warn("ai_output_attachment_skipped",
-		zap.String("message_id", input.MessageID),
-		zap.String("channel_type", channelType),
-		zap.String("reason", reason),
-		zap.Int("attachment_index", idx),
-		zap.String("conversation_id", input.ConversationID))
+// outputLogMIME keeps only normalized, safe MIME metadata for logs; raw
+// provider metadata with parameters or control characters is omitted.
+func outputLogMIME(raw string) string {
+	m := media.NormalizeMIME(raw)
+	if m == "" {
+		return ""
+	}
+	for _, r := range m {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
+			r == '/' || r == '.' || r == '+' || r == '-' || r == '_' {
+			continue
+		}
+		return ""
+	}
+	return m
 }
 
-func (uc *GenerateAIResponseUseCase) logOutputRejected(input *GenerateAIResponseInput, channelType string, idx int, reason string) {
-	logger.Warn("ai_output_attachment_rejected",
-		zap.String("reason", reason),
+func outputLogType(raw string) string {
+	switch t := strings.ToLower(strings.TrimSpace(raw)); t {
+	case "image", "video", "audio", "document":
+		return t
+	default:
+		return ""
+	}
+}
+
+func outputLogIdentity(att service.MediaAttachment, detectedMIME string) (string, string) {
+	mimeType := outputLogMIME(detectedMIME)
+	if mimeType == "" {
+		mimeType = outputLogMIME(att.MimeType)
+	}
+	return outputLogType(media.TypeForMIME(mimeType, att.Type)), mimeType
+}
+
+func outputLogFields(input *GenerateAIResponseInput, channelType string, idx int, typ, mimeType, reason string) []zap.Field {
+	fields := []zap.Field{
+		zap.String("message_id", input.MessageID),
+		zap.String("conversation_id", input.ConversationID),
 		zap.String("channel_type", channelType),
 		zap.Int("attachment_index", idx),
-		zap.String("conversation_id", input.ConversationID))
+		zap.String("reason", reason),
+	}
+	if typ = outputLogType(typ); typ != "" {
+		fields = append(fields, zap.String("type", typ))
+	}
+	if mimeType = outputLogMIME(mimeType); mimeType != "" {
+		fields = append(fields, zap.String("mime_type", mimeType))
+	}
+	return fields
+}
+
+func (uc *GenerateAIResponseUseCase) logOutputSkipped(input *GenerateAIResponseInput, channelType string, idx int, typ, mimeType, reason string) {
+	logger.Warn("ai_output_attachment_skipped", outputLogFields(input, channelType, idx, typ, mimeType, reason)...)
+}
+
+func (uc *GenerateAIResponseUseCase) logOutputRejected(input *GenerateAIResponseInput, channelType string, idx int, typ, mimeType, reason string) {
+	logger.Warn("ai_output_attachment_rejected", outputLogFields(input, channelType, idx, typ, mimeType, reason)...)
 }
 
 func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
@@ -7448,7 +7781,7 @@ func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
 	var notes []string
 	for _, issue := range issues {
 		notes = append(notes, outputNote(fmt.Sprintf("anexo-%d", issue.Index), "mídia inválida", channelName))
-		uc.logOutputSkipped(input, channelType, issue.Index, issue.Reason)
+		uc.logOutputSkipped(input, channelType, issue.Index, "", "", issue.Reason)
 	}
 	remaining := media.MaxMediaBytes
 	originOK := validMediaOrigin(uc.mediaBase)
@@ -7456,10 +7789,11 @@ func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
 		idx := i + 1
 		data := att.Data
 		declaredMime := att.MimeType
+		logType, logMime := outputLogIdentity(att, "")
 		if len(data) == 0 && att.URL != "" {
 			if !validOutputURL(att.URL) {
 				notes = append(notes, outputNote(outputFilename(att, idx, ""), "URL inválida", channelName))
-				uc.logOutputSkipped(input, channelType, idx, "invalid_url")
+				uc.logOutputSkipped(input, channelType, idx, logType, logMime, "invalid_url")
 				continue
 			}
 			fetched, _, err := media.FetchMediaWithPolicy(ctx, att.URL, att.Filename, uc.egressPolicy)
@@ -7469,36 +7803,37 @@ func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
 					reason, text = "too_large", "tamanho acima do limite"
 				}
 				notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), text, channelName))
-				uc.logOutputSkipped(input, channelType, idx, reason)
+				uc.logOutputSkipped(input, channelType, idx, logType, logMime, reason)
 				continue
 			}
 			data = fetched
 		}
 		if len(data) == 0 {
 			notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), "mídia inválida", channelName))
-			uc.logOutputSkipped(input, channelType, idx, "invalid_media")
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "invalid_media")
 			continue
 		}
 		if len(data) > remaining {
 			notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), "tamanho acima do limite", channelName))
-			uc.logOutputSkipped(input, channelType, idx, "too_large")
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "too_large")
 			continue
 		}
 		mimeType, allowed := media.ValidateOutputMedia(declaredMime, data)
+		logType, logMime = outputLogIdentity(att, mimeType)
 		if !allowed {
 			notes = append(notes, outputNote(outputFilename(att, idx, mimeType), "MIME incompatível ou conteúdo ativo não permitido", channelName))
-			uc.logOutputSkipped(input, channelType, idx, "mime_rejected")
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "mime_rejected")
 			continue
 		}
 		filename := outputFilename(att, idx, mimeType)
 		if uc.mediaStore == nil {
 			notes = append(notes, outputNote(filename, "armazenamento de mídia indisponível", channelName))
-			uc.logOutputSkipped(input, channelType, idx, "storage_unavailable")
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "storage_unavailable")
 			continue
 		}
 		if !originOK {
 			notes = append(notes, outputNote(filename, "origem pública de mídia indisponível", channelName))
-			uc.logOutputSkipped(input, channelType, idx, "media_origin_unavailable")
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "media_origin_unavailable")
 			continue
 		}
 		key := fmt.Sprintf("attachments/%s/ai/%s%s", input.TenantID, uuid.New().String(), media.ExtensionForMIME(mimeType))
@@ -7510,7 +7845,7 @@ func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
 			URL: in.URL, Type: in.Type, MimeType: in.MimeType, Filename: in.Filename, SizeBytes: in.SizeBytes,
 		}); err != nil {
 			notes = append(notes, outputNote(filename, err.Error(), channelName))
-			uc.logOutputRejected(input, channelType, idx, "capability_rejected")
+			uc.logOutputRejected(input, channelType, idx, logType, logMime, "capability_rejected")
 			continue
 		}
 		remaining -= len(data)
@@ -7540,7 +7875,7 @@ Expected: PASS (compilação e baseline; saída fica verde na Task 32).
 
 **Interfaces:**
 - Consumes: Tasks 67/69/70/72/73/64/54; `custombody.ErrInvalidResponse`; `logOutputDiscards` (Task 71).
-- Produces: `(*Provider).completeCustomChat(ctx, req, model, maxTokens, temperature, startTime) (*service.CompletionResponse, error)` — mapeia entrada, monta body, chama `postCustomWithBudget("/chat/completions", ..., false, customMaxResponseBytes)`, retry único texto-only em 4xx com `mediaParts > 0`, extrai `extractChatResult`, rejeita resposta sem texto nem mídia utilizável (`ErrInvalidResponse`) registrando os descartes com `logOutputDiscards` antes do retorno de erro, devolve tokens/latência/finish reason.
+- Produces: `(*Provider).completeCustomChat(ctx, req, model, maxTokens, temperature, startTime) (*service.CompletionResponse, error)` — mapeia entrada, monta body, chama `postCustomWithBudget("/chat/completions", ..., false, customMaxResponseBytes)`, retry único texto-only em 4xx com `mediaParts > 0`, extrai `extractChatResult`, rejeita credencial dividida entre partes de texto no texto final concatenado (`ErrCredentialLeak`, mesma verificação sanitizada de Responses), rejeita resposta sem texto nem mídia utilizável (`ErrInvalidResponse`) registrando os descartes com `logOutputDiscards` antes do retorno de erro, devolve tokens/latência/finish reason.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -7590,6 +7925,12 @@ func (p *Provider) completeCustomChat(ctx context.Context, req *service.Completi
 		return nil, fmt.Errorf("no choices in OpenAI response")
 	}
 	content, atts, issues := extractChatResult(resp)
+	// The wire scanner only sees individual JSON strings, so a credential split
+	// across text parts would slip through. Re-check the final concatenated text
+	// exactly like ValidateResponsesAndMedia does for Responses.
+	if p.client.apiKey != "" && strings.Contains(content, p.client.apiKey) {
+		return nil, fmt.Errorf("OpenAI completion failed: %w", custombody.ErrCredentialLeak)
+	}
 	if strings.TrimSpace(content) == "" && len(atts) == 0 {
 		logOutputDiscards(req, issues)
 		return nil, fmt.Errorf("OpenAI completion failed: %w", custombody.ErrInvalidResponse)
@@ -7751,7 +8092,7 @@ Expected: PASS.
 
 **Interfaces:**
 - Consumes: Task 30 (`collectOutputCandidates`, `outputCandidate`, `outputNote`), `plugin.DeliveryBodyBytes`/`ValidateAttachment`.
-- Produces: `(*GenerateAIResponseUseCase).processOutputAttachments(ctx, cleanupParent, input, channel, baseText, attachments, issues) ([]*AttachmentInput, []string)` — downloads/uploads sob `ctx`; revalidação remove candidato descartado e enfileira sua chave; todos os `Delete` usam o mesmo prazo (máximo 3 s a partir da primeira limpeza, limitado pelo cutoff em `cleanupParent` da T32), sem usar `WithoutCancel` nem geração expirada. Falhas são registradas como `cleanup_failed`.
+- Produces: `(*GenerateAIResponseUseCase).processOutputAttachments(ctx, cleanupParent, input, channel, baseText, attachments, issues) ([]*AttachmentInput, []string)` — uploads sob `ctx` com espera limitada mesmo quando o storage ignora o contexto (`LocalClient`): a chamada roda em goroutine e o `Execute` para de esperar em `ctx.Done()`, descarta o candidato com nota/log, revalida o primeiro restante (inclusive objeto já gravado) e agenda remoção do objeto se o upload abandonado concluir com sucesso. Limpeza normal usa um único contexto compartilhado derivado de `cleanupParent` (máximo 3 s a partir da primeira limpeza, limitado pelo cutoff em `cleanupParent` da T32) e cada `Delete` também é esperado com limite, sem bloquear o orçamento de auditoria/envio. Exceção explícita ao contexto do pai: a remoção de upload abandonado que só conclui depois do cutoff usa `context.WithTimeout(context.WithoutCancel(cleanupParent), 3*time.Second)` (valores preservados, prazo próprio de 3 s) para não deixar objeto órfão após o retorno; falha é registrada como `cleanup_failed`. Nunca usa a geração expirada. Todos os logs de saída carregam `type`/`mime_type` normalizados quando conhecidos.
 
 - [ ] **Step 1: Write minimal implementation**
 
@@ -7787,8 +8128,10 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 	candidates, notes := uc.collectOutputCandidates(ctx, input, channel, attachments, issues)
 
 	type deletion struct {
-		key string
-		index int
+		key      string
+		index    int
+		typ      string
+		mimeType string
 	}
 	var discarded []deletion
 	recheckFirst := func() {
@@ -7803,11 +8146,39 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 				break
 			}
 			if first.uploaded {
-				discarded = append(discarded, deletion{first.key, first.index})
+				discarded = append(discarded, deletion{
+					key: first.key, index: first.index,
+					typ: first.input.Type, mimeType: first.input.MimeType,
+				})
 			}
 			notes = append(notes, outputNote(first.input.Filename, err.Error(), channelName))
-			uc.logOutputRejected(input, channelType, first.index, "channel_budget")
+			uc.logOutputRejected(input, channelType, first.index, first.input.Type, first.input.MimeType, "channel_budget")
 			candidates = candidates[1:]
+		}
+	}
+	// uploadBounded never lets a storage call that ignores ctx consume the
+	// audit/send reserve. If an abandoned upload later succeeds, its object is
+	// deleted with a bounded cleanup context detached from the expired parent.
+	uploadBounded := func(c outputCandidate) error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := uc.mediaStore.Upload(ctx, c.key, c.data, c.input.MimeType)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			go func() {
+				if err := <-done; err == nil {
+					cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(cleanupParent), 3*time.Second)
+					defer cancel()
+					if err := uc.mediaStore.Delete(cleanupCtx, c.key); err != nil {
+						uc.logOutputSkipped(input, channelType, c.index, c.input.Type, c.input.MimeType, "cleanup_failed")
+					}
+				}
+			}()
+			return ctx.Err()
 		}
 	}
 	recheckFirst()
@@ -7817,10 +8188,29 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 			i++
 			continue
 		}
-		if _, err := uc.mediaStore.Upload(ctx, c.key, c.data, c.input.MimeType); err != nil {
+		// Do not start new uploads once the generation deadline passed; a
+		// note added here changes BodyBytes and must revalidate the first
+		// remaining (possibly already uploaded and needing removal).
+		if ctx.Err() != nil {
 			notes = append(notes, outputNote(c.input.Filename, "falha ao salvar no armazenamento", channelName))
-			uc.logOutputSkipped(input, channelType, c.index, "upload_failed")
-			discarded = append(discarded, deletion{c.key, c.index})
+			uc.logOutputSkipped(input, channelType, c.index, c.input.Type, c.input.MimeType, "upload_deadline")
+			candidates = append(candidates[:i], candidates[i+1:]...)
+			recheckFirst()
+			i = 0
+			continue
+		}
+		if err := uploadBounded(c); err != nil {
+			timedOut := ctx.Err() != nil
+			notes = append(notes, outputNote(c.input.Filename, "falha ao salvar no armazenamento", channelName))
+			if timedOut {
+				uc.logOutputSkipped(input, channelType, c.index, c.input.Type, c.input.MimeType, "upload_deadline")
+			} else {
+				uc.logOutputSkipped(input, channelType, c.index, c.input.Type, c.input.MimeType, "upload_failed")
+				discarded = append(discarded, deletion{
+					key: c.key, index: c.index,
+					typ: c.input.Type, mimeType: c.input.MimeType,
+				})
+			}
 			candidates = append(candidates[:i], candidates[i+1:]...)
 			recheckFirst()
 			i = 0
@@ -7833,8 +8223,20 @@ func (uc *GenerateAIResponseUseCase) processOutputAttachments(
 		cleanupCtx, cancel := context.WithTimeout(cleanupParent, 3*time.Second)
 		defer cancel()
 		for _, d := range discarded {
-			if cleanupCtx.Err() != nil || uc.mediaStore.Delete(cleanupCtx, d.key) != nil {
-				uc.logOutputSkipped(input, channelType, d.index, "cleanup_failed")
+			if cleanupCtx.Err() != nil {
+				uc.logOutputSkipped(input, channelType, d.index, d.typ, d.mimeType, "cleanup_failed")
+				continue
+			}
+			done := make(chan error, 1)
+			go func(key string) { done <- uc.mediaStore.Delete(cleanupCtx, key) }(d.key)
+			select {
+			case err := <-done:
+				if err != nil {
+					uc.logOutputSkipped(input, channelType, d.index, d.typ, d.mimeType, "cleanup_failed")
+				}
+			case <-cleanupCtx.Done():
+				// Delete may ignore ctx (LocalClient); do not block finalize.
+				uc.logOutputSkipped(input, channelType, d.index, d.typ, d.mimeType, "cleanup_failed")
 			}
 		}
 	}
@@ -7999,7 +8401,7 @@ Expected: PASS (mesmo filtro da Verify; não inclui o teste vermelho de tags da 
 
 ### Task 77: Rotear `Provider.Complete` custom para o caminho multimodal
 
-**Depends on:** [76, 58, 59, 60, 61, 62, 63, 55, 56, 57]
+**Depends on:** [76, 58, 59, 60, 61, 62, 63, 55, 56, 57, 44]
 
 **Files:**
 - Modify: `internal/adapters/ai/openai/provider.go` — no `Complete`, para `p.client.customEndpoint`, delegar a `p.completeCustomMultimodal(...)`; remover o bloco exclusivo de Responses da #16 (agora inalcançável) e o import `custombody` se ficar sem uso; caminho nativo intacto.
