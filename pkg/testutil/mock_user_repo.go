@@ -102,6 +102,10 @@ func (m *MockUserRepository) Update(ctx context.Context, user *entity.User) erro
 }
 
 func (m *MockUserRepository) UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error {
+	return m.UpdateProfileWithStatus(ctx, id, tenantID, name, role, avatarURL, nil)
+}
+
+func (m *MockUserRepository) UpdateProfileWithStatus(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string, status *entity.UserStatus) error {
 	if m.ReturnError != nil {
 		return m.ReturnError
 	}
@@ -118,6 +122,9 @@ func (m *MockUserRepository) UpdateProfile(ctx context.Context, id, tenantID str
 	if avatarURL != nil {
 		s := *avatarURL
 		user.AvatarURL = &s
+	}
+	if status != nil {
+		user.Status = *status
 	}
 	user.UpdatedAt = time.Now()
 	return nil
@@ -137,16 +144,7 @@ func (m *MockUserRepository) UpdatePassword(ctx context.Context, id, tenantID, p
 }
 
 func (m *MockUserRepository) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
-	if m.ReturnError != nil {
-		return m.ReturnError
-	}
-	user, ok := m.Users[id]
-	if !ok || user.TenantID != tenantID {
-		return errors.New(errors.ErrCodeUserNotFound, "user not found")
-	}
-	user.Status = status
-	user.UpdatedAt = time.Now()
-	return nil
+	return m.UpdateProfileWithStatus(ctx, id, tenantID, nil, nil, nil, &status)
 }
 
 func (m *MockUserRepository) UpdateLastLogin(ctx context.Context, id string, lastLoginAt time.Time) error {

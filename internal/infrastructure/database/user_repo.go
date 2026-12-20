@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,12 +22,8 @@ func NewUserRepository(db *PostgresDB) *UserRepository {
 	return &UserRepository{db: db}
 }
 
-// Create creates a new user. An empty TenantID means the platform identity
-// (NULL tenant). The email collision check is global and case-insensitive,
-// serialized by a per-email advisory lock shared with the platform bootstrap:
-// any existing row matching the normalized email CONFLICTs, regardless of
-// tenant. The persisted email keeps the caller's value. (Track D extends the
-// global contract with service-side normalization and lookup guards.)
+// Create serializes platform email collisions with bootstrap. Ordinary
+// tenants may reuse an email across tenants.
 func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 	query := `
 		INSERT INTO users (
@@ -47,7 +44,9 @@ func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 	}
 
 	var taken bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(email) = $1)`, key).Scan(&taken); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM users WHERE LOWER(email) = $1 AND (tenant_id IS NULL OR $2::text = '')
+	)`, key, user.TenantID).Scan(&taken); err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
 	}
 	if taken {
@@ -186,20 +185,32 @@ func (r *UserRepository) Update(ctx context.Context, user *entity.User) error {
 // caller skips the service ownership check, an admin of tenant A cannot mutate
 // a user of tenant B.
 func (r *UserRepository) UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error {
-	var roleValue *string
+	return r.UpdateProfileWithStatus(ctx, id, tenantID, name, role, avatarURL, nil)
+}
+
+// UpdateProfileWithStatus writes only supplied columns in one tenant-scoped statement.
+func (r *UserRepository) UpdateProfileWithStatus(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string, status *entity.UserStatus) error {
+	args := []any{id, tenantID}
+	fields := []string{"updated_at = now()"}
+	set := func(column string, value string) {
+		args = append(args, value)
+		fields = append(fields, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
+	if name != nil {
+		set("name", *name)
+	}
 	if role != nil {
-		v := string(*role)
-		roleValue = &v
+		set("role", string(*role))
+	}
+	if avatarURL != nil {
+		set("avatar_url", *avatarURL)
+	}
+	if status != nil {
+		set("status", string(*status))
 	}
 
-	result, err := r.db.Pool.Exec(ctx, `
-		UPDATE users SET
-			name = COALESCE($3, name),
-			role = COALESCE($4::text, role),
-			avatar_url = CASE WHEN $5 THEN $6::text ELSE avatar_url END,
-			updated_at = now()
-		WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid
-	`, id, tenantID, name, roleValue, avatarURL != nil, avatarURL)
+	result, err := r.db.Pool.Exec(ctx, `UPDATE users SET `+strings.Join(fields, ", ")+`
+		WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid`, args...)
 
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update user")
@@ -234,20 +245,7 @@ func (r *UserRepository) UpdatePassword(ctx context.Context, id, tenantID, passw
 // UpdateStatus updates only the status, scoped to the tenant (INV-001
 // defense-in-depth).
 func (r *UserRepository) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
-	result, err := r.db.Pool.Exec(ctx, `
-		UPDATE users SET status = $3, updated_at = now()
-		WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid
-	`, id, tenantID, string(status))
-
-	if err != nil {
-		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update status")
-	}
-
-	if result.RowsAffected() == 0 {
-		return errors.New(errors.ErrCodeUserNotFound, "user not found")
-	}
-
-	return nil
+	return r.UpdateProfileWithStatus(ctx, id, tenantID, nil, nil, nil, &status)
 }
 
 // UpdateLastLogin updates only the last login timestamp of a user by ID.

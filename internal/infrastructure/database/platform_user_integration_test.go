@@ -84,55 +84,56 @@ func TestPlatformUserRepository(t *testing.T) {
 	require.Error(t, err)
 }
 
-// TestPlatformUserRepository_ConcurrentCreatesAcrossTenants races several
-// tenants creating the same email (in mixed case). The per-email advisory lock
-// serializes them, so exactly one insert wins and all others conflict.
 func TestPlatformUserRepository_ConcurrentCreatesAcrossTenants(t *testing.T) {
 	ctx, db := t.Context(), platformDB(t, 23)
 	r := NewUserRepository(db)
-	email := "race@test.org"
-	variants := []string{email, "Race@Test.Org", "RACE@TEST.ORG"}
-	const n = 8
-
-	start := make(chan struct{})
-	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
-		tenantID := seedBareTenant(t, ctx, db)
-		u := entity.NewUser(tenantID, variants[i%len(variants)], "hash", "Racer "+uuid.NewString(), entity.UserRoleAgent)
-		u.ID = uuid.NewString()
-		go func() {
-			<-start
-			errs <- r.Create(ctx, u)
-		}()
+	a, b := seedBareTenant(t, ctx, db), seedBareTenant(t, ctx, db)
+	for _, tc := range []struct {
+		email, first, second string
+		wantRows             int
+	}{
+		{"tenants@test.org", a, b, 2},
+		{"mixed@test.org", a, "", 1},
+		{"platform@test.org", "", "", 1},
+	} {
+		t.Run(tc.email, func(t *testing.T) {
+			start := make(chan struct{})
+			errs := make(chan error, 2)
+			for i, tenantID := range []string{tc.first, tc.second} {
+				role := entity.UserRoleAgent
+				if tenantID == "" {
+					role = entity.UserRoleSuperAdmin
+				}
+				email := tc.email
+				if i == 1 {
+					email = strings.ToUpper(email)
+				}
+				u := entity.NewUser(tenantID, email, "hash", "Racer", role)
+				u.ID = uuid.NewString()
+				go func() {
+					<-start
+					errs <- r.Create(ctx, u)
+				}()
+			}
+			close(start)
+			successes := 0
+			for range 2 {
+				if err := <-errs; err != nil {
+					var app *apperrors.AppError
+					require.ErrorAs(t, err, &app)
+					require.Equal(t, apperrors.ErrCodeConflict, app.Code)
+				} else {
+					successes++
+				}
+			}
+			require.Equal(t, tc.wantRows, successes)
+			var rows int
+			require.NoError(t, db.Pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE LOWER(email)=$1`, tc.email).Scan(&rows))
+			require.Equal(t, tc.wantRows, rows)
+		})
 	}
-	close(start)
-
-	successes, conflicts := 0, 0
-	for i := 0; i < n; i++ {
-		err := <-errs
-		if err == nil {
-			successes++
-			continue
-		}
-		var app *apperrors.AppError
-		require.ErrorAs(t, err, &app)
-		require.Equal(t, apperrors.ErrCodeConflict, app.Code)
-		conflicts++
-	}
-	require.Equal(t, 1, successes)
-	require.Equal(t, n-1, conflicts)
-
-	var rows int
-	require.NoError(t, db.Pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE LOWER(email)=$1`, email).Scan(&rows))
-	require.Equal(t, 1, rows)
-	var storedEmail string
-	require.NoError(t, db.Pool.QueryRow(ctx, `SELECT email FROM users WHERE LOWER(email)=$1`, email).Scan(&storedEmail))
-	require.Contains(t, variants, storedEmail, "persisted email must keep the caller's value")
 }
 
-// TestPlatformUserRepository_EmailUniqueness covers the global case-insensitive
-// email contract in both directions: persisted emails keep the caller's value,
-// while collision checks ignore case and whitespace on the comparison key.
 func TestPlatformUserRepository_EmailUniqueness(t *testing.T) {
 	ctx, db := t.Context(), platformDB(t, 23)
 	r := NewUserRepository(db)
@@ -152,17 +153,11 @@ func TestPlatformUserRepository_EmailUniqueness(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Member@Test.Org", got.Email)
 
-	lowerUser := entity.NewUser(a, "lower@test.org", "hash", "Lower", entity.UserRoleAgent)
-	lowerUser.ID = uuid.NewString()
-	require.NoError(t, r.Create(ctx, lowerUser))
-
 	for _, tc := range []struct{ tenantID, email string }{
 		{b, " root@test.org "},
 		{b, "ROOT@TEST.ORG"},
 		{"", "member@test.org"},
-		{c, "  MEMBER@test.ORG"},
-		{b, "LOWER@TEST.ORG"},
-		{c, "Lower@Test.Org"},
+		{"", "ROOT@test.org"},
 	} {
 		dup := entity.NewUser(tc.tenantID, tc.email, "hash", "Dup", entity.UserRoleAgent)
 		dup.ID = uuid.NewString()
@@ -178,6 +173,16 @@ func TestPlatformUserRepository_EmailUniqueness(t *testing.T) {
 			`SELECT count(*) FROM users WHERE LOWER(email)=$1`,
 			strings.ToLower(strings.TrimSpace(tc.email))).Scan(&n))
 		require.Equal(t, 1, n, tc.email)
+	}
+	for _, tc := range []struct{ tenantID, email string }{
+		{b, tenantUser.Email}, {c, "MEMBER@test.ORG"},
+	} {
+		member := entity.NewUser(tc.tenantID, tc.email, "hash", "Member", entity.UserRoleAgent)
+		member.ID = uuid.NewString()
+		require.NoError(t, r.Create(ctx, member))
+		got, err := r.FindByID(ctx, member.ID)
+		require.NoError(t, err)
+		require.Equal(t, tc.email, got.Email)
 	}
 }
 
@@ -213,8 +218,8 @@ func TestPlatformUserRepository_CreateWaitsForEmailLock(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "Create must wait on the per-email advisory lock")
 
 	other := uuid.NewString()
-	_, err = db.Pool.Exec(ctx, `INSERT INTO users(id,tenant_id,email,password_hash,name,role)
-		VALUES ($1,$2,$3,'hash','Winner','agent')`, other, tenantID, strings.ToUpper(email))
+	_, err = tx.Exec(ctx, `INSERT INTO users(id,tenant_id,email,password_hash,name,role)
+		VALUES ($1,NULL,$2,'hash','Winner','super_admin')`, other, strings.ToUpper(email))
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 
@@ -230,7 +235,7 @@ func TestPlatformUserRepository_CreateWaitsForEmailLock(t *testing.T) {
 	require.Error(t, err)
 }
 
-// TestPlatformUserRepository_FieldSpecificUpdates verifies the four write
+// TestPlatformUserRepository_FieldSpecificUpdates verifies the write
 // methods only touch their own columns, keep the tenant predicate, and that a
 // stale snapshot write cannot restore credentials, email or status.
 func TestPlatformUserRepository_FieldSpecificUpdates(t *testing.T) {
@@ -286,11 +291,13 @@ func TestPlatformUserRepository_FieldSpecificUpdates(t *testing.T) {
 	require.Equal(t, entity.UserStatusInactive, pgot.Status)
 	require.Equal(t, "Root Renamed", pgot.Name)
 
+	active := entity.UserStatusActive
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
 		{"profile wrong tenant", r.UpdateProfile(ctx, u.ID, b, &name, nil, nil)},
+		{"combined wrong tenant", r.UpdateProfileWithStatus(ctx, u.ID, b, &name, nil, nil, &active)},
 		{"password wrong tenant", r.UpdatePassword(ctx, u.ID, b, "hijack")},
 		{"status wrong tenant", r.UpdateStatus(ctx, u.ID, b, entity.UserStatusActive)},
 		{"platform password wrong tenant", r.UpdatePassword(ctx, p.ID, a, "hijack")},
@@ -332,4 +339,26 @@ func TestPlatformUserRepository_FieldSpecificUpdates(t *testing.T) {
 	require.Equal(t, entity.UserStatusInactive, got.Status)
 	require.Equal(t, "writes@test.org", got.Email)
 	require.NotNil(t, got.LastLoginAt)
+
+	tooLong := strings.Repeat("x", 256)
+	err = r.UpdateProfileWithStatus(ctx, u.ID, a, &tooLong, nil, nil, &active)
+	require.ErrorAs(t, err, &app)
+	require.Equal(t, apperrors.ErrCodeInternal, app.Code)
+	after, err := r.FindByID(ctx, u.ID)
+	require.NoError(t, err)
+	require.Equal(t, got.Status, after.Status)
+	require.Equal(t, got.Name, after.Name)
+	require.Equal(t, got.UpdatedAt, after.UpdatedAt)
+
+	require.NoError(t, r.UpdateProfileWithStatus(ctx, u.ID, a, &name, nil, nil, &active))
+	after, err = r.FindByID(ctx, u.ID)
+	require.NoError(t, err)
+	require.Equal(t, name, after.Name)
+	require.Equal(t, active, after.Status)
+	require.Equal(t, got.Role, after.Role)
+	require.Equal(t, got.AvatarURL, after.AvatarURL)
+	require.Equal(t, got.Email, after.Email)
+	require.Equal(t, got.PasswordHash, after.PasswordHash)
+	require.Equal(t, got.LastLoginAt, after.LastLoginAt)
+	require.Equal(t, got.CreatedAt, after.CreatedAt)
 }

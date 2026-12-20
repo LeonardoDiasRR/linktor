@@ -30,6 +30,9 @@ type UserRepository interface {
 	// UpdateProfile updates only the supplied profile fields (nil leaves unchanged)
 	UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error
 
+	// UpdateProfileWithStatus atomically updates the supplied profile fields and status.
+	UpdateProfileWithStatus(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string, status *entity.UserStatus) error
+
 	// UpdatePassword updates only the password hash
 	UpdatePassword(ctx context.Context, id, tenantID, passwordHash string) error
 

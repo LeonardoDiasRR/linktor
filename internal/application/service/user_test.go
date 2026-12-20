@@ -284,6 +284,7 @@ type trackedUserRepo struct {
 	profileErr, statusErr error
 	updates               int
 	profileUpdates        int
+	combinedUpdates       int
 	statusCalls           []entity.UserStatus
 }
 
@@ -294,10 +295,15 @@ func (r *trackedUserRepo) Update(ctx context.Context, user *entity.User) error {
 
 func (r *trackedUserRepo) UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error {
 	r.profileUpdates++
+	return r.MockUserRepository.UpdateProfile(ctx, id, tenantID, name, role, avatarURL)
+}
+
+func (r *trackedUserRepo) UpdateProfileWithStatus(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string, status *entity.UserStatus) error {
+	r.combinedUpdates++
 	if r.profileErr != nil {
 		return r.profileErr
 	}
-	return r.MockUserRepository.UpdateProfile(ctx, id, tenantID, name, role, avatarURL)
+	return r.MockUserRepository.UpdateProfileWithStatus(ctx, id, tenantID, name, role, avatarURL, status)
 }
 
 func (r *trackedUserRepo) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
@@ -357,8 +363,9 @@ func TestUserService_Update_StatusAndProfile(t *testing.T) {
 	user, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Name: &newName, Status: &newStatus})
 	require.NoError(t, err)
 
-	assert.Equal(t, []entity.UserStatus{entity.UserStatusInactive}, repo.statusCalls)
-	assert.Equal(t, 1, repo.profileUpdates)
+	assert.Equal(t, 1, repo.combinedUpdates)
+	assert.Empty(t, repo.statusCalls)
+	assert.Zero(t, repo.profileUpdates)
 	assert.Zero(t, repo.updates)
 	assert.Equal(t, "New Name", user.Name)
 	assert.Equal(t, entity.UserStatusInactive, user.Status)
@@ -366,7 +373,7 @@ func TestUserService_Update_StatusAndProfile(t *testing.T) {
 	assert.Equal(t, entity.UserStatusInactive, repo.Users["user-1"].Status)
 }
 
-func TestUserService_Update_RollsBackStatusOnProfileFailure(t *testing.T) {
+func TestUserService_Update_RejectedProfileLeavesStatusUnchanged(t *testing.T) {
 	svc, repo, _ := newTrackedUserService()
 	repo.Users["user-1"] = &entity.User{
 		ID:       "user-1",
@@ -382,12 +389,15 @@ func TestUserService_Update_RollsBackStatusOnProfileFailure(t *testing.T) {
 	_, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Name: &newName, Status: &newStatus})
 	require.Error(t, err)
 
-	assert.Equal(t, []entity.UserStatus{entity.UserStatusInactive, entity.UserStatusActive}, repo.statusCalls)
+	assert.Equal(t, 1, repo.combinedUpdates)
+	assert.Empty(t, repo.statusCalls)
+	assert.Zero(t, repo.profileUpdates)
+	assert.Zero(t, repo.updates)
 	assert.Equal(t, "Old Name", repo.Users["user-1"].Name)
 	assert.Equal(t, entity.UserStatusActive, repo.Users["user-1"].Status)
 }
 
-func TestUserService_Update_StatusFailureSkipsProfile(t *testing.T) {
+func TestUserService_Update_StatusOnlyFailure(t *testing.T) {
 	svc, repo, _ := newTrackedUserService()
 	repo.Users["user-1"] = &entity.User{
 		ID:       "user-1",
@@ -398,11 +408,12 @@ func TestUserService_Update_StatusFailureSkipsProfile(t *testing.T) {
 	}
 	repo.statusErr = errors.New(errors.ErrCodeInternal, "status write failed")
 
-	newName := "New Name"
 	newStatus := entity.UserStatusInactive
-	_, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Name: &newName, Status: &newStatus})
+	_, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Status: &newStatus})
 	require.Error(t, err)
 
+	assert.Equal(t, []entity.UserStatus{newStatus}, repo.statusCalls)
+	assert.Zero(t, repo.combinedUpdates)
 	assert.Zero(t, repo.profileUpdates)
 	assert.Equal(t, "Old Name", repo.Users["user-1"].Name)
 	assert.Equal(t, entity.UserStatusActive, repo.Users["user-1"].Status)
