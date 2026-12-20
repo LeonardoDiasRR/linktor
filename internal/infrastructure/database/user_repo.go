@@ -21,16 +21,36 @@ func NewUserRepository(db *PostgresDB) *UserRepository {
 	return &UserRepository{db: db}
 }
 
-// Create creates a new user
+// Create creates a new user. An empty TenantID means the platform identity
+// (NULL tenant). Creation CONFLICTs when the email already belongs to the
+// platform identity (any tenant row when creating the platform user; only the
+// NULL-tenant row when creating a tenant user). Cross-tenant duplicates among
+// distinct tenants are out of scope here (track D owns the global contract).
 func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 	query := `
 		INSERT INTO users (
 			id, tenant_id, email, password_hash, name, role, avatar_url,
 			status, last_login_at, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		) VALUES ($1, NULLIF($2, '')::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`
 
-	_, err := r.db.Pool.Exec(ctx, query,
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
+	}
+	defer tx.Rollback(ctx)
+
+	var taken bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM users WHERE email = $1 AND (tenant_id IS NULL OR $2 = '')
+	)`, user.Email, user.TenantID).Scan(&taken); err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
+	}
+	if taken {
+		return errors.New(errors.ErrCodeConflict, "Email already in use")
+	}
+
+	if _, err := tx.Exec(ctx, query,
 		user.ID,
 		user.TenantID,
 		user.Email,
@@ -42,19 +62,17 @@ func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 		user.LastLoginAt,
 		user.CreatedAt,
 		user.UpdatedAt,
-	)
-
-	if err != nil {
+	); err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
 	}
 
-	return nil
+	return tx.Commit(ctx)
 }
 
-// FindByID finds a user by ID
+// FindByID finds a user by ID. The NULL platform tenant comes back as "".
 func (r *UserRepository) FindByID(ctx context.Context, id string) (*entity.User, error) {
 	query := `
-		SELECT id, tenant_id, email, password_hash, name, role, avatar_url,
+		SELECT id, COALESCE(tenant_id::text, ''), email, password_hash, name, role, avatar_url,
 		       status, last_login_at, created_at, updated_at
 		FROM users
 		WHERE id = $1
@@ -71,13 +89,16 @@ func (r *UserRepository) FindByID(ctx context.Context, id string) (*entity.User,
 	return user, nil
 }
 
-// FindByEmail finds a user by email (across all tenants)
+// FindByEmail finds a user by email (across all tenants). Legacy duplicates
+// resolve deterministically to the platform identity (NULL tenant first).
 func (r *UserRepository) FindByEmail(ctx context.Context, email string) (*entity.User, error) {
 	query := `
-		SELECT id, tenant_id, email, password_hash, name, role, avatar_url,
+		SELECT id, COALESCE(tenant_id::text, ''), email, password_hash, name, role, avatar_url,
 		       status, last_login_at, created_at, updated_at
 		FROM users
 		WHERE email = $1
+		ORDER BY users.tenant_id NULLS FIRST, users.created_at ASC
+		LIMIT 1
 	`
 
 	user, err := r.scanUser(r.db.Pool.QueryRow(ctx, query, email))
@@ -164,7 +185,7 @@ func (r *UserRepository) Update(ctx context.Context, user *entity.User) error {
 			status = $6,
 			last_login_at = $7,
 			updated_at = $8
-		WHERE id = $9 AND tenant_id = $10
+		WHERE id = $9 AND tenant_id IS NOT DISTINCT FROM NULLIF($10, '')::uuid
 	`
 
 	// tenant_id in the WHERE is defense-in-depth (INV-001): even if a caller
@@ -197,7 +218,7 @@ func (r *UserRepository) Update(ctx context.Context, user *entity.User) error {
 // Delete deletes a user, scoped to the tenant (INV-001 defense-in-depth): a
 // missing tenant match deletes nothing and reports not-found.
 func (r *UserRepository) Delete(ctx context.Context, id, tenantID string) error {
-	result, err := r.db.Pool.Exec(ctx, "DELETE FROM users WHERE id = $1 AND tenant_id = $2", id, tenantID)
+	result, err := r.db.Pool.Exec(ctx, "DELETE FROM users WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid", id, tenantID)
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to delete user")
 	}
