@@ -233,7 +233,13 @@ func TestV6Notes(t *testing.T) {
 	})
 
 	t.Run("log_matriz", func(t *testing.T) {
-		const validMessageID = "3f2504e0-4f89-11d3-9a0c-0305e82c3828"
+		// Três UUIDs canônicos minúsculos distintos: o controle precisa provar que
+		// conversation_id/attachment_id não saem mesmo quando o valor seria aceito.
+		const (
+			validMessageID    = "3f2504e0-4f89-11d3-9a0c-0305e82c3828"
+			validConversation = "3f2504e0-4f89-11d3-9a0c-0305e82c3829"
+			validAttachmentID = "3f2504e0-4f89-11d3-9a0c-0305e82c3830"
+		)
 		if os.Getenv("V6_INPUT_MEDIA_LOG_CHILD") != "1" {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestV6Notes$/^log_matriz$")
 			cmd.Env = append(os.Environ(), "V6_INPUT_MEDIA_LOG_CHILD=1")
@@ -251,7 +257,7 @@ func TestV6Notes(t *testing.T) {
 			}
 			for _, forbidden := range []string{
 				"conversation_id", "attachment_id",
-				"v6im_conv_raw", "v6im_att_raw",
+				validConversation, validAttachmentID,
 				"v6im_msg_sig", "v6im_msg_token",
 				"v6im_conv_sig", "v6im_conv_token",
 				"v6im_att_sig", "v6im_att_token",
@@ -281,10 +287,10 @@ func TestV6Notes(t *testing.T) {
 		base := func() (*service.CompletionRequest, service.MediaAttachment) {
 			req := &service.CompletionRequest{
 				MessageID:      validMessageID,
-				ConversationID: "v6im_conv_raw",
+				ConversationID: validConversation,
 			}
 			att := service.MediaAttachment{
-				ID:        "v6im_att_raw",
+				ID:        validAttachmentID,
 				Type:      "image",
 				MimeType:  "image/png; x_v6im_evil=1",
 				Filename:  "foto.png",
@@ -295,7 +301,7 @@ func TestV6Notes(t *testing.T) {
 			return req, att
 		}
 
-		// Controle: só message_id canônico entra.
+		// Controle: os três IDs são UUID canônico e só message_id pode entrar.
 		req, att := base()
 		logAttachmentDegraded(req, att, "too_large")
 
