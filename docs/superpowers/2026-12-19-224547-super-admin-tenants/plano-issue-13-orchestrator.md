@@ -4,7 +4,7 @@
 
 **Goal:** Conduzir as 6 specs da issue #13 pelo ciclo completo (spec → plano → código → PR → merge), respeitando as ondas de dependência das specs (01 → 02/03/04 → 05 → 06), com veredito de revisão em cada gate e um PR por track.
 
-**Architecture:** Um gate inicial (Tarefa 1: revisão deste plano + PR de docs com este plano e as 6 specs) publica tudo na `main`. Depois, seis tracks em worktrees isoladas seguem o mesmo pipeline: `dev-senior` escreve o plano de implementação da track (skill `writing-plans`) → `revisor-senior` revisa o plano (gate `APROVADO`, conferindo a rastreabilidade critério→tarefa/verificação) → o agente principal conduz a `subagent-driven-development` (um `dev-junior` por tarefa, revisão de cada tarefa pelo `revisor-pleno`) → revisão final de código pelo `revisor-pleno` sobre o head pós-rebase → PR com `gh` (base `main`) → revisão do PR pelo `revisor-senior` (gate de merge) → merge → `code-review-graph update`. A track A (spec 01) é o gate das demais: B, C e D executam em paralelo após o merge de A; E executa após D; F (UI) executa em paralelo com as backends (arquivos disjuntos em `web/admin`, e2e com API mockada conforme a spec 06) e só faz merge após B e E. Se a `main` avançar antes do PR (outra track mergeou primeiro), a track faz rebase → reroda os testes → nova revisão final do `revisor-pleno` → só então abre ou atualiza o PR.
+**Architecture:** Um gate inicial (Tarefa 1: revisão deste plano + PR de docs com este plano e as 6 specs) publica tudo na `main`. Depois, seis tracks em worktrees isoladas seguem o mesmo pipeline: `dev-senior` escreve o plano de implementação da track (skill `writing-plans`) → `revisor-senior` revisa o plano (gate `APROVADO`, conferindo a rastreabilidade critério→tarefa/verificação) → o agente principal conduz a `subagent-driven-development` (um `dev-junior` por tarefa, revisão de cada tarefa pelo `revisor-pleno`) → revisão final de código pelo `revisor-pleno` sobre o head pós-rebase → PR com `gh` (base `main`) → revisão do PR pelo `revisor-senior` (gate de merge) → merge → `code-review-graph update`. A track A (spec 01) é o gate das demais: B, C e D executam em paralelo após o merge de A; E executa após D; o plano F (UI) é rascunhado em paralelo com os demais planos, mas a execução de F só começa após o merge de A, em paralelo com as backends (arquivos disjuntos em `web/admin`, e2e com API mockada conforme a spec 06), e só faz merge após B e E. Se a `main` avançar antes do PR (outra track mergeou primeiro), a track faz rebase → reroda os testes → nova revisão final do `revisor-pleno` → só então abre ou atualiza o PR. Antes de despachar a execução de cada track, o branch é rebasado na `main` corrente (com os pré-requisitos já mergeados: A para B/C/D/F; A e D para E) e o plano é validado contra o código real desses pré-requisitos, repetindo o gate `APROVADO` se o plano mudar.
 
 **Tech Stack:** Go 1.26 + Gin + pgx/goose (backend), Next.js + TypeScript + Playwright (web/admin), `gh` CLI, `code-review-graph`, subagentes `dev-senior`/`dev-junior`/`dev-pleno`/`revisor-pleno`/`revisor-senior`.
 
@@ -15,12 +15,12 @@
 - O plano de cada track precisa de `APROVADO` do `revisor-senior` (fallback `revisor-pleno`, skill `reviewing-plans`) antes de qualquer tarefa de implementação ser despachada; o gate do plano confere a rastreabilidade de cada critério de aceite da spec para tarefa(s) e verificação(ões) correspondentes. Critério sem tarefa/verificação → `REJEITADO`.
 - Numeração de migrations fixada pelas specs, sem colisão entre tracks: track A usa `00023_super_admin_platform_user.sql`; track E usa `00024_users_one_owner_per_tenant.sql`. Nenhuma outra track cria migration.
 - Toda evidência exigida na saída da execução é específica por track (listada em cada tarefa de execução) e deriva dos critérios de aceite da spec correspondente.
-- Gate de merge: o agente principal despacha `revisor-senior` (fallback `revisor-pleno`, skill `code-review`) com o número do PR e seu `headRefOid` confirmado via `gh pr view`. Registrar o SHA efetivamente revisado e o veredito. Somente com `APROVED` nesse SHA e `headRefOid` ainda idêntico, executar `gh pr merge $numeroPR --repo LeonardoDiasRR/linktor --match-head-commit $shaAprovado`. Se o head mudar, invalidar a aprovação e repetir os gates do novo head antes de tentar o merge.
+- Gate de merge: o agente principal despacha `revisor-senior` (fallback `revisor-pleno`, skill `code-review`) com o número do PR e seu `headRefOid` confirmado via `gh pr view`. Registrar o SHA efetivamente revisado, o `headRefOid` do PR e a base `origin/main` conferida no momento da revisão. Somente com `APPROVED` nesse SHA: após a aprovação do PR, executar novo check de base e head (passo 5 do protocolo por worktree) — `--match-head-commit` confere somente o head, não a base. Se a `main` avançou (base mudou) ou o head mudou, invalidar a aprovação e repetir rebase, testes e as duas revisões (revisão final de código e revisão do PR) antes de tentar o merge. Com base e head ainda idênticos ao par aprovado, executar `gh pr merge $numeroPR --repo LeonardoDiasRR/linktor --match-head-commit $shaAprovado`.
 - Toda publicação de track, inclusive correções de PR, exige base `origin/main` atualizada, rebase se necessário, testes verdes e revisão final de código aprovada **antes** do push. Reenviar o PR ao mesmo revisor somente após conferir o SHA remoto. Push não fast-forward só com `--force-with-lease` registrado para o branch da própria track.
-- Ciclo de rejeição (passos 2–4 do `AGENTS.md`): primeiro corretor é `dev-pleno` (plano ou código); segunda rejeição consecutiva → `dev-senior`; terceira rejeição consecutiva → `dev-senior` reescreve o plano dividindo em subtarefas menores de responsabilidade única, e o ciclo recomeça pela revisão do plano. `dev-junior` nunca corrige artefato rejeitado — só escreve código novo e, como fallback, plano quando `dev-senior` estiver indisponível.
+- Ciclo de rejeição (passos 2–4 do `AGENTS.md`): primeiro corretor é `dev-pleno` (plano ou código); segunda rejeição consecutiva → `dev-senior` (fallback `dev-pleno`, passo 3 do `AGENTS.md`); terceira rejeição consecutiva → `dev-senior` (fallback `dev-pleno`) reescreve o plano dividindo em subtarefas menores de responsabilidade única, e o ciclo recomeça pela revisão do plano. `dev-junior` nunca corrige artefato rejeitado nem escreve planos — só escreve código novo nas execuções das tracks (Tasks 14, 17, 20, 23, 26, 29); o fallback de escrita de plano (passos 1 e 4) é `dev-pleno`, e o de escrita de código é `dev-pleno` quando `dev-junior` estiver indisponível.
 - Após cada merge na `main`: rodar `code-review-graph update` na raiz do repositório; se o graph reportar branch diferente, rodar `code-review-graph build`.
 - TDD (critério das specs): testes novos falham antes da implementação (vermelho) e passam depois (verde), com evidência registrada por track.
-- Ordem de merge e resolução de conflitos: A → {B, C, D} → E → F. As tracks compartilham `cmd/server/main.go` e `pkg/testutil/mock_repos.go` (sobreposições declaradas no mapa abaixo); conflitos são resolvidos no rebase de cada track sobre a `main` corrente, um PR por vez, com rerodagem dos testes e nova revisão final após cada rebase.
+- Dependências de merge e resolução de conflitos (DAG): A primeiro (fundação); B, C e D dependem apenas de A (mergeiam em qualquer ordem após A); E depende de A e D; F tem a execução após A e o merge após B e E. As tracks compartilham `cmd/server/main.go` e `pkg/testutil/mock_repos.go` (sobreposições declaradas no mapa abaixo), além dos artefatos Swagger gerados (`docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml`) sobrepostos entre B e E; conflitos são resolvidos no rebase de cada track sobre a `main` corrente, um PR por vez, com rerodagem dos testes e nova revisão final após cada rebase (os artefatos Swagger são regenerados após o rebase).
 - Idioma: specs e planos em pt-BR; código e comentários Go no estilo do repositório (inglês).
 - Repositório de destino dos PRs: `LeonardoDiasRR/linktor` (origin/fork), base `main`.
 
@@ -43,10 +43,10 @@
 | B — spec 02 | `feat/issue-13-tenant-management-api` / `../linktor-13-tenant-api` | `internal/api/handlers/admin_tenant.go` (novo); `internal/application/service/tenant.go`; `internal/domain/repository/tenant.go`; `internal/infrastructure/database/tenant_repo.go`, `seed.go` (PlanFree); `cmd/server/main.go` (rotas `/admin/tenants`); `pkg/testutil/mock_repos.go`; artefatos swagger gerados; testes |
 | C — spec 03 | `feat/issue-13-tenant-inactive-enforcement` / `../linktor-13-inactive` | `internal/application/service/auth.go`, `message.go`; `internal/api/middleware/` (middleware de tenant ativo, novo); `internal/api/handlers/webhook.go`; `internal/outbound/worker.go`; `cmd/server/main.go` (wiring); mocks; testes |
 | D — spec 04 | `feat/issue-13-tenant-role-guards` / `../linktor-13-role-guards` | `internal/api/handlers/user.go`; `internal/application/service/user.go`; `internal/infrastructure/database/user_repo.go` (`FindByEmail` case-insensitive); mocks; testes |
-| E — spec 05 | `feat/issue-13-owner-provisioning` / `../linktor-13-owner` | `internal/api/handlers/` (handler de owner de plataforma, novo); `internal/application/service/user.go`; `internal/domain/repository/user.go`; `internal/infrastructure/database/user_repo.go`, `migrations/00024_users_one_owner_per_tenant.sql`; `cmd/server/main.go` (rotas owner); mocks; testes |
-| F — spec 06 | `feat/issue-13-admin-ui-tenants` / `../linktor-13-admin-ui` | `web/admin/src/**` (páginas `/tenants`, `nav-config.ts`, `sidebar.tsx`, `rbac.ts`, `api.ts`, `types/index.ts`, `i18n/locales/{pt-BR,en,es}.json`); `web/admin/e2e/tenants*.spec.ts` (novos) |
+| E — spec 05 | `feat/issue-13-owner-provisioning` / `../linktor-13-owner` | `internal/api/handlers/` (handler de owner de plataforma, novo); `internal/application/service/user.go`; `internal/domain/repository/user.go`; `internal/infrastructure/database/user_repo.go`, `migrations/00024_users_one_owner_per_tenant.sql`; `cmd/server/main.go` (rotas owner); `pkg/testutil/mock_repos.go`; artefatos swagger gerados; testes |
+| F — spec 06 | `feat/issue-13-admin-ui-tenants` / `../linktor-13-admin-ui` | `web/admin/src/**` (páginas `/tenants`, `nav-config.ts`, `sidebar.tsx`, `rbac.ts`, `api.ts`, `types/index.ts`, `i18n/locales/{pt-BR,en,es}.json`); `web/admin/e2e/tenants*.spec.ts` (novos); `web/admin/e2e/helpers.ts`; `web/admin/e2e/observability.spec.ts` |
 
-Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/testutil/mock_repos.go` (A/B/C/D/E), `user_repo.go` (A/D/E), `seed.go` (A/B), `service/user.go` (D/E). Nenhuma track toca `web/admin` além de F. O orquestrador resolve a sobreposição no rebase, mantendo a ordem de merge A → {B, C, D} → E → F; se o plano de uma track precisar tocar arquivo fora do mapa, o plano deve declará-lo e o orquestrador resolve antes de despachar a execução.
+Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/testutil/mock_repos.go` (A/B/C/D/E), `user_repo.go` (A/D/E), `seed.go` (A/B), `service/user.go` (D/E) e os artefatos Swagger gerados `docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml` (B/E, regenerados após o rebase). Nenhuma track toca `web/admin` além de F. O orquestrador resolve a sobreposição no rebase; dependências explícitas de merge: A → B, C, D; E após A e D; F após B e E (execução de F após A). Se o plano de uma track precisar tocar arquivo fora do mapa, o plano deve declará-lo e o orquestrador resolve antes de despachar a execução.
 
 ---
 
@@ -69,7 +69,7 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 ## Phase 2: Planos de implementação das 6 tracks (dev-senior, paralelas)
 
-> **Execução:** não bloqueante — nível 2 do grafo. 6 tarefas, um despacho `dev-senior` cada, disparadas assim que a T1 for mergeada; cada track cria a própria worktree como primeiro passo. Atraso em uma track não atrasa as outras.
+> **Execução:** não bloqueante — nível 2 do grafo. 6 tarefas, um despacho `dev-senior` cada, disparadas assim que a T1 for mergeada, para o rascunho dos planos em paralelo; cada track cria a própria worktree como primeiro passo. Atraso em uma track não atrasa as outras. O rascunho do plano é feito contra as specs e contratos; antes de despachar a execução da track, o branch é rebasado na `main` corrente (com os pré-requisitos já mergeados: A para B/C/D/F; A e D para E) e o plano é validado contra o código real desses pré-requisitos (ver Tasks 17, 20, 23, 26, 29), repetindo o gate `APROVADO` se o plano mudar.
 
 ### Task 2: Track A — worktree + plano de implementação (dev-senior)
 
@@ -140,12 +140,12 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 **Verificação:** `git -C ../linktor-13-admin-ui branch --show-current` retorna `feat/issue-13-admin-ui-tenants`; o arquivo `plano-admin-ui-tenants.md` existe no worktree F e mapeia cada critério de aceite da spec 06 para tarefa(s) e verificação(ões).
 
 - [ ] Criar a worktree F (`../linktor-13-admin-ui`) com branch `feat/issue-13-admin-ui-tenants` a partir da `main` pós-T1.
-- [ ] Despachar `dev-senior` com: caminho da spec 06, worktree F, instrução de salvar o plano como `plano-admin-ui-tenants.md` na pasta da spec, escopo restrito a `web/admin/**` (arquivos disjuntos das backends; e2e Playwright com API mockada conforme a spec 06; i18n nos três locales), e rastreabilidade explícita critério→tarefa/verificação.
+- [ ] Despachar `dev-senior` com: caminho da spec 06, worktree F, instrução de salvar o plano como `plano-admin-ui-tenants.md` na pasta da spec, escopo restrito a `web/admin/**` (arquivos disjuntos das backends; e2e Playwright com API mockada conforme a spec 06; i18n nos três locales), e rastreabilidade explícita critério→tarefa/verificação. O plano deve prever: atualizar `web/admin/e2e/helpers.ts` (hoje não modela `super_admin` nem `tenant_id` vazio) e `web/admin/e2e/observability.spec.ts` (hoje espera acesso como admin padrão); executar a suíte Playwright completa; verificar os dois lados do gating de rota/menu (incluindo nenhuma chamada de API de plataforma quando negado); incluir o build check da spec 06 (`npm run build`, pois `web/admin/package.json` não possui script `lint` — o requisito de lint/build é atendido por build + `tsc --noEmit`, declarado no plano).
 - [ ] Agente principal commita o plano no branch F quando o subagente reportar.
 
 ## Phase 3: Revisão dos planos (revisor-senior, paralelas)
 
-> **Execução:** não bloqueante — nível 3 do grafo. 6 tarefas, um despacho `revisor-senior` cada, disparadas assim que o plano da respectiva track estiver commitado; a revisão de uma track não espera as outras.
+> **Execução:** não bloqueante — nível 3 do grafo. 6 tarefas, um despacho `revisor-senior` cada, disparadas assim que o plano da respectiva track estiver commitado; a revisão de uma track não espera as outras. A revisão do plano é do rascunho contra a spec; o plano é revalidado contra o código real dos pré-requisitos após o rebase pré-execução (Phase 2 e Tasks 17, 20, 23, 26, 29); se o plano mudar, o gate de revisão da track é repetido até novo `APROVADO` antes de despachar a execução.
 
 ### Task 8: Revisão do plano A — gate APROVADO
 
@@ -215,10 +215,11 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 2. **Publicação:** imediatamente antes de cada push, executar `git fetch origin` e comparar `git rev-parse origin/main` e `git rev-parse HEAD` com o par aprovado. Após o push, conferir com `git ls-remote origin` tanto `refs/heads/main` quanto a ref da track contra o mesmo par, imediatamente antes de abrir ou reenviar o PR. Se a base ou o head local mudar, voltar à revisão final da track afetada (rebase na nova base → testes → revisão). Se o head remoto divergir do publicado, parar e reconciliar a divergência antes de repetir os gates, sem sobrescrever trabalho alheio.
 3. **Atualização após rebase:** se o push não for fast-forward, só substituir o head anteriormente publicado pela própria track, usando `git push --force-with-lease="refs/heads/${branch}:$ultimoPublicado" origin $branch`, com o nome do branch da track e o último SHA remoto confirmado nessa track antes do rebase. Sem esse registro ou com lease recusada, parar e investigar. Repetir as conferências do passo 2.
 4. **PR:** conferir `gh pr view $numeroPR --repo LeonardoDiasRR/linktor --json baseRefName,baseRefOid,headRefName,headRefOid` na abertura e em cada reenvio. Exigir `main`, branch da track e o par de SHAs aprovado. Em caso de mudança durante a publicação, repetir os passos anteriores na track afetada e atualizar o PR existente, sem criar outro. Só então despachar a revisão do PR.
+5. **Re-checagem de base e head após a aprovação do PR (antes do merge):** imediatamente após o `APPROVED` do revisor e antes do merge, executar `git fetch origin`, conferir `gh pr view $numeroPR --repo LeonardoDiasRR/linktor --json baseRefName,baseRefOid,headRefName,headRefOid` e comparar com o par aprovado: `baseRefOid` = `origin/main` = base revisada e `headRefOid` = head aprovado. `--match-head-commit` confere somente o head, não a base. Se `origin/main` avançou (base mudou) ou o head mudou, invalidar a aprovação, rebasear na nova base, rerodar a suíte e repetir as duas revisões (revisão final de código e revisão do PR) nesse novo par; só então tentar o merge. Registrar o par reconferido.
 
 ## Phase 4: Execução da track A (fundação — gate das demais tracks)
 
-> **Execução:** não bloqueante — níveis 4–6 do grafo (T14 nível 4, T15 nível 5, T16 nível 6). A track A é o gate das waves 2 e 3: B, C, D e E só executam após o merge de A.
+> **Execução:** não bloqueante — níveis 4–6 do grafo (T14 nível 4, T15 nível 5, T16 nível 6). A track A é o gate das waves 2 e 3: B, C, D, E e F só executam após o merge de A.
 
 ### Task 14: Executar o plano A (agente principal conduz; dev-junior por tarefa)
 
@@ -226,7 +227,7 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree A: para cada tarefa do plano A despacha um `dev-junior` (implementação) e um `revisor-pleno` (revisão da tarefa, skill `requesting-code-review`); fallbacks do `AGENTS.md` (escrita de código: `dev-pleno` se `dev-junior` indisponível; revisão: `revisor-senior` se `revisor-pleno` indisponível). O ciclo de rejeição do repositório prevalece sobre o loop padrão da skill.
 
-**Verificação (gate de saída):** todas as tarefas do plano A aprovadas e commitadas; `go test ./internal/api/middleware/... ./internal/infrastructure/database/... ./internal/application/service/...` verde; evidência vermelho→verde dos testes novos; e evidência específica: (a) `super_admin` existe sem tenant (`tenant_id NULL`) e a migration `00023` aplica e reverte; (b) `/observability` exige `super_admin` e usuário de tenant recebe 403; (c) `super_admin` recebe 403 em rotas de tenant e `/me` funciona; (d) seed/bootstrap cria `super_admin` somente via `SEED_SUPER_ADMIN_EMAIL`/`SEED_SUPER_ADMIN_PASSWORD`.
+**Verificação (gate de saída):** todas as tarefas do plano A aprovadas e commitadas; `go vet ./...`, `go build ./...` e `go test ./internal/api/middleware/... ./internal/infrastructure/database/... ./internal/application/service/...` verdes; evidência vermelho→verde dos testes novos; e evidência específica: (a) `super_admin` existe sem tenant (`tenant_id NULL`) e a migration `00023` aplica e reverte em PostgreSQL real (up/down); (b) `/observability` exige `super_admin` e usuário de tenant recebe 403; (c) `super_admin` recebe 403 em rotas de tenant e `/me` funciona; (d) seed/bootstrap cria `super_admin` somente via `SEED_SUPER_ADMIN_EMAIL`/`SEED_SUPER_ADMIN_PASSWORD`; (e) logs, stats e cleanup em escopo de plataforma (`TenantID == ""`) funcionam de ponta a ponta, retornando dados de múltiplos tenants e removendo logs antigos de todos sem erro.
 
 ### Task 15: Revisão final de código A + abertura do PR A
 
@@ -248,20 +249,20 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Verificação:** PR A mergeado na `main` do fork após `APPROVED` do `revisor-senior` (ou do `revisor-pleno` no fallback); número, URL e SHA do merge registrados; `code-review-graph update` (ou `build` no fallback) executado na raiz após o merge.
 
-- [ ] Conferir o par da Task 15 no PR A (passo 4 do protocolo). `APPROVED` → aplicar o gate global de merge com `--match-head-commit` no head revisado; registrar número/URL e SHA do merge na `main`; atualizar a `main` local e rodar `code-review-graph update` na raiz; se o graph reportar branch diferente, rodar `code-review-graph build`.
+- [ ] Conferir o par da Task 15 no PR A (passos 4–5 do protocolo). `APPROVED` → re-checar base e head após a aprovação (se `origin/main` avançou ou o head mudou, voltar ao rebase + testes + as duas revisões) e então aplicar o gate global de merge com `--match-head-commit` no head revisado; registrar número/URL e SHA do merge na `main`; atualizar a `main` local e rodar `code-review-graph update` na raiz; se o graph reportar branch diferente, rodar `code-review-graph build`.
 - [ ] `REJECTED` → ciclo de rejeição no mesmo branch. A cada correção, repetir a Task 15 (rebase se necessário, suíte verde e revisão final aprovada no novo SHA), publicação da Task 15 (push e conferências, sem recriar o PR) e esta task com o mesmo revisor.
 
 ## Phase 5: Wave 2 — tracks B, C e D (execução paralela após o merge de A)
 
-> **Execução:** não bloqueante — níveis 7–9 do grafo (execuções T17/T20/T23 nível 7, revisões finais T18/T21/T24 nível 8, merges T19/T22/T25 nível 9). As três tracks executam em paralelo (arquivos com sobreposições conhecidas resolvidas no rebase, PRs mergeando um por vez sobre a `main` corrente).
+> **Execução:** não bloqueante — níveis 7–9 do grafo (execuções T17/T20/T23 nível 7, revisões finais T18/T21/T24 nível 8, merges T19/T22/T25 nível 9). As três tracks executam em paralelo (arquivos com sobreposições conhecidas resolvidas no rebase, PRs mergeando um por vez sobre a `main` corrente). Antes de despachar cada execução, o branch é rebasado na `main` corrente (com A mergeada) e o plano é validado contra o código real de A; se o plano mudar, repetir o gate `APROVADO` da track antes de executar.
 
 ### Task 17: Executar o plano B (agente principal conduz; dev-junior por tarefa)
 
 **Depends on:** [9, 16]
 
-**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree B (mesmo padrão da Task 14, com fallbacks do `AGENTS.md`).
+**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree B (mesmo padrão da Task 14, com fallbacks do `AGENTS.md`). Antes de despachar qualquer tarefa: rebasear o branch B na `main` corrente (com A mergeada, Task 16), validar o plano B contra o código real de A (papel `super_admin`, grupo `platform`, middleware de escopo) e, se o plano precisar mudar, atualizar o plano no branch e repetir o gate `APROVADO` da Task 9 antes de executar.
 
-**Verificação (gate de saída):** todas as tarefas do plano B aprovadas e commitadas; `go test ./internal/api/handlers/... ./internal/application/service/... ./internal/infrastructure/database/...` verde; evidência vermelho→verde; e evidência específica: (a) `super_admin` cria, lista (paginação, filtro de status, busca por nome/slug), consulta, edita e inativa/reativa tenants; (b) todo tenant criado pela API ou pelo seed nasce com `plan = 'free'`; (c) inativação grava `status = suspended` preservando dados; (d) usuário de tenant recebe 403 em `/admin/tenants`; (e) swagger atualizado.
+**Verificação (gate de saída):** todas as tarefas do plano B aprovadas e commitadas; `go vet ./...`, `go build ./...` e `go test ./internal/api/handlers/... ./internal/application/service/... ./internal/infrastructure/database/...` verdes; evidência vermelho→verde; e evidência específica: (a) `super_admin` cria, lista (paginação, filtro de status, busca por nome/slug), consulta, edita e inativa/reativa tenants; (b) todo tenant criado pela API ou pelo seed nasce com `plan = 'free'`; (c) inativação grava `status = suspended` preservando dados e reativação retorna explicitamente o tenant a `status = active`; (d) usuário de tenant recebe 403 em `/admin/tenants`; (e) swagger regenerado após o rebase (`docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml`, sobreposição B/E) e atualizado.
 
 ### Task 18: Revisão final de código B + abertura do PR B
 
@@ -282,15 +283,15 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Verificação:** PR B mergeado na `main` do fork após `APPROVED`; número/URL/SHA do merge registrados; `code-review-graph update` após o merge.
 
-- [ ] Conferir o par da Task 18 (passo 4); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 18→19 no mesmo branch até o merge.
+- [ ] Conferir o par da Task 18 (passos 4–5 do protocolo; re-checar base/head após o `APPROVED`); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 18→19 no mesmo branch até o merge.
 
 ### Task 20: Executar o plano C (agente principal conduz; dev-junior por tarefa)
 
 **Depends on:** [10, 16]
 
-**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree C (mesmo padrão da Task 14).
+**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree C (mesmo padrão da Task 14). Antes de despachar qualquer tarefa: rebasear o branch C na `main` corrente (com A mergeada, Task 16), validar o plano C contra o código real de A (grupos de rotas, `RequireTenantUser`) e contra a ordem real dos middlewares de `/webhooks` em `cmd/server/main.go` — o dedup Redis instalado em `cmd/server/main.go:1283–1286` pode responder 200 antes do guard rodar (`internal/api/middleware/webhook_dedup.go:84–95`); o plano deve garantir que o guard de tenant rodando antes do dedup (ou equivalente) devolva 403 a tenant suspenso — e, se o plano precisar mudar, repetir o gate `APROVADO` da Task 10 antes de executar.
 
-**Verificação (gate de saída):** todas as tarefas do plano C aprovadas e commitadas; `go test ./internal/application/service/... ./internal/outbound/... ./internal/api/handlers/... ./internal/api/middleware/...` verde; evidência vermelho→verde; e evidência específica: (a) tenant `suspended` bloqueia login e refresh; (b) webhooks do grupo retornam 403 sem processar (incl. o Teams compartilhado); (c) envios bloqueados na entrada (serviço) e no worker (mensagem `failed`, ack, sender não chamado); (d) reativação restaura tudo; (e) `super_admin` não é afetado.
+**Verificação (gate de saída):** todas as tarefas do plano C aprovadas e commitadas; `go vet ./...`, `go build ./...`, `make test` e `go test ./internal/application/service/... ./internal/outbound/... ./internal/api/handlers/... ./internal/api/middleware/...` verdes; evidência vermelho→verde; e evidência específica: (a) tenant `suspended` bloqueia login e refresh; (b) webhooks do grupo retornam 403 sem processar (incl. o Teams compartilhado) e entregas duplicadas para tenant suspenso também retornam 403, mesmo com o dedup Redis ativo (o middleware de tenant roda antes do dedup); (c) envios bloqueados na entrada (serviço) e no worker (mensagem `failed`, ack, sender não chamado); (d) reativação restaura login, refresh, envios e o processamento de webhooks (entregas antes bloqueadas voltam a ser processadas); (e) asserções de não-perda de dados: nenhum dado de tenant (mensagens, canais, usuários, logs) é apagado ou alterado durante o bloqueio nem após a reativação; (f) `super_admin` não é afetado.
 
 ### Task 21: Revisão final de código C + abertura do PR C
 
@@ -311,15 +312,15 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Verificação:** PR C mergeado na `main` do fork após `APPROVED`; número/URL/SHA registrados; `code-review-graph update` após o merge.
 
-- [ ] Conferir o par da Task 21 (passo 4); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 21→22.
+- [ ] Conferir o par da Task 21 (passos 4–5 do protocolo; re-checar base/head após o `APPROVED`); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 21→22.
 
 ### Task 23: Executar o plano D (agente principal conduz; dev-junior por tarefa)
 
 **Depends on:** [11, 16]
 
-**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree D (mesmo padrão da Task 14).
+**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree D (mesmo padrão da Task 14). Antes de despachar qualquer tarefa: rebasear o branch D na `main` corrente (com A mergeada, Task 16), validar o plano D contra o código real de A e, se o plano precisar mudar, repetir o gate `APROVADO` da Task 11 antes de executar.
 
-**Verificação (gate de saída):** todas as tarefas do plano D aprovadas e commitadas; `go test ./internal/api/handlers/... ./internal/application/service/...` verde; evidência vermelho→verde; e evidência específica: (a) `owner` cria `admin`, `supervisor` e `agent` do seu tenant; (b) `admin` não cria, edita, desativa nem altera o papel do `owner` (403); (c) ninguém cria ou promove `owner`/`super_admin` via `/users` (400); (d) e-mail já usado em qualquer tenant retorna 409 na criação.
+**Verificação (gate de saída):** todas as tarefas do plano D aprovadas e commitadas; `go vet ./...`, `go build ./...`, `make test` e `go test ./internal/api/handlers/... ./internal/application/service/...` verdes; evidência vermelho→verde; e evidência específica: (a) `owner` cria `admin`, `supervisor` e `agent` do seu tenant; (b) `admin` não cria, edita, desativa nem altera o papel do `owner` (403); (c) ninguém cria ou promove `owner`/`super_admin` via `/users` (400); (d) e-mail já usado em qualquer tenant retorna 409 na criação.
 
 ### Task 24: Revisão final de código D + abertura do PR D
 
@@ -340,19 +341,19 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Verificação:** PR D mergeado na `main` do fork após `APPROVED`; número/URL/SHA registrados; `code-review-graph update` após o merge.
 
-- [ ] Conferir o par da Task 24 (passo 4); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 24→25.
+- [ ] Conferir o par da Task 24 (passos 4–5 do protocolo; re-checar base/head após o `APPROVED`); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 24→25.
 
 ## Phase 6: Wave 3 — track E (owner de plataforma; após o merge de D)
 
-> **Execução:** não bloqueante — níveis 10–12 do grafo (T26 nível 10, T27 nível 11, T28 nível 12). A track E consome o helper de e-mail único e as guardas de owner da track D; por isso executa apenas após o merge de D (e, claro, de A).
+> **Execução:** não bloqueante — níveis 10–12 do grafo (T26 nível 10, T27 nível 11, T28 nível 12). A track E consome o helper de e-mail único e as guardas de owner da track D; por isso executa apenas após o merge de D (e, claro, de A). Antes de despachar a execução, o branch E é rebasado na `main` corrente (com A e D mergeadas) e o plano E é validado contra o código real de D e de A; se o plano mudar, repetir o gate `APROVADO` da Task 12 antes de executar.
 
 ### Task 26: Executar o plano E (agente principal conduz; dev-junior por tarefa)
 
 **Depends on:** [12, 25]
 
-**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree E (mesmo padrão da Task 14). Antes de executar, o branch E é rebasado na `main` corrente (incluindo A e D mergeadas) para consumir o helper de e-mail único da D.
+**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree E (mesmo padrão da Task 14). Antes de despachar qualquer tarefa: rebasear o branch E na `main` corrente (com A e D mergeadas, Tasks 16 e 25), validar o plano E contra o código real de D (helper de e-mail único e guardas de owner) e de A (papel `super_admin`, grupo `platform`) e, se o plano precisar mudar, atualizar o plano no branch e repetir o gate `APROVADO` da Task 12 antes de executar.
 
-**Verificação (gate de saída):** todas as tarefas do plano E aprovadas e commitadas; `go test ./internal/api/handlers/... ./internal/application/service/... ./internal/infrastructure/database/...` verde; evidência vermelho→verde; e evidência específica: (a) `super_admin` cria o `owner` de um tenant com senha inicial (mín. 8) e e-mail único global; (b) existe no máximo um owner por tenant (índice parcial da migration `00024`); (c) `super_admin` redefine senha e desativa/reativa o owner; (d) usuário de tenant recebe 403 nas rotas de owner; (e) admin do tenant não toca no owner via `/users` (403, herdado da D).
+**Verificação (gate de saída):** todas as tarefas do plano E aprovadas e commitadas; `go vet ./...`, `go build ./...`, `make test` e `go test ./internal/api/handlers/... ./internal/application/service/... ./internal/infrastructure/database/...` verdes; evidência vermelho→verde; e evidência específica: (a) `super_admin` cria o `owner` de um tenant com senha inicial (mín. 8) e e-mail único global; o owner provisionado recebe acesso total ao tenant (wildcard `*`/`manage` existente, login funciona); (b) existe no máximo um owner por tenant — a migration `00024` cria o índice parcial que rejeita um segundo owner no mesmo tenant em PostgreSQL real (conflito mapeado a 409); (c) `super_admin` redefine senha e desativa/reativa o owner; (d) usuário de tenant recebe 403 nas rotas de owner; (e) admin do tenant não toca no owner via `/users` (403, herdado da D); (f) swagger regenerado após o rebase (`docs/docs.go`, `docs/swagger.json`, `docs/swagger.yaml`, sobreposição B/E) e atualizado.
 
 ### Task 27: Revisão final de código E + abertura do PR E
 
@@ -373,19 +374,19 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Verificação:** PR E mergeado na `main` do fork após `APPROVED`; número/URL/SHA registrados; `code-review-graph update` após o merge.
 
-- [ ] Conferir o par da Task 27 (passo 4); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 27→28.
+- [ ] Conferir o par da Task 27 (passos 4–5 do protocolo; re-checar base/head após o `APPROVED`); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 27→28.
 
-## Phase 7: Track F (UI admin; execução em paralelo, merge após B e E)
+## Phase 7: Track F (UI admin; plano em paralelo, execução após A, merge após B e E)
 
-> **Execução:** níveis 4 e 13–14 do grafo. A Task 29 é nível 4: o plano F é despachado assim que a Task 13 aprovar, em paralelo com as Phases 4–6 (arquivos disjuntos em `web/admin`, e2e com API mockada conforme a spec 06). O merge da F (Task 31) só ocorre depois de B e E na `main`, para a UI não estrear chamando APIs inexistentes.
+> **Execução:** o plano F é rascunhado e revisado em paralelo com as fases 2–3 (Task 13 aprova o rascunho), mas a execução (Task 29) só começa após o merge de A (Task 16), em paralelo com as Phases 5–6 (arquivos disjuntos em `web/admin`, e2e com API mockada conforme a spec 06). Antes de despachar a Task 29, o branch F é rebasado na `main` corrente (com A mergeada) e o plano F é validado contra o código real de A; se o plano mudar, repetir o gate `APROVADO` da Task 13. O merge da F (Task 31) só ocorre depois de B e E na `main`, para a UI não estrear chamando APIs inexistentes.
 
 ### Task 29: Executar o plano F (agente principal conduz; dev-junior por tarefa)
 
-**Depends on:** [13]
+**Depends on:** [13, 16]
 
-**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree F (mesmo padrão da Task 14; ferramenta admin: Node 24/npm 11, `npx tsc --noEmit`, Playwright com `setupAuth` e locale fixado conforme o padrão do repositório).
+**Dispatch:** agente principal conduz a skill `subagent-driven-development` no worktree F (mesmo padrão da Task 14; ferramenta admin: Node 24/npm 11, `npx tsc --noEmit`, `npm run build`, Playwright com `setupAuth` e locale fixado conforme o padrão do repositório). Antes de despachar qualquer tarefa: rebasear o branch F na `main` corrente (com A mergeada, Task 16), validar o plano F contra o código real de A (`/me` de `super_admin`, gating) e, se o plano precisar mudar, repetir o gate `APROVADO` da Task 13 antes de executar.
 
-**Verificação (gate de saída):** todas as tarefas do plano F aprovadas e commitadas; `node node_modules/typescript/bin/tsc --noEmit` verde e e2e novos verdes; e evidência específica: (a) menu e rotas `/tenants` e `/observability` acessíveis somente por `super_admin`; usuários de tenant veem acesso negado/sem menu; (b) listar (paginação, filtro de status, busca nome/slug), criar, editar e inativar/reativar tenants; (c) criar e gerenciar o owner do tenant (criar, redefinir senha, desativar/reativar); (d) textos nos três locales (`pt-BR`, `en`, `es`).
+**Verificação (gate de saída):** todas as tarefas do plano F aprovadas e commitadas; `npx tsc --noEmit` e `npm run build` verdes (o `web/admin/package.json` não possui script `lint`; o requisito de lint/build da spec 06 é atendido por build + `tsc --noEmit`, declarado no plano); suíte Playwright completa verde no `web/admin` (`npx playwright test`), incluindo `observability.spec.ts` atualizado para `super_admin` e os e2e novos; `web/admin/e2e/helpers.ts` atualizado para modelar `super_admin` e `tenant_id` vazio (`UserRole` inclui `super_admin`); e evidência específica: (a) menu e rotas `/tenants` e `/observability` acessíveis somente por `super_admin`, verificados nos dois lados do gating: `super_admin` vê menu e acessa; usuários de tenant não veem menu e recebem acesso negado sem nenhuma chamada de API de plataforma (`/admin/tenants*`, `/observability*`); (b) listar (paginação, filtro de status, busca nome/slug), criar, editar e inativar/reativar tenants; (c) criar e gerenciar o owner do tenant (criar, redefinir senha, desativar/reativar); (d) textos nos três locales (`pt-BR`, `en`, `es`).
 
 ### Task 30: Revisão final de código F + abertura do PR F
 
@@ -393,9 +394,9 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Dispatch:** subagente `revisor-pleno` (fallback `revisor-senior`), skill `requesting-code-review`, no worktree F.
 
-**Verificação:** branch F rebasado na `main` com B e E mergeadas; `tsc --noEmit` e e2e verdes nesse head; `APPROVED` sobre o SHA do head registrado; PR aberto com base `main`, head `feat/issue-13-admin-ui-tenants` e `headRefOid` igual ao SHA aprovado; número e URL registrados.
+**Verificação:** branch F rebasado na `main` com B e E mergeadas; `npx tsc --noEmit`, `npm run build` e a suíte Playwright completa (`npx playwright test`) verdes nesse head; `APPROVED` sobre o SHA do head registrado; PR aberto com base `main`, head `feat/issue-13-admin-ui-tenants` e `headRefOid` igual ao SHA aprovado; número e URL registrados.
 
-- [ ] Confirmar que B (Task 19) e E (Task 28) estão mergeadas na `main`; aplicar o passo 1 do protocolo (rebase na `main` corrente, rerodar `tsc` e e2e, revisar o diff). `REJECTED` → ciclo de rejeição e repetição no novo SHA.
+- [ ] Confirmar que B (Task 19) e E (Task 28) estão mergeadas na `main`; aplicar o passo 1 do protocolo (rebase na `main` corrente, rerodar `tsc`, `npm run build` e a suíte Playwright completa, revisar o diff). `REJECTED` → ciclo de rejeição e repetição no novo SHA.
 - [ ] `APPROVED` → passo 2 do protocolo e `gh pr create --repo LeonardoDiasRR/linktor --base main --head feat/issue-13-admin-ui-tenants` (ex.: `feat(admin): telas de tenants e owner para super_admin (#13)`); corpo referencia a issue #13 e a spec 06.
 
 ### Task 31: Revisão do PR F (revisor-senior) + merge
@@ -406,21 +407,21 @@ Sobreposições conhecidas entre tracks: `cmd/server/main.go` (A/B/C/E), `pkg/te
 
 **Verificação:** PR F mergeado na `main` do fork após `APPROVED`; número/URL/SHA registrados; `code-review-graph update` após o merge.
 
-- [ ] Conferir o par da Task 30 (passo 4); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 30→31.
+- [ ] Conferir o par da Task 30 (passos 4–5 do protocolo; re-checar base/head após o `APPROVED`); `APPROVED` → gate de merge com `--match-head-commit`; atualizar `main` local; `code-review-graph update`. `REJECTED` → ciclo de rejeição; repetir Tasks 30→31.
 
 ## Phase 8: Fechamento
 
-> **Execução:** nível 15 do grafo. O agente principal fecha a issue assim que as seis tracks confirmarem os merges.
+> **Execução:** nível 15 do grafo. O agente principal fecha a issue somente depois que o head final integrado (`origin/main`) contém os seis merge commits das tracks e o merge do PR de docs, com os gates gerais rodados nesse commit.
 
 ### Task 32: Fechar a issue #13 (única tarefa que aguarda as seis tracks)
 
 **Depends on:** [16, 19, 22, 25, 28, 31]
 
-**Verificação:** gates gerais do repositório verdes na `main` final (`go vet ./...`, `go build ./...`, `make test`, e `npx tsc --noEmit` em `web/admin`); `gh issue view 13 --repo LeonardoDiasRR/linktor --json state,comments` mostra `"state": "CLOSED"` e comentário contendo os números e URLs reais dos seis PRs mergeados.
+**Verificação:** na `main` final (`git fetch origin`; `$final = git rev-parse origin/main`; os seis merge commits das tracks — Tasks 16, 19, 22, 25, 28 e 31 — e o merge do PR de docs da Task 1 são ancestrais de `$final`), gates gerais verdes rodados nesse commit `$final` (`go vet ./...`, `go build ./...`, `make test`, e em `web/admin` `npx tsc --noEmit` + `npm run build`); `gh issue view 13 --repo LeonardoDiasRR/linktor --json state,comments` mostra `"state": "CLOSED"` e comentário contendo os números e URLs reais dos sete PRs mergeados (docs + A–F).
 
-- [ ] Atualizar a `main` local para o commit do merge da F e rodar os gates gerais uma única vez nesta task (as suítes por track já foram verdes em cada revisão final).
-- [ ] Conferir os seis PRs: para cada track, `gh pr view $numero --repo LeonardoDiasRR/linktor --json number,url,state,baseRefName,mergedAt` exigindo `MERGED` na `main` com número/URL reais conferidos contra os registros das Tasks 16, 19, 22, 25, 28 e 31.
-- [ ] `gh issue close 13 --repo LeonardoDiasRR/linktor --comment "Entregue pelos PRs #<A>, #<B>, #<C>, #<D>, #<E> e #<F> (URLs reais). Specs, plano orquestrador e planos de implementação em docs/superpowers/2026-12-19-224547-super-admin-tenants/."`
+- [ ] Executar `git fetch origin`, fixar `$final = git rev-parse origin/main` e conferir com `git merge-base --is-ancestor $mergeSha $final` que os seis merge commits das tracks (Tasks 16, 19, 22, 25, 28, 31) e o merge do PR de docs (Task 1) estão contidos em `origin/main`; atualizar a `main` local para `$final` e rodar os gates gerais nesse commit (não no commit de merge da F, que pode ter mergeado antes de C).
+- [ ] Conferir os sete PRs (docs + A–F): o PR de docs da Task 1 e, para cada track, `gh pr view $numero --repo LeonardoDiasRR/linktor --json number,url,state,baseRefName,mergedAt` exigindo `MERGED` na `main` com número/URL reais conferidos contra os registros das Tasks 1, 16, 19, 22, 25, 28 e 31.
+- [ ] Montar o texto do comentário de fechamento com os números e URLs reais dos sete PRs registrados (docs + A–F), sem placeholders, incluindo o caminho `docs/superpowers/2026-12-19-224547-super-admin-tenants/`; só então executar `gh issue close 13 --repo LeonardoDiasRR/linktor --comment "$comentario"`.
 
 ---
 
@@ -432,22 +433,22 @@ Contar `REJEITADO`/`REJECTED` consecutivos por gate e artefato, inclusive entre 
 2. Segunda rejeição consecutiva → despachar `dev-senior` (fallback `dev-pleno`) para as mesmas correções.
 3. Terceira rejeição consecutiva → despachar `dev-senior` (fallback `dev-pleno`) para reescrever o plano afetado, dividindo a tarefa em subtarefas menores de responsabilidade única (passo 4 do `AGENTS.md`), e recomeçar o ciclo pela revisão do plano (Tasks 8–13 conforme a track). Para o orquestrador ou seu PR de docs (T1), realinhar **este plano** às 6 specs, repetir `reviewing-plans` até `APROVADO` e retomar a T1, sem despachar as Tasks 2–7.
 
-Correção de código rejeitado nunca usa `dev-junior`: o primeiro corretor é `dev-pleno` e o segundo é `dev-senior`; `dev-junior` só escreve código novo nas execuções (Tasks 14, 17, 20, 23, 26, 29) e, como fallback, plano quando `dev-senior` estiver indisponível.
+Correção de código rejeitado nunca usa `dev-junior`: o primeiro corretor é `dev-pleno` e o segundo é `dev-senior` (fallback `dev-pleno` no passo 3); `dev-junior` só escreve código novo nas execuções (Tasks 14, 17, 20, 23, 26, 29) — nunca escreve ou corrige planos (o fallback de escrita de plano, passos 1 e 4, é `dev-pleno`).
 
 ## Fallbacks de despacho (`AGENTS.md`)
 
 | Ausente | Substituto | Aplica-se em |
 |---|---|---|
 | `revisor-pleno` | `revisor-senior` | Revisão de cada tarefa de implementação (Tasks 14, 17, 20, 23, 26, 29) e revisões finais de código (Tasks 15, 18, 21, 24, 27, 30) |
-| `revisor-senior` | `revisor-pleno` | Revisões de plano (Tasks 8–13) e revisões de PR / gate de merge (Tasks 1, 16, 19, 22, 25, 28, 31) |
-| `dev-senior` | `dev-pleno` | Escrita de planos (Tasks 2–7) e correções/reescritas de plano no ciclo de rejeição |
-| `dev-junior` | `dev-pleno` | Escrita de código nas execuções das tracks |
+| `revisor-senior` | `revisor-pleno` | Revisão do plano orquestrador (Task 1), revisões de plano das tracks (Tasks 8–13) e revisões de PR / gate de merge (Tasks 1, 16, 19, 22, 25, 28, 31) |
+| `dev-senior` | `dev-pleno` | Escrita de planos (Tasks 2–7; passo 1 do `AGENTS.md`) e correções/reescritas nos passos 3 e 4 do ciclo de rejeição (segunda/terceira rejeição, plano ou código; `AGENTS.md`: `dev-senior` indisponível no passo 3 → `dev-pleno`) |
+| `dev-junior` | `dev-pleno` | Escrita de código nas execuções das tracks (Tasks 14, 17, 20, 23, 26, 29) |
 
 ## Critérios de conclusão do plano
 
 - Planos A–F aprovados (`APROVADO` do `revisor-senior`; ou do `revisor-pleno` quando indisponível) com rastreabilidade critério→tarefa/verificação conferida no gate.
 - Evidências específicas de execução registradas por track (listadas nas Tasks 14, 17, 20, 23, 26 e 29) e evidência vermelho→verde dos testes novos.
-- Seis PRs (docs + A–F) mergeados na `main` do fork com `APPROVED` do `revisor-senior` (fallback `revisor-pleno`) no head efetivamente submetido ao merge. Para cada track de código: base remota e head registrados, testes verdes e revisão final de código aprovada nesse par; o head remoto confere com o SHA aprovado.
-- Gates gerais verdes na `main` final na Task 32: `go vet ./...`, `go build ./...`, `make test` e `npx tsc --noEmit` (web/admin).
+- Sete PRs (docs + A–F) mergeados na `main` do fork com `APPROVED` do `revisor-senior` (fallback `revisor-pleno`) no head efetivamente submetido ao merge, e base/head reconferidos após a aprovação do PR (passo 5 do protocolo). Para cada track de código: base remota e head registrados, testes verdes e revisão final de código aprovada nesse par; o head remoto confere com o SHA aprovado.
+- Gates gerais verdes na `main` final na Task 32: `go vet ./...`, `go build ./...`, `make test` e, em `web/admin`, `npx tsc --noEmit` e `npm run build`, rodados no commit `origin/main` que contém os seis merge commits das tracks e o merge do PR de docs.
 - `code-review-graph` atualizado após cada merge (Tasks 1, 16, 19, 22, 25, 28, 31), com `code-review-graph build` quando o graph estiver em branch diferente.
-- Issue #13 fechada com comentário contendo os números e URLs reais dos seis PRs de código mergeados e o caminho da pasta de specs/planos.
+- Issue #13 fechada com comentário contendo os números e URLs reais dos sete PRs mergeados (docs + A–F) e o caminho da pasta de specs/planos.
