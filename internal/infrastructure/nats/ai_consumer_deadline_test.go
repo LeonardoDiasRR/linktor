@@ -113,7 +113,11 @@ func TestBotResponseSlotWaitCountsAgainstDeliveryDeadline(t *testing.T) {
 	batch, err := dlq.Fetch(1, jetstream.FetchMaxWait(7*time.Second))
 	require.NoError(t, err)
 	select {
-	case msg := <-batch.Messages():
+	case msg, ok := <-batch.Messages():
+		// Fetch devolve canal fechado (msg nil) quando esgota sem entrega.
+		if !ok {
+			t.Fatal("m2 não chegou ao DLQ")
+		}
 		var dead BotResponseRequest
 		require.NoError(t, json.Unmarshal(msg.Data(), &dead))
 		require.Equal(t, "m2", dead.MessageID)
@@ -145,7 +149,7 @@ func TestBotResponseSlotWaitCountsAgainstDeliveryDeadline(t *testing.T) {
 	require.Eventually(t, func() bool {
 		info, err := consumer.Info(ctx)
 		return err == nil && info.AckFloor.Consumer == 2 && info.NumAckPending == 0
-	}, 50*time.Millisecond, 2*time.Second)
+	}, 2*time.Second, 50*time.Millisecond)
 }
 
 // TestBotResponseSlotWaitCountsAgainstDeliveryDeadlinePublic prova via
