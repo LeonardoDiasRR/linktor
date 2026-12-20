@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -73,13 +75,13 @@ type AIConsumer struct {
 // its workers and wait for their in-flight deliveries (and success ACKs).
 type responseSubscription struct {
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	done   chan struct{}
 }
 
-// responseStopWait bounds how long Stop waits for response workers to finish.
-// After cancellation a successful delivery only has to issue its ACK; a
-// handler that ignores cancellation must not hang the server shutdown.
+// Stop shares one budget across all workers. Allow a reconnect (2s plus
+// jitter) and a server round trip, leaving a second for handler teardown.
 const responseStopWait = 5 * time.Second
+const responseAckWait = responseStopWait - time.Second
 
 // NewAIConsumer creates a new AI consumer
 func NewAIConsumer(client *Client) *AIConsumer {
@@ -415,7 +417,12 @@ func (m responseMsg) NakWithDelay(delay time.Duration) error {
 // for redelivery.
 func (c *AIConsumer) completeResponse(ctx context.Context, cfg ConsumerConfig, msg jetstream.Msg, err error) {
 	if err == nil {
-		msg.Ack()
+		// Stop can race any success. A buffered publish isn't a broker ACK.
+		ackCtx, cancel := context.WithTimeout(context.Background(), responseAckWait)
+		defer cancel()
+		if ackErr := msg.DoubleAck(ackCtx); ackErr != nil {
+			log.Printf("NATS %s: success ACK not confirmed: %v", cfg.Name, ackErr)
+		}
 		return
 	}
 	if ctx.Err() != nil {
@@ -511,17 +518,20 @@ func (c *AIConsumer) subscribeResponses(ctx context.Context, cfg ConsumerConfig,
 	}
 
 	subCtx, cancel := context.WithCancel(ctx)
-	sub := &responseSubscription{cancel: cancel}
+	sub := &responseSubscription{cancel: cancel, done: make(chan struct{})}
 
 	slots := &botResponseSlots{}
 	workers := max(1, cfg.MaxAckPending)
 	gate := make(chan struct{}, 1)
 
-	sub.wg.Add(workers)
+	var remaining atomic.Int64
+	remaining.Store(int64(workers))
 	for i := 0; i < workers; i++ {
 		go func() {
-			defer sub.wg.Done()
 			c.responseWorker(subCtx, cfg, consumer, gate, slots, handler)
+			if remaining.Add(-1) == 0 {
+				close(sub.done)
+			}
 		}()
 	}
 
@@ -533,8 +543,7 @@ func (c *AIConsumer) subscribeResponses(ctx context.Context, cfg ConsumerConfig,
 }
 
 // Stop cancels the responder subscriptions and waits, bounded by
-// responseStopWait, for their workers to finish, so success ACKs issued during
-// shutdown reach the broker before the caller closes the NATS connection.
+// responseStopWait, for workers to finish confirming their success ACKs.
 // Analysis and escalation subscriptions are not awaited here; their handlers
 // remain governed by the context passed to subscribe.
 func (c *AIConsumer) Stop() {
@@ -542,21 +551,19 @@ func (c *AIConsumer) Stop() {
 	subs := append([]*responseSubscription(nil), c.responses...)
 	c.stopMu.Unlock()
 
+	timer := time.NewTimer(responseStopWait)
+	defer timer.Stop()
 	for _, sub := range subs {
 		sub.cancel()
 	}
 
-	done := make(chan struct{})
-	go func() {
-		for _, sub := range subs {
-			sub.wg.Wait()
+	for _, sub := range subs {
+		select {
+		case <-sub.done:
+		case <-timer.C:
+			log.Printf("NATS: response workers or ACK confirmations still pending after %s", responseStopWait)
+			return
 		}
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(responseStopWait):
 	}
 }
 

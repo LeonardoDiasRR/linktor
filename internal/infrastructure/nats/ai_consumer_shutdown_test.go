@@ -1,15 +1,132 @@
 package nats
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/msgfy/linktor/internal/infrastructure/config"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 )
+
+// Capture the responder's TCP connection without disconnecting the observer.
+type shutdownDialer struct {
+	net.Dialer
+	first net.Conn
+}
+
+func (d *shutdownDialer) Dial(network, address string) (net.Conn, error) {
+	conn, err := d.Dialer.Dial(network, address)
+	if d.first == nil {
+		d.first = conn
+	}
+	return conn, err
+}
+
+func TestBotResponseStopDuringReconnect(t *testing.T) {
+	for _, recoverConnection := range []bool{true, false} {
+		name := "timeout"
+		if recoverConnection {
+			name = "confirmed"
+		}
+		t.Run(name, func(t *testing.T) {
+			observer, _ := newTestNATSClient(t)
+			dialer := &shutdownDialer{}
+			resume := make(chan struct{})
+			reconnect := sync.OnceFunc(func() { close(resume) })
+			defer reconnect()
+			nc, err := nats.Connect(observer.Conn().ConnectedUrl(), nats.SetCustomDialer(dialer),
+				nats.CustomReconnectDelay(func(int) time.Duration {
+					<-resume
+					return 0
+				}))
+			require.NoError(t, err)
+			t.Cleanup(nc.Close)
+			js, err := jetstream.New(nc)
+			require.NoError(t, err)
+			ai := NewAIConsumer(&Client{conn: nc, js: js})
+			tenant := uniqueTestID("reconnect")
+			cfg := ConsumerConfig{
+				Stream: StreamAI, Name: uniqueTestConsumer("reconnect"),
+				FilterSubject: SubjectBotResponse(tenant), MaxDeliver: 3,
+				AckWait: 10 * time.Second, MaxAckPending: 1,
+			}
+			if recoverConnection {
+				cfg.AckWait = 2 * time.Second
+			}
+			ctx := t.Context()
+			started := make(chan struct{}, 1)
+			require.NoError(t, ai.subscribeResponses(ctx, cfg, func(delivery context.Context, _ jetstream.Msg, _ *BotResponseRequest) error {
+				started <- struct{}{}
+				<-delivery.Done()
+				return nil
+			}))
+			t.Cleanup(func() { cleanupTestConsumer(t, observer, cfg.Name, cfg.FilterSubject) })
+			t.Cleanup(ai.Stop)
+			publishTestMessage(t, ctx, observer, cfg.FilterSubject, BotResponseRequest{TenantID: tenant, ConversationID: "c1"})
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("delivery did not start")
+			}
+			require.NoError(t, dialer.first.Close())
+			require.Eventually(t, nc.IsReconnecting, time.Second, time.Millisecond)
+			before := nc.Stats().OutMsgs
+			var logs bytes.Buffer
+			original := log.Writer()
+			defer log.SetOutput(original)
+			log.SetOutput(&logs)
+			stopped := make(chan struct{})
+			start := time.Now()
+			go func() {
+				ai.Stop()
+				close(stopped)
+			}()
+			// Stop alone must cancel the handler and queue its success ACK.
+			require.Eventually(t, func() bool { return nc.Stats().OutMsgs > before }, time.Second, time.Millisecond)
+			select {
+			case <-stopped:
+				t.Fatal("Stop returned while ACK was still buffered")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if recoverConnection {
+				reconnect()
+			}
+			select {
+			case <-stopped:
+			case <-time.After(responseStopWait + time.Second):
+				t.Fatal("shutdown exceeded its budget")
+			}
+			elapsed := time.Since(start)
+			log.SetOutput(original)
+			nc.Close()
+			if !recoverConnection {
+				require.GreaterOrEqual(t, elapsed, 2*time.Second, "allow at least one reconnect interval")
+				require.Contains(t, logs.String(), cfg.Name)
+				require.Contains(t, logs.String(), "ACK not confirmed")
+				require.Contains(t, logs.String(), context.DeadlineExceeded.Error())
+				return
+			}
+			require.Less(t, elapsed, cfg.AckWait)
+			require.NotContains(t, logs.String(), "ACK")
+			consumer, err := observer.JetStream().Consumer(ctx, StreamAI, cfg.Name)
+			require.NoError(t, err)
+			info, err := consumer.Info(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), info.AckFloor.Consumer)
+			require.Zero(t, info.NumAckPending)
+			_, err = consumer.Next(jetstream.FetchMaxWait(cfg.AckWait + 250*time.Millisecond))
+			require.ErrorIs(t, err, nats.ErrTimeout)
+		})
+	}
+}
 
 // TestBotResponseStopWaitsForSuccessAckBeforeClose reproduces the server
 // shutdown order (cancel, Stop, close NATS): a delivery that succeeds during
