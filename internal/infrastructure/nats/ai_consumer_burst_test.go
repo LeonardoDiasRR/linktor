@@ -152,7 +152,7 @@ func TestAIConsumerBurst(t *testing.T) {
 						info.AckFloor.Consumer == uint64(burst) &&
 						info.NumAckPending == 0 &&
 						info.NumPending == 0
-				}, 10*time.Millisecond, time.Until(budgetDeadline))
+				}, time.Until(budgetDeadline), 10*time.Millisecond)
 
 				noNewInvocation()
 
@@ -250,7 +250,7 @@ func TestAIConsumerBurst(t *testing.T) {
 						info.AckFloor.Consumer == uint64(capacity) &&
 						info.NumAckPending == 0 &&
 						info.NumPending == uint64(burst-capacity)
-				}, 10*time.Millisecond, time.Until(budgetDeadline))
+				}, time.Until(budgetDeadline), 10*time.Millisecond)
 
 				noNewInvocation()
 
@@ -329,7 +329,7 @@ func TestBotResponseErrorDeadLetters(t *testing.T) {
 	require.Eventually(t, func() bool {
 		info, err := consumer.Info(ctx)
 		return err == nil && info != nil && info.AckFloor.Consumer == 1 && info.NumAckPending == 0
-	}, 50*time.Millisecond, 2*time.Second)
+	}, 2*time.Second, 50*time.Millisecond)
 
 	select {
 	case got := <-called:
@@ -542,7 +542,7 @@ func TestBotResponseErrorRetries(t *testing.T) {
 			info.NumAckPending == 0 &&
 			info.AckFloor.Consumer == 2 &&
 			info.Delivered.Consumer == 2
-	}, 50*time.Millisecond, 3*time.Second)
+	}, 3*time.Second, 50*time.Millisecond)
 
 	dlqInfo, err := dlq.Info(ctx)
 	require.NoError(t, err)
