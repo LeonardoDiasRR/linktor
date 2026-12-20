@@ -256,8 +256,8 @@ func (h *WebSocketHandler) HandleConnection(c *gin.Context) {
 	userID := middleware.GetUserID(c)
 	tenantID := middleware.GetTenantID(c)
 	email := middleware.GetUserEmail(c)
-	if userID == "" || tenantID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing identity"})
+	if userID == "" || tenantID == "" || middleware.GetUserRole(c) == middleware.APIKeyRole {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "user session required"})
 		return
 	}
 

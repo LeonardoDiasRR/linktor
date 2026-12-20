@@ -122,3 +122,23 @@ func TestWebSocketHandler_RequiresContextIdentity(t *testing.T) {
 
 	require.Equal(t, http.StatusUnauthorized, w.Code)
 }
+
+func TestWebSocketHandler_RejectsAPIKeyRole(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := NewWebSocketHandler(NewAgentHub())
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(middleware.UserIDKey, "apikey:key-1")
+		c.Set(middleware.TenantIDKey, "tenant-1")
+		c.Set(middleware.UserRoleKey, middleware.APIKeyRole)
+		c.Next()
+	})
+	r.GET("/ws", h.HandleConnection)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ws", nil))
+
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+}

@@ -165,7 +165,7 @@ func (db *PostgresDB) Seed(ctx context.Context) error {
 		logger.Info("Database already seeded, skipping...")
 		return nil
 	}
-	email := strings.TrimSpace(os.Getenv("SEED_SUPER_ADMIN_EMAIL"))
+	email := strings.ToLower(strings.TrimSpace(os.Getenv("SEED_SUPER_ADMIN_EMAIL")))
 	if os.Getenv("SEED_SUPER_ADMIN_PASSWORD") != "" && (email == "admin@demo.com" || email == "agent@demo.com") {
 		logger.Warn("Demo seed skipped: reserved platform email")
 		return nil
