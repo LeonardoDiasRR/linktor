@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -274,4 +275,163 @@ func TestUserService_UpdateForTenant_SameTenant(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "New Name", user.Name)
+}
+
+// trackedUserRepo injects profile/status failures and records which write
+// methods UserService.Update calls.
+type trackedUserRepo struct {
+	*testutil.MockUserRepository
+	profileErr, statusErr error
+	updates               int
+	profileUpdates        int
+	combinedUpdates       int
+	statusCalls           []entity.UserStatus
+}
+
+func (r *trackedUserRepo) Update(ctx context.Context, user *entity.User) error {
+	r.updates++
+	return r.MockUserRepository.Update(ctx, user)
+}
+
+func (r *trackedUserRepo) UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error {
+	r.profileUpdates++
+	return r.MockUserRepository.UpdateProfile(ctx, id, tenantID, name, role, avatarURL)
+}
+
+func (r *trackedUserRepo) UpdateProfileWithStatus(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string, status *entity.UserStatus) error {
+	r.combinedUpdates++
+	if r.profileErr != nil {
+		return r.profileErr
+	}
+	return r.MockUserRepository.UpdateProfileWithStatus(ctx, id, tenantID, name, role, avatarURL, status)
+}
+
+func (r *trackedUserRepo) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
+	r.statusCalls = append(r.statusCalls, status)
+	if r.statusErr != nil {
+		return r.statusErr
+	}
+	return r.MockUserRepository.UpdateStatus(ctx, id, tenantID, status)
+}
+
+func newTrackedUserService() (*UserService, *trackedUserRepo, *testutil.MockTenantRepository) {
+	base := testutil.NewMockUserRepository()
+	repo := &trackedUserRepo{MockUserRepository: base}
+	tenantRepo := testutil.NewMockTenantRepository()
+	return NewUserService(repo, tenantRepo), repo, tenantRepo
+}
+
+func TestUserService_Update_FieldSpecificWrites(t *testing.T) {
+	svc, repo, _ := newTrackedUserService()
+	repo.Users["user-1"] = &entity.User{
+		ID:           "user-1",
+		TenantID:     "tenant-1",
+		Email:        "alice@example.com",
+		PasswordHash: "stored-hash",
+		Name:         "Old Name",
+		Role:         entity.UserRoleAgent,
+		Status:       entity.UserStatusActive,
+	}
+
+	newName := "New Name"
+	user, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Name: &newName})
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, repo.profileUpdates)
+	assert.Empty(t, repo.statusCalls)
+	assert.Zero(t, repo.updates)
+	assert.Equal(t, "New Name", user.Name)
+	assert.Equal(t, "New Name", repo.Users["user-1"].Name)
+	assert.Equal(t, entity.UserRoleAgent, repo.Users["user-1"].Role)
+	assert.Equal(t, entity.UserStatusActive, repo.Users["user-1"].Status)
+	assert.Equal(t, "stored-hash", repo.Users["user-1"].PasswordHash)
+	assert.Equal(t, "alice@example.com", repo.Users["user-1"].Email)
+}
+
+func TestUserService_Update_StatusAndProfile(t *testing.T) {
+	svc, repo, _ := newTrackedUserService()
+	repo.Users["user-1"] = &entity.User{
+		ID:       "user-1",
+		TenantID: "tenant-1",
+		Name:     "Old Name",
+		Role:     entity.UserRoleAgent,
+		Status:   entity.UserStatusActive,
+	}
+
+	newName := "New Name"
+	newStatus := entity.UserStatusInactive
+	user, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Name: &newName, Status: &newStatus})
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, repo.combinedUpdates)
+	assert.Empty(t, repo.statusCalls)
+	assert.Zero(t, repo.profileUpdates)
+	assert.Zero(t, repo.updates)
+	assert.Equal(t, "New Name", user.Name)
+	assert.Equal(t, entity.UserStatusInactive, user.Status)
+	assert.Equal(t, "New Name", repo.Users["user-1"].Name)
+	assert.Equal(t, entity.UserStatusInactive, repo.Users["user-1"].Status)
+}
+
+func TestUserService_Update_RejectedProfileLeavesStatusUnchanged(t *testing.T) {
+	svc, repo, _ := newTrackedUserService()
+	repo.Users["user-1"] = &entity.User{
+		ID:       "user-1",
+		TenantID: "tenant-1",
+		Name:     "Old Name",
+		Role:     entity.UserRoleAgent,
+		Status:   entity.UserStatusActive,
+	}
+	repo.profileErr = errors.New(errors.ErrCodeInternal, "profile write failed")
+
+	newName := "New Name"
+	newStatus := entity.UserStatusInactive
+	_, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Name: &newName, Status: &newStatus})
+	require.Error(t, err)
+
+	assert.Equal(t, 1, repo.combinedUpdates)
+	assert.Empty(t, repo.statusCalls)
+	assert.Zero(t, repo.profileUpdates)
+	assert.Zero(t, repo.updates)
+	assert.Equal(t, "Old Name", repo.Users["user-1"].Name)
+	assert.Equal(t, entity.UserStatusActive, repo.Users["user-1"].Status)
+}
+
+func TestUserService_Update_StatusOnlyFailure(t *testing.T) {
+	svc, repo, _ := newTrackedUserService()
+	repo.Users["user-1"] = &entity.User{
+		ID:       "user-1",
+		TenantID: "tenant-1",
+		Name:     "Old Name",
+		Role:     entity.UserRoleAgent,
+		Status:   entity.UserStatusActive,
+	}
+	repo.statusErr = errors.New(errors.ErrCodeInternal, "status write failed")
+
+	newStatus := entity.UserStatusInactive
+	_, err := svc.Update(context.Background(), "user-1", &UpdateUserInput{Status: &newStatus})
+	require.Error(t, err)
+
+	assert.Equal(t, []entity.UserStatus{newStatus}, repo.statusCalls)
+	assert.Zero(t, repo.combinedUpdates)
+	assert.Zero(t, repo.profileUpdates)
+	assert.Equal(t, "Old Name", repo.Users["user-1"].Name)
+	assert.Equal(t, entity.UserStatusActive, repo.Users["user-1"].Status)
+}
+
+func TestUserService_Create_RepoConflictPropagates(t *testing.T) {
+	svc, userRepo, _ := setupUserService()
+	userRepo.ReturnError = errors.New(errors.ErrCodeConflict, "Email already in use")
+
+	_, err := svc.Create(context.Background(), &CreateUserInput{
+		TenantID: "tenant-1",
+		Email:    "taken@test.org",
+		Password: "password123",
+		Name:     "User",
+		Role:     entity.UserRoleAgent,
+	})
+
+	var app *errors.AppError
+	require.ErrorAs(t, err, &app)
+	assert.Equal(t, errors.ErrCodeConflict, app.Code)
 }

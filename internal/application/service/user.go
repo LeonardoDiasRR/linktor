@@ -77,6 +77,9 @@ func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*enti
 	user.ID = uuid.New().String()
 
 	if err := s.userRepo.Create(ctx, user); err != nil {
+		if errors.IsAppError(err) {
+			return nil, err
+		}
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to create user")
 	}
 
@@ -112,13 +115,28 @@ func (s *UserService) List(ctx context.Context, tenantID string, params *reposit
 	return s.userRepo.FindByTenant(ctx, tenantID, params)
 }
 
-// Update updates a user
+// Update writes the supplied fields atomically without restoring stale credentials.
 func (s *UserService) Update(ctx context.Context, id string, input *UpdateUserInput) (*entity.User, error) {
 	user, err := s.userRepo.FindByID(ctx, id)
 	if err != nil {
 		return nil, errors.New(errors.ErrCodeUserNotFound, "User not found")
 	}
+	hasProfile := input.Name != nil || input.Role != nil || input.AvatarURL != nil
+	switch {
+	case hasProfile && input.Status != nil:
+		err = s.userRepo.UpdateProfileWithStatus(ctx, user.ID, user.TenantID, input.Name, input.Role, input.AvatarURL, input.Status)
+	case hasProfile:
+		err = s.userRepo.UpdateProfile(ctx, user.ID, user.TenantID, input.Name, input.Role, input.AvatarURL)
+	case input.Status != nil:
+		err = s.userRepo.UpdateStatus(ctx, user.ID, user.TenantID, *input.Status)
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to update user")
+	}
 
+	if input.Status != nil {
+		user.Status = *input.Status
+	}
 	if input.Name != nil {
 		user.Name = *input.Name
 	}
@@ -128,15 +146,8 @@ func (s *UserService) Update(ctx context.Context, id string, input *UpdateUserIn
 	if input.AvatarURL != nil {
 		user.AvatarURL = input.AvatarURL
 	}
-	if input.Status != nil {
-		user.Status = *input.Status
-	}
 
 	user.UpdatedAt = time.Now()
-
-	if err := s.userRepo.Update(ctx, user); err != nil {
-		return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to update user")
-	}
 
 	return user, nil
 }

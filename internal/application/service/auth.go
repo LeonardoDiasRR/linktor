@@ -91,10 +91,10 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*Login
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to generate refresh token")
 	}
 
-	// Update last login
+	// Update last login (field-specific, best effort)
 	now := time.Now()
 	user.LastLoginAt = &now
-	if err := s.userRepo.Update(ctx, user); err != nil {
+	if err := s.userRepo.UpdateLastLogin(ctx, user.ID, now); err != nil {
 		// Log error but don't fail login
 	}
 
@@ -161,16 +161,13 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID, currentPasswor
 		return errors.New(errors.ErrCodeInvalidCredentials, "Current password is incorrect")
 	}
 
-	// Hash new password
+	// Hash new password and write only the credential column
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "Failed to hash password")
 	}
 
-	user.PasswordHash = string(hashedPassword)
-	user.UpdatedAt = time.Now()
-
-	if err := s.userRepo.Update(ctx, user); err != nil {
+	if err := s.userRepo.UpdatePassword(ctx, user.ID, user.TenantID, string(hashedPassword)); err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "Failed to update password")
 	}
 
