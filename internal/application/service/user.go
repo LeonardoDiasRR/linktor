@@ -77,6 +77,9 @@ func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*enti
 	user.ID = uuid.New().String()
 
 	if err := s.userRepo.Create(ctx, user); err != nil {
+		if errors.IsAppError(err) {
+			return nil, err
+		}
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to create user")
 	}
 
