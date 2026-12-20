@@ -156,6 +156,13 @@ func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
 		data := att.Data
 		declaredMime := att.MimeType
 		logType, logMime := outputLogIdentity(att, "")
+		// Without a media store nothing can be persisted: refuse before any
+		// GET or validation and report the storage note.
+		if uc.mediaStore == nil {
+			notes = append(notes, outputNote(outputFilename(att, idx, declaredMime), "armazenamento de mídia indisponível", channelName))
+			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "storage_unavailable")
+			continue
+		}
 		if len(data) == 0 && att.URL != "" {
 			if !validOutputURL(att.URL) {
 				notes = append(notes, outputNote(outputFilename(att, idx, ""), "URL inválida", channelName))
@@ -192,11 +199,6 @@ func (uc *GenerateAIResponseUseCase) collectOutputCandidates(
 			continue
 		}
 		filename := outputFilename(att, idx, mimeType)
-		if uc.mediaStore == nil {
-			notes = append(notes, outputNote(filename, "armazenamento de mídia indisponível", channelName))
-			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "storage_unavailable")
-			continue
-		}
 		if !originOK {
 			notes = append(notes, outputNote(filename, "origem pública de mídia indisponível", channelName))
 			uc.logOutputSkipped(input, channelType, idx, logType, logMime, "media_origin_unavailable")

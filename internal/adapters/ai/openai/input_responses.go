@@ -45,6 +45,12 @@ func (p *Provider) mapResponsesAttachment(ctx context.Context, req *service.Comp
 			return nil, 0, degradeUnsupportedMIME
 		}
 		prefix := "data:" + format + ";base64,"
+		// A known declared size above the encoded cap is refused before the
+		// GET; an unknown size (0) still checks the real length below.
+		if att.SizeBytes > 0 && (att.SizeBytes > int64(media.ResponsesAudioMaxBytes) ||
+			len(prefix)+base64.StdEncoding.EncodedLen(int(att.SizeBytes)) > media.ResponsesAudioMaxBytes) {
+			return nil, 0, degradeTooLarge
+		}
 		data, reason := p.fetchAttachmentMedia(ctx, att, remaining)
 		if reason != "" {
 			return nil, 0, reason

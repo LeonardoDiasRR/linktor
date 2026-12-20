@@ -256,6 +256,19 @@ func TestV6ResponsesInput(t *testing.T) {
 		assert.Zero(t, accepted, "excesso não consome saldo")
 		assert.Equal(t, "too_large", reason)
 		assert.Equal(t, 1, srvOver.count(), "tamanho desconhecido exige o GET antes do veredito")
+
+		// Tamanho declarado conhecido: dentro do limite bruto de 64 MiB, mas o
+		// codificado (prefixo incluso) já excede 50 MiB — recusado antes do GET.
+		for _, declared := range []int64{int64(maxRaw + 1), 40 << 20, int64(1) << 62} {
+			srvDeclared := newV6RIServer(http.StatusOK, big)
+			attDeclared := v6riAtt("audio", "audio/wav", "audio.wav", srvDeclared.srv.URL+"/audio.wav", declared)
+			part, accepted, reason = p.mapResponsesAttachment(v6riCtx(t), req, attDeclared, media.MaxMediaBytes)
+			assert.Nil(t, part, "SizeBytes=%d não produz parte", declared)
+			assert.Zero(t, accepted, "SizeBytes=%d não consome saldo", declared)
+			assert.Equal(t, "too_large", reason, "SizeBytes=%d", declared)
+			assert.Zero(t, srvDeclared.count(), "SizeBytes=%d é recusado antes do GET", declared)
+			srvDeclared.close()
+		}
 	})
 
 	t.Run("video_sem_debito", func(t *testing.T) {
