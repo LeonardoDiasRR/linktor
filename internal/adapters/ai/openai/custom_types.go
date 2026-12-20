@@ -54,13 +54,30 @@ func responsesPartsContent(parts []customResponsesPart) customContent {
 }
 
 // customChatPart is one part of a Chat Completions content array (R4). Text is
-// always present, even empty; the media fields appear only on their own part.
+// present on the text part (even empty) and omitted from media parts; the
+// media fields appear only on their own part.
 type customChatPart struct {
 	Type       string            `json:"type"`
 	Text       string            `json:"text"`
 	ImageURL   *customImageURL   `json:"image_url,omitempty"`
 	InputAudio *customInputAudio `json:"input_audio,omitempty"`
 	File       *customFile       `json:"file,omitempty"`
+}
+
+// MarshalJSON drops an empty text from the media parts: only the text part
+// carries text, and there the key is always present, even empty (Task 1
+// contract). The outer *string shadows the embedded Text field: nil omits the
+// key, a non-nil pointer emits it even when empty.
+func (p customChatPart) MarshalJSON() ([]byte, error) {
+	type chatPartAlias customChatPart
+	wire := struct {
+		chatPartAlias
+		Text *string `json:"text,omitempty"`
+	}{chatPartAlias: chatPartAlias(p)}
+	if p.Type == "text" || p.Text != "" {
+		wire.Text = &p.Text
+	}
+	return json.Marshal(wire)
 }
 
 type customImageURL struct {
