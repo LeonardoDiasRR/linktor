@@ -62,10 +62,24 @@ type BotEscalationHandler func(ctx context.Context, req *BotEscalationRequest) e
 
 // AIConsumer consumes AI-related messages from NATS JetStream
 type AIConsumer struct {
-	client     *Client
-	consumers  []jetstream.Consumer
-	cancelFunc context.CancelFunc
+	client    *Client
+	consumers []jetstream.Consumer
+
+	stopMu    sync.Mutex
+	responses []*responseSubscription
 }
+
+// responseSubscription tracks one responder subscription so Stop can cancel
+// its workers and wait for their in-flight deliveries (and success ACKs).
+type responseSubscription struct {
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// responseStopWait bounds how long Stop waits for response workers to finish.
+// After cancellation a successful delivery only has to issue its ACK; a
+// handler that ignores cancellation must not hang the server shutdown.
+const responseStopWait = 5 * time.Second
 
 // NewAIConsumer creates a new AI consumer
 func NewAIConsumer(client *Client) *AIConsumer {
@@ -488,28 +502,61 @@ func (c *AIConsumer) responseWorker(ctx context.Context, cfg ConsumerConfig, con
 
 // subscribeResponses creates the consumer (via createConsumer) and starts
 // workers = max(1, MaxAckPending) goroutines sharing the pull gate and the FIFO
-// slots of this subscription.
+// slots of this subscription. The subscription's context is canceled by Stop,
+// which also waits (bounded) for the workers to finish.
 func (c *AIConsumer) subscribeResponses(ctx context.Context, cfg ConsumerConfig, handler botResponseDeliveryHandler) error {
 	consumer, err := c.createConsumer(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
+	subCtx, cancel := context.WithCancel(ctx)
+	sub := &responseSubscription{cancel: cancel}
+
 	slots := &botResponseSlots{}
 	workers := max(1, cfg.MaxAckPending)
 	gate := make(chan struct{}, 1)
 
+	sub.wg.Add(workers)
 	for i := 0; i < workers; i++ {
-		go c.responseWorker(ctx, cfg, consumer, gate, slots, handler)
+		go func() {
+			defer sub.wg.Done()
+			c.responseWorker(subCtx, cfg, consumer, gate, slots, handler)
+		}()
 	}
+
+	c.stopMu.Lock()
+	c.responses = append(c.responses, sub)
+	c.stopMu.Unlock()
 
 	return nil
 }
 
-// Stop stops all consumers
+// Stop cancels the responder subscriptions and waits, bounded by
+// responseStopWait, for their workers to finish, so success ACKs issued during
+// shutdown reach the broker before the caller closes the NATS connection.
+// Analysis and escalation subscriptions are not awaited here; their handlers
+// remain governed by the context passed to subscribe.
 func (c *AIConsumer) Stop() {
-	if c.cancelFunc != nil {
-		c.cancelFunc()
+	c.stopMu.Lock()
+	subs := append([]*responseSubscription(nil), c.responses...)
+	c.stopMu.Unlock()
+
+	for _, sub := range subs {
+		sub.cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		for _, sub := range subs {
+			sub.wg.Wait()
+		}
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(responseStopWait):
 	}
 }
 
