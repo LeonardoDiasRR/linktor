@@ -284,7 +284,7 @@ func TestV6CompleteResponses(t *testing.T) {
 		textFound := false
 		for _, part := range parts {
 			switch part["type"] {
-			case "text":
+			case "input_text":
 				assert.Equal(t, "ola", part["text"])
 				textFound = true
 			case "input_image":
