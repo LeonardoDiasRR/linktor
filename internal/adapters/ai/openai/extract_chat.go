@@ -133,7 +133,7 @@ func extractChat(raw json.RawMessage, model string) (*service.CompletionResponse
 		return nil, custombody.ErrCredentialLeak
 	}
 	content := text.String()
-	if content == "" && len(attachments) == 0 {
+	if strings.TrimSpace(content) == "" && len(attachments) == 0 {
 		logOutputIssues(issues)
 		return nil, custombody.ErrInvalidResponse
 	}
@@ -198,6 +198,7 @@ type chatOutPart struct {
 // message-level audio.
 type chatOutMedia struct {
 	URL      string          `json:"url"`
+	FileURL  string          `json:"file_url"`
 	Data     string          `json:"data"`
 	FileData string          `json:"file_data"`
 	Format   json.RawMessage `json:"format"`
@@ -237,7 +238,7 @@ func chatOutPartSources(part *chatOutPart) (urls, inline []string) {
 	urls = []string{string(part.ImageURL), string(part.AudioURL), string(part.VideoURL), part.URL, part.FileURL}
 	inline = []string{part.Data, part.FileData}
 	for _, nested := range chatOutNested(part) {
-		urls = append(urls, nested.URL)
+		urls = append(urls, nested.URL, nested.FileURL)
 		inline = append(inline, nested.Data, nested.FileData)
 	}
 	return urls, inline
