@@ -70,14 +70,14 @@ func resetDemoData(ctx context.Context, tx pgx.Tx) error {
 // advisory lock as the first step, then insert or reconcile the single
 // eligible account. It never touches another account and never logs secrets.
 func applyPlatformBootstrap(ctx context.Context, tx pgx.Tx, email, password string) error {
-	key := strings.ToLower(strings.TrimSpace(email))
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
+	key, err := lockEmail(ctx, tx, email)
+	if err != nil {
 		return err
 	}
 	var count int
 	var eligible bool
 	var id, hash, status string
-	err := tx.QueryRow(ctx, `SELECT count(*),COALESCE(bool_and(tenant_id IS NULL AND role=$2),false),
+	err = tx.QueryRow(ctx, `SELECT count(*),COALESCE(bool_and(tenant_id IS NULL AND role=$2),false),
 		COALESCE(min(id::text),''),COALESCE(min(password_hash),''),COALESCE(min(status),'')
 		FROM users WHERE LOWER(email)=$1`,
 		key, string(entity.UserRoleSuperAdmin)).Scan(&count, &eligible, &id, &hash, &status)

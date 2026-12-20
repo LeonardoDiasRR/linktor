@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	"github.com/msgfy/linktor/internal/domain/entity"
 )
@@ -23,8 +24,20 @@ type UserRepository interface {
 	// FindByTenant finds all users for a tenant
 	FindByTenant(ctx context.Context, tenantID string, params *ListParams) ([]*entity.User, int64, error)
 
-	// Update updates a user
+	// Update updates a user (compatibility wrapper over the profile update)
 	Update(ctx context.Context, user *entity.User) error
+
+	// UpdateProfile updates only the supplied profile fields (nil leaves unchanged)
+	UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error
+
+	// UpdatePassword updates only the password hash
+	UpdatePassword(ctx context.Context, id, tenantID, passwordHash string) error
+
+	// UpdateStatus updates only the user status
+	UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error
+
+	// UpdateLastLogin updates only the last login timestamp
+	UpdateLastLogin(ctx context.Context, id string, lastLoginAt time.Time) error
 
 	// Delete deletes a user
 	Delete(ctx context.Context, id, tenantID string) error

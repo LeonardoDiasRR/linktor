@@ -319,6 +319,91 @@ func TestAuthService_ChangePassword(t *testing.T) {
 	})
 }
 
+// writeRecordingUserRepo records which repository write method the service uses.
+type writeRecordingUserRepo struct {
+	*testutil.MockUserRepository
+	updates, profileUpdates, passwordUpdates, statusUpdates, lastLogins int
+}
+
+func (r *writeRecordingUserRepo) Update(ctx context.Context, user *entity.User) error {
+	r.updates++
+	return r.MockUserRepository.Update(ctx, user)
+}
+
+func (r *writeRecordingUserRepo) UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error {
+	r.profileUpdates++
+	return r.MockUserRepository.UpdateProfile(ctx, id, tenantID, name, role, avatarURL)
+}
+
+func (r *writeRecordingUserRepo) UpdatePassword(ctx context.Context, id, tenantID, passwordHash string) error {
+	r.passwordUpdates++
+	return r.MockUserRepository.UpdatePassword(ctx, id, tenantID, passwordHash)
+}
+
+func (r *writeRecordingUserRepo) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
+	r.statusUpdates++
+	return r.MockUserRepository.UpdateStatus(ctx, id, tenantID, status)
+}
+
+func (r *writeRecordingUserRepo) UpdateLastLogin(ctx context.Context, id string, lastLoginAt time.Time) error {
+	r.lastLogins++
+	return r.MockUserRepository.UpdateLastLogin(ctx, id, lastLoginAt)
+}
+
+func TestAuthService_FieldSpecificWrites(t *testing.T) {
+	cfg := &config.JWTConfig{
+		Secret:          "test-secret-key-for-jwt-signing",
+		AccessTokenTTL:  15,
+		RefreshTokenTTL: 168,
+		Issuer:          "linktor-test",
+	}
+
+	t.Run("login updates only last login", func(t *testing.T) {
+		base := testutil.NewMockUserRepository()
+		repo := &writeRecordingUserRepo{MockUserRepository: base}
+		user := createTestUser(t, "tenant-1", "admin@test.com", "password123")
+		base.Users[user.ID] = user
+		svc := NewAuthService(repo, cfg)
+
+		_, err := svc.Login(context.Background(), "admin@test.com", "password123")
+		require.NoError(t, err)
+
+		assert.Equal(t, 1, repo.lastLogins)
+		assert.Zero(t, repo.updates)
+		assert.Zero(t, repo.profileUpdates)
+		assert.Zero(t, repo.passwordUpdates)
+		assert.Zero(t, repo.statusUpdates)
+		stored := base.Users[user.ID]
+		require.NotNil(t, stored.LastLoginAt)
+		assert.Equal(t, user.PasswordHash, stored.PasswordHash)
+		assert.Equal(t, entity.UserStatusActive, stored.Status)
+		assert.Equal(t, user.Name, stored.Name)
+		assert.Equal(t, user.Email, stored.Email)
+	})
+
+	t.Run("change password updates only hash", func(t *testing.T) {
+		base := testutil.NewMockUserRepository()
+		repo := &writeRecordingUserRepo{MockUserRepository: base}
+		user := createTestUser(t, "tenant-1", "admin@test.com", "password123")
+		base.Users[user.ID] = user
+		svc := NewAuthService(repo, cfg)
+
+		require.NoError(t, svc.ChangePassword(context.Background(), "user-1", "password123", "newpassword456"))
+
+		assert.Equal(t, 1, repo.passwordUpdates)
+		assert.Zero(t, repo.updates)
+		assert.Zero(t, repo.profileUpdates)
+		assert.Zero(t, repo.statusUpdates)
+		assert.Zero(t, repo.lastLogins)
+		stored := base.Users[user.ID]
+		assert.NoError(t, bcrypt.CompareHashAndPassword([]byte(stored.PasswordHash), []byte("newpassword456")))
+		assert.Equal(t, entity.UserStatusActive, stored.Status)
+		assert.Equal(t, user.Name, stored.Name)
+		assert.Equal(t, user.Email, stored.Email)
+		assert.Nil(t, stored.LastLoginAt)
+	})
+}
+
 func TestHashPassword(t *testing.T) {
 	hash, err := HashPassword("testpassword")
 

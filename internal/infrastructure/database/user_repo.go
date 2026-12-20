@@ -22,10 +22,11 @@ func NewUserRepository(db *PostgresDB) *UserRepository {
 }
 
 // Create creates a new user. An empty TenantID means the platform identity
-// (NULL tenant). Creation CONFLICTs when the email already belongs to the
-// platform identity (any tenant row when creating the platform user; only the
-// NULL-tenant row when creating a tenant user). Cross-tenant duplicates among
-// distinct tenants are out of scope here (track D owns the global contract).
+// (NULL tenant). The email collision check is global and case-insensitive,
+// serialized by a per-email advisory lock shared with the platform bootstrap:
+// any existing row matching the normalized email CONFLICTs, regardless of
+// tenant. The persisted email keeps the caller's value. (Track D extends the
+// global contract with service-side normalization and lookup guards.)
 func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 	query := `
 		INSERT INTO users (
@@ -40,10 +41,13 @@ func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 	}
 	defer tx.Rollback(ctx)
 
+	key, err := lockEmail(ctx, tx, user.Email)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
+	}
+
 	var taken bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM users WHERE email = $1 AND (tenant_id IS NULL OR $2 = '')
-	)`, user.Email, user.TenantID).Scan(&taken); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(email) = $1)`, key).Scan(&taken); err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
 	}
 	if taken {
@@ -171,41 +175,90 @@ func (r *UserRepository) FindByTenant(ctx context.Context, tenantID string, para
 	return users, total, nil
 }
 
-// Update updates a user
+// Update updates the profile fields of a user. Compatibility wrapper over
+// UpdateProfile: it never writes credentials, email, status or last login.
 func (r *UserRepository) Update(ctx context.Context, user *entity.User) error {
-	user.UpdatedAt = time.Now()
+	return r.UpdateProfile(ctx, user.ID, user.TenantID, &user.Name, &user.Role, user.AvatarURL)
+}
 
-	query := `
+// UpdateProfile updates only the supplied profile fields (nil leaves a field
+// unchanged). tenant_id in the WHERE is defense-in-depth (INV-001): even if a
+// caller skips the service ownership check, an admin of tenant A cannot mutate
+// a user of tenant B.
+func (r *UserRepository) UpdateProfile(ctx context.Context, id, tenantID string, name *string, role *entity.UserRole, avatarURL *string) error {
+	var roleValue *string
+	if role != nil {
+		v := string(*role)
+		roleValue = &v
+	}
+
+	result, err := r.db.Pool.Exec(ctx, `
 		UPDATE users SET
-			email = $1,
-			password_hash = $2,
-			name = $3,
-			role = $4,
-			avatar_url = $5,
-			status = $6,
-			last_login_at = $7,
-			updated_at = $8
-		WHERE id = $9 AND tenant_id IS NOT DISTINCT FROM NULLIF($10, '')::uuid
-	`
-
-	// tenant_id in the WHERE is defense-in-depth (INV-001): even if a caller
-	// skips the service ownership check, an admin of tenant A cannot mutate a
-	// user of tenant B. user.TenantID is the loaded (validated) owner.
-	result, err := r.db.Pool.Exec(ctx, query,
-		user.Email,
-		user.PasswordHash,
-		user.Name,
-		string(user.Role),
-		user.AvatarURL,
-		string(user.Status),
-		user.LastLoginAt,
-		user.UpdatedAt,
-		user.ID,
-		user.TenantID,
-	)
+			name = COALESCE($3, name),
+			role = COALESCE($4::text, role),
+			avatar_url = CASE WHEN $5 THEN $6::text ELSE avatar_url END,
+			updated_at = now()
+		WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid
+	`, id, tenantID, name, roleValue, avatarURL != nil, avatarURL)
 
 	if err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update user")
+	}
+
+	if result.RowsAffected() == 0 {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+
+	return nil
+}
+
+// UpdatePassword updates only the password hash, scoped to the tenant
+// (INV-001 defense-in-depth).
+func (r *UserRepository) UpdatePassword(ctx context.Context, id, tenantID, passwordHash string) error {
+	result, err := r.db.Pool.Exec(ctx, `
+		UPDATE users SET password_hash = $3, updated_at = now()
+		WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid
+	`, id, tenantID, passwordHash)
+
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update password")
+	}
+
+	if result.RowsAffected() == 0 {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+
+	return nil
+}
+
+// UpdateStatus updates only the status, scoped to the tenant (INV-001
+// defense-in-depth).
+func (r *UserRepository) UpdateStatus(ctx context.Context, id, tenantID string, status entity.UserStatus) error {
+	result, err := r.db.Pool.Exec(ctx, `
+		UPDATE users SET status = $3, updated_at = now()
+		WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid
+	`, id, tenantID, string(status))
+
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update status")
+	}
+
+	if result.RowsAffected() == 0 {
+		return errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+
+	return nil
+}
+
+// UpdateLastLogin updates only the last login timestamp of a user by ID.
+func (r *UserRepository) UpdateLastLogin(ctx context.Context, id string, lastLoginAt time.Time) error {
+	result, err := r.db.Pool.Exec(ctx, `
+		UPDATE users SET last_login_at = $2, updated_at = now()
+		WHERE id = $1
+	`, id, lastLoginAt)
+
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "failed to update last login")
 	}
 
 	if result.RowsAffected() == 0 {

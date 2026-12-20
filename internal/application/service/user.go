@@ -115,31 +115,44 @@ func (s *UserService) List(ctx context.Context, tenantID string, params *reposit
 	return s.userRepo.FindByTenant(ctx, tenantID, params)
 }
 
-// Update updates a user
+// Update updates a user with field-specific writes so a stale snapshot never
+// overwrites credentials, email or last login. When both profile fields and
+// status are supplied, the status change is compensated if the profile write
+// fails so a failed request leaves no partially applied change.
 func (s *UserService) Update(ctx context.Context, id string, input *UpdateUserInput) (*entity.User, error) {
 	user, err := s.userRepo.FindByID(ctx, id)
 	if err != nil {
 		return nil, errors.New(errors.ErrCodeUserNotFound, "User not found")
 	}
+	previousStatus := user.Status
 
-	if input.Name != nil {
-		user.Name = *input.Name
-	}
-	if input.Role != nil {
-		user.Role = *input.Role
-	}
-	if input.AvatarURL != nil {
-		user.AvatarURL = input.AvatarURL
-	}
 	if input.Status != nil {
+		if err := s.userRepo.UpdateStatus(ctx, user.ID, user.TenantID, *input.Status); err != nil {
+			return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to update user")
+		}
 		user.Status = *input.Status
 	}
 
-	user.UpdatedAt = time.Now()
-
-	if err := s.userRepo.Update(ctx, user); err != nil {
-		return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to update user")
+	if input.Name != nil || input.Role != nil || input.AvatarURL != nil {
+		if err := s.userRepo.UpdateProfile(ctx, user.ID, user.TenantID, input.Name, input.Role, input.AvatarURL); err != nil {
+			if input.Status != nil {
+				// Best-effort compensation; the original failure is returned.
+				_ = s.userRepo.UpdateStatus(ctx, user.ID, user.TenantID, previousStatus)
+			}
+			return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to update user")
+		}
+		if input.Name != nil {
+			user.Name = *input.Name
+		}
+		if input.Role != nil {
+			user.Role = *input.Role
+		}
+		if input.AvatarURL != nil {
+			user.AvatarURL = input.AvatarURL
+		}
 	}
+
+	user.UpdatedAt = time.Now()
 
 	return user, nil
 }

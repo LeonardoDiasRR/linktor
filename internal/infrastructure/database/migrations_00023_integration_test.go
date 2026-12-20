@@ -3,25 +3,50 @@
 package database
 
 import (
+	"context"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 )
 
-// platformDB resets the schema and migrates up to the given version. The
-// database name/host guards make sure this destructive fixture never points
-// at a shared database.
+// platformDB creates a fresh, uniquely named database on the local server and
+// migrates it up to the given version. Each invocation owns its own database
+// and drops it on cleanup, so no shared destructive schema reset is needed.
 func platformDB(t *testing.T, version int64) *PostgresDB {
 	t.Helper()
 	cfg := testDBConfig(t)
-	require.Equal(t, "linktor_track_a_test", cfg.Database)
-	require.Equal(t, "127.0.0.1", cfg.Host)
+	require.Contains(t, []string{"localhost", "127.0.0.1"}, cfg.Host)
+	cfg.Host = "127.0.0.1"
+
+	maintCfg := *cfg
+	maintCfg.Database = "postgres"
+	maint, err := NewPostgresDB(&maintCfg)
+	require.NoError(t, err)
+	// Registered first so it runs last (t.Cleanup is LIFO), keeping the
+	// maintenance connection usable for dropping the database below.
+	t.Cleanup(maint.Close)
+
+	name := "linktor_track_a_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	_, err = maint.Pool.Exec(t.Context(), fmt.Sprintf("CREATE DATABASE %s", pgx.Identifier{name}.Sanitize()))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := maint.Pool.Exec(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE)", pgx.Identifier{name}.Sanitize())); err != nil {
+			t.Logf("cleanup: drop database %s: %v", name, err)
+		}
+	})
+
+	cfg.Database = name
 	db, err := NewPostgresDB(cfg)
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
-	_, err = db.Pool.Exec(t.Context(), `DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	require.NoError(t, err)
 	_, err = newGooseProvider(t, db).UpTo(t.Context(), version)
 	require.NoError(t, err)
 	return db

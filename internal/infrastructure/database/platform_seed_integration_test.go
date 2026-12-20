@@ -3,8 +3,10 @@
 package database
 
 import (
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -68,12 +70,25 @@ func TestPlatformSeed(t *testing.T) {
 	seed(email, "12345")
 	count(2)
 	require.Equal(t, p.ID, root(pass).ID)
-	p.Status = entity.UserStatusInactive
-	require.NoError(t, r.Update(ctx, p))
+	require.NoError(t, r.UpdateStatus(ctx, p.ID, p.TenantID, entity.UserStatusInactive))
+	stale, err := r.FindByID(ctx, p.ID)
+	require.NoError(t, err)
+	require.Equal(t, entity.UserStatusInactive, stale.Status)
 	next := uuid.NewString()
 	seed(email, next)
 	count(2)
 	require.Equal(t, p.ID, root(next).ID)
+	// Writes from the detached stale snapshot (login + profile) must not
+	// overwrite the password hash and active status reconciled by bootstrap.
+	require.NoError(t, r.UpdateLastLogin(ctx, stale.ID, time.Now()))
+	staleName := "Stale Profile Write"
+	require.NoError(t, r.UpdateProfile(ctx, stale.ID, stale.TenantID, &staleName, nil, nil))
+	fresh, err := r.FindByID(ctx, p.ID)
+	require.NoError(t, err)
+	require.Equal(t, entity.UserStatusActive, fresh.Status)
+	require.Equal(t, "Stale Profile Write", fresh.Name)
+	require.NotNil(t, fresh.LastLoginAt)
+	require.NoError(t, bcrypt.CompareHashAndPassword([]byte(fresh.PasswordHash), []byte(next)))
 	seed("", "")
 	count(2)
 	require.Equal(t, p.ID, root(next).ID)
@@ -119,6 +134,101 @@ func TestPlatformSeedResetPreservesPlatform(t *testing.T) {
 	var tenants int
 	require.NoError(t, db.Pool.QueryRow(ctx, `SELECT count(*) FROM tenants`).Scan(&tenants))
 	require.Zero(t, tenants)
+}
+
+func TestPlatformSeedBootstrapVsTenantCreation(t *testing.T) {
+	ctx, db := t.Context(), platformDB(t, 23)
+	r := NewUserRepository(db)
+	t.Setenv("SEED_RESET_DESTRUCTIVE", "false")
+
+	countMatching := func(email string) int {
+		t.Helper()
+		var n int
+		require.NoError(t, db.Pool.QueryRow(ctx,
+			`SELECT count(*) FROM users WHERE LOWER(email)=LOWER($1)`,
+			strings.ToLower(strings.TrimSpace(email))).Scan(&n))
+		return n
+	}
+	seed := func(email, pass string) {
+		t.Helper()
+		t.Setenv("SEED_SUPER_ADMIN_EMAIL", email)
+		t.Setenv("SEED_SUPER_ADMIN_PASSWORD", pass)
+		require.NoError(t, db.SeedSuperAdmin(ctx))
+	}
+
+	t.Run("tenant first makes bootstrap skip", func(t *testing.T) {
+		email := "tenant-first@test.org"
+		tenantID := seedBareTenant(t, ctx, db)
+		u := entity.NewUser(tenantID, email, "hash", "Member", entity.UserRoleAgent)
+		u.ID = uuid.NewString()
+		require.NoError(t, r.Create(ctx, u))
+
+		seed(strings.ToUpper(email), uuid.NewString())
+		require.Equal(t, 1, countMatching(email))
+		got, err := r.FindByEmail(ctx, email)
+		require.NoError(t, err)
+		require.Equal(t, u.ID, got.ID)
+		require.Equal(t, tenantID, got.TenantID)
+		require.Equal(t, entity.UserRoleAgent, got.Role)
+	})
+
+	t.Run("bootstrap first makes tenant create conflict across case", func(t *testing.T) {
+		email := "platform-first@test.org"
+		pass := uuid.NewString()
+		seed(email, pass)
+
+		tenantID := seedBareTenant(t, ctx, db)
+		u := entity.NewUser(tenantID, "  "+strings.ToUpper(email)+" ", "hash", "Member", entity.UserRoleAgent)
+		u.ID = uuid.NewString()
+		err := r.Create(ctx, u)
+		var app *apperrors.AppError
+		require.ErrorAs(t, err, &app)
+		require.Equal(t, apperrors.ErrCodeConflict, app.Code)
+
+		require.Equal(t, 1, countMatching(email))
+		got, err := r.FindByEmail(ctx, email)
+		require.NoError(t, err)
+		require.Equal(t, entity.UserRoleSuperAdmin, got.Role)
+		require.Empty(t, got.TenantID)
+		require.NoError(t, bcrypt.CompareHashAndPassword([]byte(got.PasswordHash), []byte(pass)))
+	})
+
+	t.Run("concurrent bootstrap and tenant create leave one row", func(t *testing.T) {
+		email := "concurrent-bootstrap@test.org"
+		pass := uuid.NewString()
+		t.Setenv("SEED_SUPER_ADMIN_EMAIL", email)
+		t.Setenv("SEED_SUPER_ADMIN_PASSWORD", pass)
+		tenantID := seedBareTenant(t, ctx, db)
+		u := entity.NewUser(tenantID, email, "hash", "Member", entity.UserRoleAgent)
+		u.ID = uuid.NewString()
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var seedErr, createErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; seedErr = db.SeedSuperAdmin(ctx) }()
+		go func() { defer wg.Done(); <-start; createErr = r.Create(ctx, u) }()
+		close(start)
+		wg.Wait()
+
+		require.NoError(t, seedErr)
+		require.Equal(t, 1, countMatching(email))
+		got, err := r.FindByEmail(ctx, email)
+		require.NoError(t, err)
+		if createErr == nil {
+			// Tenant creation won the lock: bootstrap saw an ineligible row and skipped.
+			require.Equal(t, u.ID, got.ID)
+			require.Equal(t, tenantID, got.TenantID)
+			require.Equal(t, entity.UserRoleAgent, got.Role)
+			return
+		}
+		var app *apperrors.AppError
+		require.ErrorAs(t, createErr, &app)
+		require.Equal(t, apperrors.ErrCodeConflict, app.Code)
+		require.Equal(t, entity.UserRoleSuperAdmin, got.Role)
+		require.Empty(t, got.TenantID)
+		require.NoError(t, bcrypt.CompareHashAndPassword([]byte(got.PasswordHash), []byte(pass)))
+	})
 }
 
 func TestPlatformSeedConcurrentReset(t *testing.T) {
