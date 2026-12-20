@@ -264,12 +264,14 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	}
 
 	// Escalated results are discarded by the NATS callback; do not store output
-	// media for them. Only custom bots process output media.
+	// media for them. Only custom bots process output media, and only once the
+	// multimodal dependencies are wired (same marker as the input path): without
+	// the setter, keep the text-only response and never fetch output URLs.
 	custom := bot.Provider == entity.AIProviderCustom
 	outputInput := *input
 	outputInput.ConversationID = conversation.ID
 	var uploadedOutput []outputCandidate
-	if !output.ShouldEscalate && custom {
+	if !output.ShouldEscalate && custom && uc.messageRepo != nil {
 		cleanupParent := callCtx
 		var cancelCleanup context.CancelFunc
 		cleanupParent, cancelCleanup = context.WithDeadline(callCtx, callDeadline.Add(-2*reserve/5))
