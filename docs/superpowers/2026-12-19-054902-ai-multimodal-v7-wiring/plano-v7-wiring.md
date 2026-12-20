@@ -4,7 +4,7 @@
 
 **Goal:** Ligar as dependências multimodais no `cmd/server`, substituir o callback NATS inline por um callback com prazo total de 50 s que envia texto e anexos, instalar o wrapper de prazo HTTP no servidor, alinhar a rota publicada e provar a integração ponta a ponta (dois estilos, escalonamento e rajada na mesma conversa) com o gate final.
 
-**Architecture:** `cmd/server` recebe quatro adições pontuais e ordenadas: (1) helpers de callback (`botResponseSendInput`, `botResponseCallbackWithTimeout`, `botResponseCallback`) com `botResponseTimeout = 50s`; (2) substituição da closure inline de `SubscribeBotResponse`; (3) wiring `SetMultimodalDeps(...)` + `SetMediaSigner(...)` usando a única instância existente de `mediaStore`; (4) `newHTTPServer` com `handlers.WithAIGenerateWriteBudget(router)` mantendo `ReadTimeout`/`WriteTimeout` de 15 s. A rota publicada `POST /api/v1/ai/generate-response` é preservada (sem alias) e validada pelo router real. O adapter OpenAI recebe uma correção autorizada pelo dono (`customChatPart.MarshalJSON` condicional, espelhando `customResponsesPart`) e o teste de entrada Chat é emendado. Testes de integração em `cmd/server` cobrem entrada multimodal assinada → endpoint custom → extração → storage → capability → `botResponseCallback` real → `SendMessageUseCase` → `PublishOutbound`, escalonamento e rajada com bot não-custom; JetStream descartável só quando `AI_MULTIMODAL_TEST_NATS_URL` está definido.
+**Architecture:** `cmd/server` recebe quatro adições pontuais e ordenadas: (1) helpers de callback (`botResponseSendInput`, `botResponseCallbackWithTimeout`, `botResponseCallback`) com `botResponseTimeout = 50s`; (2) substituição da closure inline de `SubscribeBotResponse`; (3) wiring `SetMultimodalDeps(...)` + `SetMediaSigner(...)` usando a única instância existente de `mediaStore`; (4) `newHTTPServer` com `handlers.WithAIGenerateWriteBudget(router)` mantendo `ReadTimeout`/`WriteTimeout` de 15 s e extração de `registerAIRoutes` compartilhada entre `main` e o teste de rota. A rota publicada `POST /api/v1/ai/generate-response` é preservada (sem alias) e validada pelo router real com o middleware de autenticação e o gate `ScopeAiUse` de produção. O adapter OpenAI recebe uma correção autorizada pelo dono (`customChatPart.MarshalJSON` condicional, espelhando `customResponsesPart`) e o teste de entrada Chat é emendado. Como extensão de escopo autorizada pelo dono, o `ctx` do callback é propagado até a resolução de credenciais de bots nativos (`GetForBot(ctx, bot)` → `get(ctx, ...)` → `ResolveCredential(ctx, ...)` → `GetGlobalCredential(ctx, ...)`), sem alterar `AckWait` nem `botResponseBudget`. Testes de integração em `cmd/server` cobrem entrada multimodal assinada → endpoint custom → extração → storage → capability → `botResponseCallback` real → `SendMessageUseCase` → `PublishOutbound`, escalonamento (com contagem de tentativas de upload) e rajada com bot não-custom (com confirmação via JetStream de entrega pendente de ACK); JetStream descartável só quando `AI_MULTIMODAL_TEST_NATS_URL` está definido.
 
 **Tech Stack:** Go 1.26 (`go.mod`); toolchain local Go 1.27.4 windows/amd64; `gin` v1.9.1; `nats.go` v1.32.0 (`jetstream`); `testify`; `internal/media`; `internal/infrastructure/storage`; `internal/egress`; `pkg/plugin`; `pkg/testutil`; `nats-server -js` v2.15.4 (descartável, fora dos testes).
 
@@ -12,34 +12,35 @@
 
 - **Autoridade:** [spec V7](spec-v7-wiring.md), §§ Goal, Escopo, Requisitos 1–5, Correções obrigatórias (achados 1/2), Contratos-chave, Critérios de aceite e Testes; [orquestrador](../2026-12-19-054854-ai-multimodal-orchestrator/plano-orquestrador.md), onda 3 (V7 = T78–T82); [spec-mãe](../2026-12-18-231859-ai-multimodal-attachments/spec-ai-multimodal-attachments.md), §§ 4 e 4.1; specs V1/V4/V5/V6. IDs T78–T82 são do monólito citados pela spec; os IDs de task deste plano são locais e globais ao plano.
 - **Branch:** `feat/ai-multimodal-v7-wiring`, criada da F0 `67eff89`. PR com base `feat/ai-multimodal-f0-fundacao` (nunca `main`). Executar somente após `APROVADO` do plano pelo `revisor-senior`.
-- **Write set (um arquivo por task):** `cmd/server/main.go` (Tasks 4, 5, 6, 8), `internal/adapters/ai/openai/custom_types.go` (Task 3), `internal/adapters/ai/openai/input_chat_test.go` (Task 1), `cmd/server/bot_response_callback_test.go` (Task 2), `cmd/server/server_wiring_test.go` (Task 7), `cmd/server/multimodal_integration_test.go` (Task 9), `cmd/server/multimodal_burst_test.go` (Task 10). **Extensão de escopo autorizada pelo dono (obrigatória):** `internal/adapters/ai/openai/custom_types.go` + `input_chat_test.go` para omitir `text` vazio em mídia Chat (fix Chat). Nenhum outro arquivo, inclusive `internal/infrastructure/nats/*` (orçamento NATS intacto).
+- **Write set:** `cmd/server/main.go` (Tasks 4, 5, 6, 8), `internal/adapters/ai/openai/custom_types.go` (Task 3), `internal/adapters/ai/openai/input_chat_test.go` (Task 1), `cmd/server/bot_response_callback_test.go` (Tasks 2, 11), `cmd/server/server_wiring_test.go` (Task 7), `cmd/server/multimodal_integration_test.go` (Task 9), `cmd/server/multimodal_burst_test.go` (Task 10). **Extensões de escopo autorizadas pelo dono (obrigatórias):** (a) `internal/adapters/ai/openai/custom_types.go` + `input_chat_test.go` para omitir `text` vazio em mídia Chat (fix Chat); (b) propagação do `ctx` do callback até a resolução de credenciais de bots nativos (achado 1 do revisor r1): `internal/application/service/ai_provider.go`, `internal/application/usecase/generate_ai_response.go`, `internal/application/service/bot.go`, `internal/application/service/ai_provider_test.go`, `cmd/server/dedicated_providers_test.go` (Task 12) e o teste de cancelamento em `cmd/server/bot_response_callback_test.go` (Task 11); (c) extração de `registerAIRoutes` em `cmd/server/main.go` (Task 8) compartilhada com o teste de rota (Task 7). Nenhum outro arquivo, inclusive `internal/infrastructure/nats/*` (orçamento NATS intacto).
 - **Sem dependências novas:** usar apenas o que já está em `go.mod` e stdlib. Sem transcodificação, Files API, `file_id`, vídeo de entrada ou alteração de concorrência NATS.
 - **Somente bots `custom` encaminham anexos.** Providers nativos/OpenRouter não mudam. Payload texto-only continua byte a byte idêntico (a remoção de `text` vazio vale só para partes de mídia Chat; a parte de texto mantém a chave `text`, inclusive vazia).
 - **Tetos:** 64 MiB binários por mídia e agregado por direção; 50 MiB de `audio_url` em Responses; 88 MiB de corpo JSON agregado nas completions custom. Nada disso muda nesta fatia.
 - **Segurança:** logs nunca com credenciais, bytes binários ou URLs; `filename` do provedor sanitizado; URL externa de saída pela política de egresso da IA; `SetMultimodalDeps` com erro derruba o boot (`logger.Fatal`).
-- **NATS:** `AckWait` 60 s e `botResponseBudget(AckWait)` (50 s desde a entrega, incluindo decode/espere/handler) **não são reduzidos**. `botResponseTimeout = 50s` é defesa em profundidade: `context.WithTimeout` sobre o `deliveryCtx` nunca estende o prazo pai; o deadline efetivo é `min(deliveryCtx deadline, now + 50s)`. O callback cobre geração, downloads, uploads, limpeza e `sendMessageUC.Execute`.
+- **NATS:** `AckWait` 60 s e `botResponseBudget(AckWait)` (50 s desde a entrega, incluindo decode/espere/handler) **não são reduzidos**. `botResponseTimeout = 50s` é defesa em profundidade: `context.WithTimeout` sobre o `deliveryCtx` nunca estende o prazo pai; o deadline efetivo é `min(deliveryCtx deadline, now + 50s)`. O callback cobre geração, downloads, uploads, limpeza e `sendMessageUC.Execute`. O mesmo `ctx` do callback é propagado até a resolução de credenciais de bots nativos (até a consulta de banco em `GetGlobalCredential`; Task 12), cancelando essa consulta no deadline do callback; `AckWait`, `botResponseBudget` e `internal/infrastructure/nats/*` permanecem intactos.
 - **HTTP / achado 2:** manter `ReadTimeout: 15 * time.Second`, `WriteTimeout: 15 * time.Second`, `IdleTimeout: 60 * time.Second`; instalar `handlers.WithAIGenerateWriteBudget(router)` como `Handler` do servidor via `newHTTPServer`. O wrapper (V4) calcula `reserve = min(3s, WriteTimeout/5) = 3s` e `budget = min(12s, WriteTimeout - reserve) = 12s`: sobra 3 s para escrever a resposta; a leitura do corpo é limitada à janela anterior à margem sem estender o `ReadTimeout` do servidor. O caminho NATS não passa pelo wrapper HTTP.
-- **Rota / achado 1:** a rota publicada é `POST /api/v1/ai/generate-response` (`router.Group("/api/v1")` → `protected.Group("/ai")` → `ai.POST("/generate-response", aiHandler.GenerateResponse)` em `cmd/server/main.go:1248,1545,1556`). Não criar alias `/api/v1/ai/generate`; alinhar o contrato à rota publicada e testar pelo router real (o teste de handler direto da V4 não basta).
+- **Rota / achado 1:** a rota publicada é `POST /api/v1/ai/generate-response` (`router.Group("/api/v1")` → `protected.Group("/ai")` → `ai.POST("/generate-response", aiHandler.GenerateResponse)` em `cmd/server/main.go:1248,1545,1556`). Não criar alias `/api/v1/ai/generate`; alinhar o contrato à rota publicada e testar pelo router real (o teste de handler direto da V4 não basta). O registro das rotas de IA sai para `registerAIRoutes(protected, authMiddleware, aiHandler, botHandler)` em `cmd/server/main.go` (Task 8), compartilhado entre o `main` e o teste (Task 7), que exercita o grupo protegido real (`Authenticate()` + `RequireScope(ScopeAiUse)`) com JWT, sem injetar tenant manualmente.
 - **Chat `text` vazio (decisão do dono — NÃO opcional):** `customChatPart` ganha `MarshalJSON()` condicional espelhando `customResponsesPart` (`1c97a37`): partes `type=="text"` (ou `Text != ""`) mantêm `text` (inclusive vazio); partes de mídia (`image_url`, `input_audio`, `file`) omitem `text` vazio. Emendar `input_chat_test.go` (Task 5 da V6) para esperar mídia Chat sem `text`; `custom_types_test.go` continua provando a chave `text` no texto.
 - **Windows (`go version go1.27.4 windows/amd64`; `go.mod` declara `go 1.26.0`):**
-  - `golangci-lint` v1.64.8 é incompatível com Go 1.27.4 (export data v5, máximo v2). Usar `go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks=U1000 ...` como lint; `go run` com versão fixa não altera `go.mod`.
-  - `go test ./...` não é gate local no Windows: trava em `internal/adapters/whatsapp` `TestDescarteSaiNoLog` (logger.Sync) e há flakes pré-existentes no Windows (`internal/adapters/webchat` `TestHandleClientMessage_SameSessionKeepsOneConversation` + 3 skips: `TestAdapterTestSuite/TestDescarteSaiNoLog`, `TestInferMimeType/\.aac_extension`, `TestLocalClient_Upload_InvalidDirectory`). Rodar gates **por pacote com `-timeout`**; a suíte Linux sem filtro roda no CI via PR final F0→main.
+  - **Lint — exceção explícita aprovada pelo dono (mesma abordagem da V6 mergeada):** o lint completo (`golangci-lint run`) é inviável neste ambiente: `golangci-lint` v1.64.8 é incompatível com Go 1.27.4 (export data v5, máximo v2) e o CI Linux não roda `golangci-lint`. A verificação adotada é o analisador `unused` (`U1000`) do Staticcheck (`go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks=U1000 ...`), com baseline documentado; é uma exceção explícita e documentada, não um substituto silencioso do lint completo. Não propor upgrade do `golangci-lint`; `go run` com versão fixa não altera `go.mod`.
+  - `go test ./...` não é gate local no Windows: trava em `internal/adapters/whatsapp` no subteste `TestAdapterTestSuite/TestDescarteSaiNoLog` (logger.Sync) e há flakes pré-existentes no Windows (`internal/adapters/webchat` `TestHandleClientMessage_SameSessionKeepsOneConversation` + 3 skips: `TestAdapterTestSuite/TestDescarteSaiNoLog`, `TestInferMimeType/\.aac_extension`, `TestLocalClient_Upload_InvalidDirectory`). Rodar gates **por pacote com `-timeout`**; no pacote `internal/adapters/whatsapp` usar `-skip '^TestAdapterTestSuite$/^TestDescarteSaiNoLog$'` (subteste, não teste de topo); a suíte Linux sem filtro roda no CI via PR final F0→main.
   - Baseline medido neste worktree (`67eff89`, branch `feat/ai-multimodal-v7-wiring`): `go test ./cmd/server -count=1 -timeout 180s` → 36 passed; `go test ./internal/adapters/ai/openai/... -count=1 -timeout 300s` → 302 passed; `go test ./internal/adapters/ai/openai -run '^TestV6ChatInput$' -count=1` → 15 passed. `go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks=U1000 ./internal/adapters/ai/openai/...` → exit 0; `... -tests=false ./cmd/server/...` → exit 0; `... ./cmd/server/...` → apenas o achado pré-existente `cmd\server\call_signals_test.go:136:2: field call is unused (U1000)` (fora do write set; não corrigir, S3); `... ./...` tem 10 achados pré-existentes adicionais em `email`, `voice`, `whatsapp_official`, `service`, `voip` (mesmo baseline, não introduzidos pela V7). O gate T82 exige **zero diagnósticos novos** sobre esse baseline.
 - **Testes:** `go test` sem `AI_MULTIMODAL_TEST_NATS_URL` deve compilar e passar (testes JetStream fazem `t.Skip`). Testes JetStream usam tenant/subject únicos, cleanup explícito (stop da subscription, delete do consumer `ai-responder`, purge do subject) e nunca iniciam `nats-server` dentro do teste. Nenhum teste usa `t.Parallel()`.
-- **Protocolo por task:** executar o `Verify` de cada task e registrar o baseline (RED específico ou PASS). O implementador deixa o arquivo sem stage/commit; o **controller** atualiza o code graph index (`code-review-graph update`; se o grafo foi de outro branch, `code-review-graph build`) antes de cada commit, commita somente o arquivo de `Files:` e envia a task ao `revisor-pleno` (fallback `revisor-senior`). Um RED contratual de teste é a entrega da task de teste, não aprovação do produto.
+- **Protocolo por task e checkpoints compiláveis:** executar o `Verify` de cada task e registrar o baseline (RED específico ou PASS) no report; o RED é evidência local e nunca é commitado isoladamente. O implementador deixa os arquivos sem stage/commit; o **controller** atualiza o code graph index (`code-review-graph update`; se o grafo foi de outro branch, `code-review-graph build`) antes de cada commit. **Pares teste+implementação (Tasks 1+3, 2+4, 7+8, 11+12):** o controller não commita a task de teste; após o Verify da task de implementação dependente passar, commita os arquivos do par em **um único commit (teste+implementação)**, garantindo que todo estado commitado compila e passa, e envia o par ao `revisor-pleno` (fallback `revisor-senior`). **Tasks isoladas (5, 6, 9, 10):** um commit contendo somente o arquivo de `Files:`. Um RED contratual de teste é a entrega local da task de teste, não aprovação do produto.
 
 ---
 
 ## Decisões de design (spec V7 + achados + decisão do dono)
 
-1. **Achado 1 — rota publicada, sem alias:** manter `POST /api/v1/ai/generate-response` e não registrar `/api/v1/ai/generate`. O teste de router em `cmd/server/server_wiring_test.go` replica a montagem publicada (`/api/v1` → middleware de tenant → `/ai` → `POST /generate-response`), serve via `newHTTPServer(...).Handler` em `httptest` real e verifica 200 com anexo assinado (`HTTPOutput`) e 404 em `/api/v1/ai/generate`. A rota de `cmd/server/main.go:1556` não é alterada.
+1. **Achado 1 — rota publicada, sem alias:** manter `POST /api/v1/ai/generate-response` e não registrar `/api/v1/ai/generate`. O registro das rotas de IA é extraído para `registerAIRoutes(protected, authMiddleware, aiHandler, botHandler)` em `cmd/server/main.go` (Task 8) e compartilhado com `cmd/server/server_wiring_test.go` (Task 7), que monta `/api/v1` → `protected.Use(authMiddleware.Authenticate())` → `registerAIRoutes(...)`, obtém um JWT real via `AuthService.Login` e serve via `newHTTPServer(...).Handler` em `httptest` real; verifica 200 com anexo assinado (`HTTPOutput`) e 404 em `/api/v1/ai/generate`. Assim o teste exercita o grupo protegido e `RequireScope(ScopeAiUse)` reais, sem injetar tenant manualmente. A rota de `cmd/server/main.go:1556` não é alterada (apenas movida para a função compartilhada).
 2. **Achado 2 — prazo HTTP:** a V4 já entregou `handlers.WithAIGenerateWriteBudget` e `httpGenerateResponseTimeout = 12s`; a V7 apenas instala o wrapper no `http.Server` (`Handler: handlers.WithAIGenerateWriteBudget(router)`) mantendo os timeouts de 15 s/15 s/60 s. Conta: `reserve = min(3s, 15s/5) = 3s`; `budget = min(12s, 15s − 3s) = 12s`; sobram 3 s para escrever a resposta. O orçamento NATS (50 s) fica fora do wrapper HTTP e não é tocado. `newHTTPServer(addr, handler)` isola a configuração para teste (campos + comportamento do wrapper com `WriteTimeout` curto).
-3. **Reconciliação `botResponseTimeout` × `botResponseBudget`:** `SubscribeBotResponse` usa `AckWait: 60s`; `responseWorker` já cria `deliveryCtx = context.WithTimeout(ctx, botResponseBudget(60s)=50s)` cobrindo decode, reserva FIFO, espera do slot e handler. `botResponseCallbackWithTimeout` aplica `context.WithTimeout(ctx, timeout)` (50 s em produção) sobre esse `deliveryCtx`; como `WithTimeout` nunca estende o pai, o deadline efetivo é o menor entre `deliveryCtx` e `now+50s` (≤ 50 s). Serve como defesa em profundidade se o callback for chamado com contexto sem orçamento (testes, outros chamadores); **não reduz** `AckWait` nem `botResponseBudget` (arquivo `internal/infrastructure/nats/ai_consumer.go` não é editado). O callback usa o mesmo `ctx` em `Execute` e em `sendMessageUC.Execute`, cobrindo geração, downloads, uploads, limpeza e envio.
+3. **Reconciliação `botResponseTimeout` × `botResponseBudget`:** `SubscribeBotResponse` usa `AckWait: 60s`; `responseWorker` já cria `deliveryCtx = context.WithTimeout(ctx, botResponseBudget(60s)=50s)` cobrindo decode, reserva FIFO, espera do slot e handler. `botResponseCallbackWithTimeout` aplica `context.WithTimeout(ctx, timeout)` (50 s em produção) sobre esse `deliveryCtx`; como `WithTimeout` nunca estende o pai, o deadline efetivo é o menor entre `deliveryCtx` e `now+50s` (≤ 50 s). Serve como defesa em profundidade se o callback for chamado com contexto sem orçamento (testes, outros chamadores); **não reduz** `AckWait` nem `botResponseBudget` (arquivo `internal/infrastructure/nats/ai_consumer.go` não é editado). O callback usa o mesmo `ctx` em `Execute` e em `sendMessageUC.Execute`, cobrindo geração, downloads, uploads, limpeza e envio. Esse `ctx` também é propagado por `GenerateAIResponseUseCase.Execute` → `AIProviderFactory.GetForBot(ctx, bot)` → `get(ctx, ...)` → `ResolveCredential(ctx, ...)` → `GlobalCredentialStore.GetGlobalCredential(ctx, ...)` (consulta `QueryRow(ctx, ...)` em `internal/infrastructure/database/ai_provider_credential_repo.go:34-38`), substituindo o `context.Background()` de `internal/application/service/ai_provider.go:265`; a consulta é cancelada no deadline do callback (Task 12).
 4. **Envio texto+anexos (T78/T79):** `botResponseSendInput(req, result) (*usecase.SendMessageInput, bool)` mapeia `result.Response` + `result.Attachments` (`[]*usecase.AttachmentInput` → mesmo tipo de `SendMessageInput.Attachments`, mapeamento direto com filtro defensivo de entradas nil/tipo vazio). `ContentType = entity.ContentTypeText` quando há texto; quando só há anexos, `entity.ContentType(primeiro.Type)` do primeiro anexo válido. `Metadata` preserva `ai_model` e `ai_confidence` (`fmt.Sprintf("%.2f", result.Confidence)`). Retorna `false` para `result == nil`, `result.ShouldEscalate`, ou sem texto e sem anexo válido; o callback então não chama `sendMessageUC.Execute`.
 5. **Wiring (T80):** manter a única inicialização `mediaStore := buildMediaStore()` em `cmd/server/main.go:584` (não mover, não duplicar) e logo após chamar `generateAIResponseUC.SetMultimodalDeps(messageRepo, mediaStore, mediaSigner, aiEgressPolicy, mediaPublicBaseURL())` com `logger.Fatal` em erro, e `botService.SetMediaSigner(mediaSigner, mediaPublicBaseURL())`. `buildCustomAIProvider` já propaga `CustomAPIStyle: bot.Config.EffectiveCustomAPIStyle()` (F0/linha 2374); nenhuma mudança. A V7 não implementa métodos de persistência.
 6. **Fix Chat `"text":""`:** `customChatPart.MarshalJSON` usa alias + campo `Text *string` externo (`omitempty`) que sombreia o `Text` embutido; preenche o ponteiro quando `p.Type == "text" || p.Text != ""`. Resultado: `{"type":"text","text":...}` mantém `text`; `image_url`/`input_audio`/`file` omitem `text` vazio. Espelha exatamente `customResponsesPart.MarshalJSON` (V6 `1c97a37`), sem mexer nos demais tipos wire nem no payload texto-only (`content` string). Task própria (teste + impl) antes da integração que expõe a entrada multimodal no servidor.
-7. **Ordem/tasks no mesmo pacote:** todos os testes `cmd/server` compilam juntos no mesmo pacote; as tasks que escrevem `cmd/server/main.go` são encadeadas por dependência explícita e as tasks de teste que introduzem símbolos ainda inexistentes (RED de compilação) são fechadas pela task seguinte antes de qualquer outra task de `cmd/server` rodar. Isso evita janela de pacote quebrado entre commits.
-8. **Gate T82:** regressão por pacote com timeout no Windows (não `go test ./...`), JetStream descartável com e sem `AI_MULTIMODAL_TEST_NATS_URL`, lint via `staticcheck -checks=U1000` aceitando somente o baseline pré-existente documentado, `git diff --check` e revisão do diff pelo `revisor-senior` antes do merge na branch da F0. Suíte Linux completa roda no CI do PR final F0→main.
+7. **Ordem/tasks e checkpoints compiláveis:** todos os testes `cmd/server` compilam juntos no mesmo pacote; as tasks que escrevem `cmd/server/main.go` são encadeadas por dependência explícita. Para não commitar estados que não compilam (testes que referenciam símbolos ainda inexistentes), os pares teste+implementação (Tasks 1+3, 2+4, 7+8, 11+12) são commitados em **um único commit contendo teste+implementação** após o Verify da implementação passar; o RED fica como evidência local no report. Todo estado commitado compila e passa.
+8. **Gate T82:** regressão por pacote com timeout no Windows (não `go test ./...`), JetStream descartável com e sem `AI_MULTIMODAL_TEST_NATS_URL`, lint pela **exceção explícita e documentada aprovada pelo dono**: `staticcheck -checks=U1000` (mesma abordagem da V6 mergeada) aceitando somente o baseline pré-existente documentado, porque o lint completo (`golangci-lint`) é inviável neste ambiente (v1.64.8 incompatível com Go 1.27.4; CI Linux não roda `golangci-lint`); `git diff --check` no intervalo `feat/ai-multimodal-f0-fundacao...HEAD` e revisão do diff pelo `revisor-senior` antes do merge na branch da F0. Suíte Linux completa roda no CI do PR final F0→main.
+9. **Asserções fortes de integração:** no escalonamento, o store de teste conta tentativas de `Upload` e o teste exige zero tentativas (storage vazio no fim não exclui upload+delete); na rajada, o teste confirma via `ConsumerInfo` do JetStream que a segunda entrega está pendente de ACK (`NumAckPending == 2`, `NumPending == 0`) antes de liberar a primeira, em vez de depender de espera fixa de 200 ms.
 
 ## Cobertura spec V7 × tasks
 
@@ -48,16 +49,17 @@
 | T78/T79 — `botResponseTimeout`, `botResponseSendInput`, `botResponseCallbackWithTimeout`, `botResponseCallback`; substituir closure inline; prazo total e resultado vazio/escalado/nil não enviado | 2 (teste), 4 (helpers), 5 (substituição); 9 e 10 exercitam o callback real |
 | T79/T80 — envio texto+anexos, `ContentType` texto ou primeiro anexo válido, `Metadata` preservado | 2 (unit), 9 (integração só-anexos) |
 | T80 — `SetMultimodalDeps` com falha no boot, `botService.SetMediaSigner`, única inicialização de `mediaStore` | 6 (+ verificação estática; 9 depende do wiring do use case) |
-| T81 — integração dois estilos até `PublishOutbound` com URL durável/objeto existente/auditoria; escalonamento sem objetos/outbound; JetStream quando `AI_MULTIMODAL_TEST_NATS_URL` | 9 |
-| T81 — rajada mesma conversa bot não-custom preserva janela de contexto | 10 |
-| Achado 1 — rota publicada `/api/v1/ai/generate-response` testada pelo router; sem alias | 7 (teste), 8 (mantém rota; wiring do servidor) |
+| T81 — integração dois estilos até `PublishOutbound` com URL durável/objeto existente/auditoria; escalonamento sem objetos/outbound e com zero tentativas de upload; JetStream quando `AI_MULTIMODAL_TEST_NATS_URL` | 9 |
+| T81 — rajada mesma conversa bot não-custom preserva janela de contexto (com `NumAckPending == 2` via JetStream antes de liberar a primeira) | 10 |
+| Achado 1 — rota publicada `/api/v1/ai/generate-response` testada pelo registro de produção (`registerAIRoutes`) + `Authenticate()`/`RequireScope(ScopeAiUse)` reais; sem alias | 7 (teste), 8 (`registerAIRoutes` + `newHTTPServer`) |
 | Achado 2 — prazo HTTP preserva margem de escrita sem reduzir orçamento NATS | 7 (teste), 8 (`newHTTPServer` + wrapper); 2 (constante < AckWait) |
+| Achado 1 do revisor r1 — `ctx` do callback propagado até a consulta de credenciais de bots nativos (extensão de escopo autorizada) | 11 (teste de cancelamento), 12 (`ai_provider.go`, `generate_ai_response.go`, `bot.go` + chamadas de teste) |
 | Fix Chat `text` vazio (decisão do dono) | 1 (teste), 3 (`custom_types.go`), 9 (asserta wire sem `"text":""`) |
-| T82 — gate final global + lint | Seção "Gate final (T82)" |
+| T82 — gate final global + lint (exceção U1000 aprovada pelo dono) | Seção "Gate final (T82)" |
 
 ## Arquivos e execução
 
-Todos os caminhos são relativos à raiz do worktree. Cada task escreve exatamente um arquivo. Ordem das tasks de `cmd/server` no grafo: 2 (teste RED) → 4 (helpers) → 5 (closure) → 6 (wiring) → 7 (teste RED de servidor) → 8 (`newHTTPServer`) → 9/10 (integração/burst). O pacote `internal/adapters/ai/openai` tem 1 (teste RED) → 3 (impl).
+Todos os caminhos são relativos à raiz do worktree. Cada task escreve somente os arquivos listados em `Files:`; a Task 12 é a única task multi-arquivo, autorizada como extensão de escopo por ser uma mudança de assinatura compartilhada entre pacotes e é commitada junto com o teste da Task 11 num único commit. Ordem das tasks de `cmd/server` no grafo: 2 (teste RED) → 4 (helpers) → 5 (closure) → 6 (wiring) → 7 (teste RED de servidor) → 8 (`newHTTPServer` + `registerAIRoutes`) → 9/10 (integração/burst); 11 (teste RED de cancelamento) → 12 (propagação de ctx) pode ser despachada assim que a Task 4 fechar. O pacote `internal/adapters/ai/openai` tem 1 (teste RED) → 3 (impl). Pares teste+implementação commitados juntos: 1+3, 2+4, 7+8, 11+12.
 
 **Notação das interfaces:** `Req` = `*nats.BotResponseRequest`; `Result` = `*usecase.GenerateAIResponseOutput`; `Handler` = `nats.BotResponseHandler`; `UC` = `*usecase.GenerateAIResponseUseCase`; `SendUC` = `*usecase.SendMessageUseCase`. Abreviações do plano, não aliases.
 
@@ -76,7 +78,7 @@ Todos os caminhos são relativos à raiz do worktree. Cada task escreve exatamen
 
 **Verify:** `go test ./internal/adapters/ai/openai -run '^TestV6ChatInput$' -count=1 -v` — Expected: FAIL em runtime (assert.Equal da imagem recebe `"text": ""` extra no mapa decodificado). RED baseline desta task; Task 3 fecha.
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Par teste+implementação com a Task 3: o arquivo fica sem commit após esta task (o RED é evidência local registrada no report); o controller atualiza o code graph index e commita `internal/adapters/ai/openai/input_chat_test.go` + `internal/adapters/ai/openai/custom_types.go` em um único commit após o Verify da Task 3 passar (ver Global Constraints, protocolo por task).
 
 **Interfaces:**
 - Consumes: `v6ciPart`, `v6ciRequest`, `newV6CIProvider` existentes no arquivo.
@@ -118,7 +120,7 @@ Expected: FAIL — `imagem_url_sem_get` (e áudio/PDF) falha porque `v6ciPart` a
 
 **Verify:** `go test ./cmd/server -run '^TestBotResponse' -count=1 -v` — Expected: FAIL [build failed] (`undefined: botResponseSendInput`, `undefined: botResponseCallbackWithTimeout`, `undefined: botResponseCallback`, `undefined: botResponseTimeout`). RED baseline desta task; Task 4 fecha.
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Par teste+implementação com a Task 4: o arquivo fica sem commit após esta task (o RED é evidência local registrada no report); o controller atualiza o code graph index e commita `cmd/server/bot_response_callback_test.go` + `cmd/server/main.go` em um único commit após o Verify da Task 4 passar (ver Global Constraints, protocolo por task).
 
 **Interfaces:**
 - Consumes: `usecase.NewGenerateAIResponseUseCase`/`SetMultimodalDeps`, `usecase.NewSendMessageUseCase`, `service.SetCustomProviderBuilder`, `testutil.NewMockProducer`, `nats.BotResponseRequest`.
@@ -430,7 +432,7 @@ Expected: FAIL [build failed] — `undefined: botResponseSendInput` (e demais he
 
 **Verify:** `go test ./internal/adapters/ai/openai/... -count=1 -timeout 300s` — Expected: PASS (inclui `TestV6Content` e `TestV6ChatInput` emendado; 302+ testes do pacote). Também `go test ./internal/adapters/ai/openai -run '^TestV6(ChatInput|Content|Bodies|Wire|Retry|CompleteChat)$' -count=1` → PASS.
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Par teste+implementação com a Task 1: após o Verify passar, o controller atualiza o code graph index e commita `internal/adapters/ai/openai/input_chat_test.go` (Task 1) + `internal/adapters/ai/openai/custom_types.go` (Task 3) em um único commit, garantindo estado compilável; envia o par ao `revisor-pleno` (fallback `revisor-senior`).
 
 **Interfaces:**
 - Consumes: `customChatPart`, `chatPartsContent`, `customResponsesPart.MarshalJSON` (precedente).
@@ -485,7 +487,7 @@ Expected: PASS (Task 1 fica verde; `TestV6Content`, `TestV6Bodies`, `TestV6Wire`
 
 **Verify:** `go test ./cmd/server -run '^TestBotResponse' -count=1 -v` — Expected: PASS; `go test ./cmd/server -run '^$' -count=1` → exit 0 (compila o pacote e os testes sem executar).
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Par teste+implementação com a Task 2: após o Verify passar, o controller atualiza o code graph index e commita `cmd/server/bot_response_callback_test.go` (Task 2) + `cmd/server/main.go` (Task 4) em um único commit, garantindo estado compilável; envia o par ao `revisor-pleno` (fallback `revisor-senior`).
 
 **Interfaces:**
 - Consumes: `usecase.GenerateAIResponseUseCase`, `usecase.GenerateAIResponseOutput`, `usecase.SendMessageUseCase`, `usecase.SendMessageInput`, `usecase.AttachmentInput`, `nats.BotResponseRequest`, `nats.BotResponseHandler`, `entity.SenderTypeBot`, `entity.ContentTypeText`, `entity.ContentType`, `fmt`, `time`, `context` (já importados em `main.go`).
@@ -596,7 +598,7 @@ Expected: PASS (Tasks 2 fechada; `TestBotResponseSendInput`, `TestBotResponseCal
 
 **Verify:** `go test ./cmd/server -count=1 -timeout 180s` → PASS; `rg -n 'SubscribeBotResponse\(ctx, func' cmd/server/main.go` → exit 1 (nenhuma closure inline); `rg -n 'SubscribeBotResponse\(ctx, botResponseCallback\(generateAIResponseUC, sendMessageUC\)\)' cmd/server/main.go` → 1 ocorrência.
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Task isolada (não pareada): o implementador deixa o arquivo sem stage/commit; o controller atualiza o code graph index e commita somente `cmd/server/main.go` após o Verify passar.
 
 **Interfaces:**
 - Consumes: `botResponseCallback` (Task 4), `generateAIResponseUC`, `sendMessageUC`, `aiConsumer.SubscribeBotResponse` (F0).
@@ -633,7 +635,7 @@ Expected: PASS. Confirmar ausência da closure inline e presença de `botRespons
 
 **Verify:** `go test ./cmd/server -run '^$' -count=1` → exit 0 (compila); `go test ./cmd/server -count=1 -timeout 180s` → PASS; `rg -n 'mediaStore := buildMediaStore\(\)' cmd/server/main.go` → 1 ocorrência; `rg -n 'SetMultimodalDeps\(messageRepo, mediaStore, mediaSigner, aiEgressPolicy, mediaPublicBaseURL\(\)\)' cmd/server/main.go` → 1 ocorrência; `rg -n 'botService\.SetMediaSigner\(mediaSigner, mediaPublicBaseURL\(\)\)' cmd/server/main.go` → 1 ocorrência.
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Task isolada (não pareada): o implementador deixa o arquivo sem stage/commit; o controller atualiza o code graph index e commita somente `cmd/server/main.go` após o Verify passar.
 
 **Interfaces:**
 - Consumes: `generateAIResponseUC` (linha 487), `botService` (linha 499), `messageRepo` (`*database.MessageRepository`, já implementa `FindMessageConversationID` pela V4/Task 49), `mediaStore` (linha 584), `mediaSigner` (linha 450), `aiEgressPolicy` (linha 252), `mediaPublicBaseURL()` (`inbound_media.go:43`).
@@ -673,13 +675,13 @@ Expected: PASS. Confirmar por `rg` as três ocorrências únicas listadas no Ver
 **Files:**
 - Create: `cmd/server/server_wiring_test.go`
 
-**Verify:** `go test ./cmd/server -run '^Test(NewHTTPServer|PublishedAIRoute|HTTPGenerateResponse)' -count=1 -v` — Expected: FAIL [build failed] (`undefined: newHTTPServer`). RED baseline desta task; Task 8 fecha.
+**Verify:** `go test ./cmd/server -run '^Test(NewHTTPServer|PublishedAIRoute|HTTPGenerateResponse)' -count=1 -v` — Expected: FAIL [build failed] (`undefined: newHTTPServer`, `undefined: registerAIRoutes`). RED baseline desta task; Task 8 fecha.
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Par teste+implementação com a Task 8: o arquivo fica sem commit após esta task (o RED é evidência local registrada no report); o controller atualiza o code graph index e commita `cmd/server/server_wiring_test.go` + `cmd/server/main.go` em um único commit após o Verify da Task 8 passar (ver Global Constraints, protocolo por task).
 
 **Interfaces:**
-- Consumes: `newHTTPServer(addr string, handler http.Handler) *http.Server` (a produzir na Task 8), `handlers.NewAIHandler`, `handlers.WithAIGenerateWriteBudget` (via `newHTTPServer`), `usecase.NewGenerateAIResponseUseCase`, `usecase.SetMultimodalDeps`, `middleware.TenantIDKey`, `storage.NewMediaSigner`, `testutil.NewMockProducer`, `service.SetCustomProviderBuilder`.
-- Produces: prova de (a) `newHTTPServer` preserva `ReadTimeout=15s`, `WriteTimeout=15s`, `IdleTimeout=60s` e aplica o wrapper à rota publicada; (b) `POST /api/v1/ai/generate-response` pelo router real retorna 200 com anexo assinado (`sig=`/`exp=`, MIME `image/png`) e `POST /api/v1/ai/generate` retorna 404 (sem alias); (c) com `WriteTimeout=1s` e provider bloqueante que ignora ctx, o handler responde `502 BAD_GATEWAY` sanitizado (`"AI generation timed out or was canceled"`) antes do deadline de escrita, com o cliente lendo a resposta (margem preservada).
+- Consumes: `newHTTPServer(addr string, handler http.Handler) *http.Server` e `registerAIRoutes(protected *gin.RouterGroup, authMiddleware *middleware.AuthMiddleware, aiHandler *handlers.AIHandler, botHandler *handlers.BotHandler)` (ambos produzidos na Task 8), `handlers.NewAIHandler`, `handlers.NewBotHandler`, `handlers.WithAIGenerateWriteBudget` (via `newHTTPServer`), `usecase.NewGenerateAIResponseUseCase`, `usecase.SetMultimodalDeps`, `service.NewAuthService`/`Login` com `testutil.NewMockUserRepository`, `middleware.NewAuthMiddleware`/`Authenticate` e `RequireScope(ScopeAiUse)` reais, `storage.NewMediaSigner`, `testutil.NewMockProducer`, `service.SetCustomProviderBuilder`.
+- Produces: prova de (a) `newHTTPServer` preserva `ReadTimeout=15s`, `WriteTimeout=15s`, `IdleTimeout=60s` e aplica o wrapper à rota publicada; (b) `POST /api/v1/ai/generate-response` pelo registro de produção (`registerAIRoutes` chamado pelo `main`) atrás do grupo protegido real (`Authenticate()` + `RequireScope(ScopeAiUse)`) com JWT retorna 200 com anexo assinado (`sig=`/`exp=`, MIME `image/png`) e `POST /api/v1/ai/generate` retorna 404 (sem alias); (c) com `WriteTimeout=1s` e provider bloqueante que ignora ctx, o handler responde `502 BAD_GATEWAY` sanitizado (`"AI generation timed out or was canceled"`) antes do deadline de escrita, com o cliente lendo a resposta (margem preservada).
 
 - [ ] **Step 1: Criar o arquivo de teste**
 
@@ -705,10 +707,12 @@ import (
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/egress"
+	"github.com/msgfy/linktor/internal/infrastructure/config"
 	"github.com/msgfy/linktor/internal/infrastructure/storage"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 )
 
 type v7swMessageRepo struct{ repository.MessageRepository }
@@ -812,16 +816,41 @@ func v7swHandler(t *testing.T) *handlers.AIHandler {
 	return handlers.NewAIHandler(nil, nil, uc, nil, nil, nil, egress.Policy{})
 }
 
-func v7swRouter(h *handlers.AIHandler) *gin.Engine {
+func v7swAuth(t *testing.T) (*service.AuthService, string) {
+	t.Helper()
+	userRepo := testutil.NewMockUserRepository()
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
+	require.NoError(t, err)
+	user := &entity.User{
+		ID: "user-1", TenantID: "tenant-1", Email: "admin@test.com",
+		PasswordHash: string(hash), Name: "Admin", Role: entity.UserRoleAdmin, Status: entity.UserStatusActive,
+	}
+	userRepo.Users[user.ID] = user
+	authService := service.NewAuthService(userRepo, &config.JWTConfig{
+		Secret:          "test-secret-key-for-jwt-signing",
+		AccessTokenTTL:  15,
+		RefreshTokenTTL: 168,
+		Issuer:          "linktor-test",
+	})
+	login, err := authService.Login(t.Context(), "admin@test.com", "password123")
+	require.NoError(t, err)
+	return authService, login.AccessToken
+}
+
+func v7swRouter(t *testing.T, h *handlers.AIHandler) (*gin.Engine, string) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(gin.Recovery())
+	authService, token := v7swAuth(t)
+	authMiddleware := middleware.NewAuthMiddleware(authService, nil)
 	api := router.Group("/api/v1")
-	api.Use(func(c *gin.Context) { c.Set(middleware.TenantIDKey, "tenant-1") })
-	ai := api.Group("/ai")
-	// Same published registration as cmd/server/main.go:1556.
-	ai.POST("/generate-response", h.GenerateResponse)
-	return router
+	protected := api.Group("")
+	protected.Use(authMiddleware.Authenticate())
+	// Production route registration (same function cmd/server/main.go calls),
+	// including the ai:use scope gate on the protected group.
+	registerAIRoutes(protected, authMiddleware, h, handlers.NewBotHandler(nil))
+	return router, token
 }
 
 func TestNewHTTPServer_PreservesTimeoutsAndWrapsRouter(t *testing.T) {
@@ -843,14 +872,24 @@ func TestPublishedAIRoute_GenerateResponseAndNoAlias(t *testing.T) {
 	service.SetCustomProviderBuilder(func(*entity.Bot) service.AIProvider { return v7swProvider{} })
 	t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
 	h := v7swHandler(t)
-	srv := newHTTPServer("", v7swRouter(h))
+	router, token := v7swRouter(t, h)
+	srv := newHTTPServer("", router)
 	ts := httptest.NewUnstartedServer(srv.Handler)
 	ts.Start()
 	t.Cleanup(ts.Close)
 
 	const reqBody = `{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":"analise","bot_id":"bot-1"}`
-	resp, err := ts.Client().Post(ts.URL+"/api/v1/ai/generate-response", "application/json", strings.NewReader(reqBody))
-	require.NoError(t, err)
+	do := func(path string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(reqBody))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := ts.Client().Do(req)
+		require.NoError(t, err)
+		return resp
+	}
+	resp := do("/api/v1/ai/generate-response")
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var envelope struct {
@@ -869,8 +908,7 @@ func TestPublishedAIRoute_GenerateResponseAndNoAlias(t *testing.T) {
 	assert.Contains(t, envelope.Data.Attachments[0].URL, "exp=")
 	assert.Equal(t, "image/png", envelope.Data.Attachments[0].MimeType)
 
-	alias, err := ts.Client().Post(ts.URL+"/api/v1/ai/generate", "application/json", strings.NewReader(reqBody))
-	require.NoError(t, err)
+	alias := do("/api/v1/ai/generate")
 	defer alias.Body.Close()
 	assert.Equal(t, http.StatusNotFound, alias.StatusCode, "contract is aligned to the published route; no alias")
 }
@@ -884,7 +922,8 @@ func TestHTTPGenerateResponse_TimeoutWritesWithinMargin(t *testing.T) {
 	t.Cleanup(func() { service.SetCustomProviderBuilder(nil) })
 
 	h := v7swHandler(t)
-	srv := newHTTPServer("", v7swRouter(h))
+	router, token := v7swRouter(t, h)
+	srv := newHTTPServer("", router)
 	ts := httptest.NewUnstartedServer(srv.Handler)
 	ts.Config.WriteTimeout = time.Second
 	ts.Config.ReadTimeout = 15 * time.Second
@@ -900,8 +939,12 @@ func TestHTTPGenerateResponse_TimeoutWritesWithinMargin(t *testing.T) {
 
 	client := ts.Client()
 	client.Timeout = 3 * time.Second
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ai/generate-response", strings.NewReader(`{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":"analise","bot_id":"bot-1"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
 	start := time.Now()
-	resp, err := client.Post(ts.URL+"/api/v1/ai/generate-response", "application/json", strings.NewReader(`{"message_id":"msg-1","conversation_id":"conv-1","channel_id":"ch-1","content":"analise","bot_id":"bot-1"}`))
+	resp, err := client.Do(req)
 	require.NoError(t, err, "client must read the 502 before the server WriteTimeout")
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusBadGateway, resp.StatusCode)
@@ -923,7 +966,7 @@ func TestHTTPGenerateResponse_TimeoutWritesWithinMargin(t *testing.T) {
 - [ ] **Step 2: Rodar o Verify e registrar o RED**
 
 Run: `go test ./cmd/server -run '^Test(NewHTTPServer|PublishedAIRoute|HTTPGenerateResponse)' -count=1 -v`
-Expected: FAIL [build failed] — `undefined: newHTTPServer`.
+Expected: FAIL [build failed] — `undefined: newHTTPServer`, `undefined: registerAIRoutes`.
 
 ---
 
@@ -931,24 +974,58 @@ Expected: FAIL [build failed] — `undefined: newHTTPServer`.
 
 > **Execution:** non-blocking — level 6 of the dependency graph. 1 task, one subagent, dispatched as soon as its dependency is approved and committed.
 
-### Task 8: Extrair `newHTTPServer` e instalar `WithAIGenerateWriteBudget` mantendo os timeouts
+### Task 8: Extrair `registerAIRoutes` e `newHTTPServer`, instalar `WithAIGenerateWriteBudget` mantendo os timeouts
 
 **Depends on:** [7]
 
 **Files:**
+- Modify: `cmd/server/main.go:1544-1559` — extrair o bloco do grupo `/ai` para `func registerAIRoutes(protected *gin.RouterGroup, authMiddleware *middleware.AuthMiddleware, aiHandler *handlers.AIHandler, botHandler *handlers.BotHandler)` e chamá-la no `main`.
 - Modify: `cmd/server/main.go:1829-1836` — substituir o literal `&http.Server{...}` por `newHTTPServer(fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port), router)` e adicionar `newHTTPServer` (ex.: antes de `buildMediaStore`).
 
-**Verify:** `go test ./cmd/server -run '^Test(NewHTTPServer|PublishedAIRoute|HTTPGenerateResponse)' -count=1 -v` → PASS; `go test ./cmd/server -run '^$' -count=1` → exit 0 (compila); `rg -n 'Handler:\s+handlers\.WithAIGenerateWriteBudget\(handler\)' cmd/server/main.go` → 1 ocorrência; `rg -n 'WriteTimeout:\s+15 \* time\.Second' cmd/server/main.go` → 1; `rg -n 'ReadTimeout:\s+15 \* time\.Second' cmd/server/main.go` → 1; `rg -n 'IdleTimeout:\s+60 \* time\.Second' cmd/server/main.go` → 1; `rg -n 'ai\.POST\("/generate-response"' cmd/server/main.go` → 1; `rg -n 'ai\.POST\("/generate"' cmd/server/main.go` → exit 1. Orçamento NATS intacto: `git diff -- internal/infrastructure/nats` → vazio.
+**Verify:** `go test ./cmd/server -run '^Test(NewHTTPServer|PublishedAIRoute|HTTPGenerateResponse)' -count=1 -v` → PASS; `go test ./cmd/server -run '^$' -count=1` → exit 0 (compila); `rg -n 'func registerAIRoutes\(' cmd/server/main.go` → 1 ocorrência; `rg -n 'registerAIRoutes\(protected, authMiddleware, aiHandler, botHandler\)' cmd/server/main.go` → 1; `rg -n 'Handler:\s+handlers\.WithAIGenerateWriteBudget\(handler\)' cmd/server/main.go` → 1 ocorrência; `rg -n 'WriteTimeout:\s+15 \* time\.Second' cmd/server/main.go` → 1; `rg -n 'ReadTimeout:\s+15 \* time\.Second' cmd/server/main.go` → 1; `rg -n 'IdleTimeout:\s+60 \* time\.Second' cmd/server/main.go` → 1; `rg -n 'ai\.POST\("/generate-response"' cmd/server/main.go` → 1; `rg -n 'ai\.POST\("/generate"' cmd/server/main.go` → exit 1. Orçamento NATS intacto: `git diff -- internal/infrastructure/nats` → vazio (árvore de trabalho) e `git diff feat/ai-multimodal-f0-fundacao...HEAD -- internal/infrastructure/nats` → vazio (histórico).
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Par teste+implementação com a Task 7: após o Verify passar, o controller atualiza o code graph index e commita `cmd/server/server_wiring_test.go` (Task 7) + `cmd/server/main.go` (Task 8) em um único commit, garantindo estado compilável; envia o par ao `revisor-pleno` (fallback `revisor-senior`).
 
 **Interfaces:**
-- Consumes: `handlers.WithAIGenerateWriteBudget` (V4, disponível em F0), `handlers`/`http` já importados em `main.go`, `router`, `cfg.Server.Host`, `cfg.Server.Port`.
-- Produces: `func newHTTPServer(addr string, handler http.Handler) *http.Server` com `Addr: addr`, `Handler: handlers.WithAIGenerateWriteBudget(handler)`, `ReadTimeout: 15 * time.Second`, `WriteTimeout: 15 * time.Second`, `IdleTimeout: 60 * time.Second`. Mantém a rota publicada e o orçamento NATS (fora do wrapper HTTP) inalterados.
+- Consumes: `handlers.WithAIGenerateWriteBudget` (V4, disponível em F0), `handlers`/`http`/`gin`/`middleware` já importados em `main.go`, `router`, `protected`, `authMiddleware`, `aiHandler`, `botHandler`, `cfg.Server.Host`, `cfg.Server.Port`.
+- Produces: `func registerAIRoutes(protected *gin.RouterGroup, authMiddleware *middleware.AuthMiddleware, aiHandler *handlers.AIHandler, botHandler *handlers.BotHandler)` com o grupo `/ai`, o middleware `RequireScope(ScopeAiUse)` e a rota publicada `POST /generate-response` (sem alias), compartilhada entre `main` e o teste; `func newHTTPServer(addr string, handler http.Handler) *http.Server` com `Addr: addr`, `Handler: handlers.WithAIGenerateWriteBudget(handler)`, `ReadTimeout: 15 * time.Second`, `WriteTimeout: 15 * time.Second`, `IdleTimeout: 60 * time.Second`. Mantém a rota publicada e o orçamento NATS (fora do wrapper HTTP) inalterados.
 
-- [ ] **Step 1: Adicionar `newHTTPServer` e usar no `main`**
+- [ ] **Step 1: Extrair `registerAIRoutes`, adicionar `newHTTPServer` e usar no `main`**
 
-Adicionar a função (por exemplo, logo antes de `func buildMediaStore`):
+Adicionar `registerAIRoutes` (por exemplo, logo antes de `func newHTTPServer`):
+
+```go
+// registerAIRoutes mounts the AI endpoints on the protected API group. The
+// production router and the server wiring test share this registration so the
+// published route and its ai:use scope gate are exercised through the real
+// middleware chain.
+func registerAIRoutes(protected *gin.RouterGroup, authMiddleware *middleware.AuthMiddleware, aiHandler *handlers.AIHandler, botHandler *handlers.BotHandler) {
+	ai := protected.Group("/ai")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	ai.Use(authMiddleware.RequireScope(middleware.ScopeAiUse))
+	{
+		ai.GET("/providers", aiHandler.ListProviders)
+		ai.POST("/custom-models", botHandler.CustomModels)
+		ai.GET("/providers/:provider/models", aiHandler.GetModels)
+		ai.POST("/complete", aiHandler.Complete)
+		ai.POST("/providers/:provider/validate", aiHandler.ValidateProviderModels)
+		ai.POST("/classify-intent", aiHandler.ClassifyIntent)
+		ai.POST("/analyze-sentiment", aiHandler.AnalyzeSentiment)
+		ai.POST("/generate-response", aiHandler.GenerateResponse)
+		ai.POST("/analyze-message", aiHandler.AnalyzeMessage)
+		ai.POST("/escalate", aiHandler.Escalate)
+	}
+}
+```
+
+E substituir o bloco `// AI` em `cmd/server/main.go:1544-1559` por:
+
+```go
+			// AI
+			registerAIRoutes(protected, authMiddleware, aiHandler, botHandler)
+```
+
+Adicionar a função `newHTTPServer` (por exemplo, logo antes de `func buildMediaStore`):
 
 ```go
 // newHTTPServer builds the production HTTP server. WithAIGenerateWriteBudget
@@ -974,12 +1051,12 @@ E substituir em `cmd/server/main.go:1830-1836`:
 	srv := newHTTPServer(fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port), router)
 ```
 
-A rota em `cmd/server/main.go:1556` permanece `ai.POST("/generate-response", aiHandler.GenerateResponse)`; nenhum alias é criado.
+A rota em `cmd/server/main.go:1556` permanece `ai.POST("/generate-response", aiHandler.GenerateResponse)` dentro de `registerAIRoutes`; nenhum alias é criado.
 
 - [ ] **Step 2: Rodar o Verify**
 
 Run: `go test ./cmd/server -run '^Test(NewHTTPServer|PublishedAIRoute|HTTPGenerateResponse)' -count=1 -v`
-Expected: PASS (Tasks 7 fechada; rota publicada 200, alias 404, timeout com margem, timeouts preservados).
+Expected: PASS (Tasks 7 fechada; rota publicada 200 pelo registro de produção com auth real, alias 404, timeout com margem, timeouts preservados).
 
 ---
 
@@ -996,11 +1073,11 @@ Expected: PASS (Tasks 7 fechada; rota publicada 200, alias 404, timeout com marg
 
 **Verify:** `go test ./cmd/server -run '^TestGenerateAIResponse_Integration' -count=1 -timeout 180s -v` (sem `AI_MULTIMODAL_TEST_NATS_URL`) → PASS, com `TestGenerateAIResponse_Integration` (Chat e Responses, callback real direto) e `TestGenerateAIResponse_IntegrationEscalation`; com `AI_MULTIMODAL_TEST_NATS_URL` apontando para `nats-server -js` descartável → PASS com entrega real via `SubscribeBotResponse` (script no Gate final).
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Task isolada (não pareada): o implementador deixa o arquivo sem stage/commit; o controller atualiza o code graph index e commita somente `cmd/server/multimodal_integration_test.go` após o Verify passar.
 
 **Interfaces:**
 - Consumes: `botResponseCallback` (Task 4), `buildCustomAIProvider`, `service.SetCustomProviderBuilder`, `usecase.NewGenerateAIResponseUseCase`/`SetMultimodalDeps`, `usecase.NewSendMessageUseCase`, `storage.NewMediaSigner`, `media.ProxyURL`, `storage.MediaKeyFromURL`, `testutil.NewMockProducer`, `nats.NewClient`/`NewAIConsumer`/`SubscribeBotResponse`/`NewProducer`/`PublishBotResponse`, `config.NATSConfig`, `jetstream.WithPurgeSubject`, `entity.CustomAPIStyleChatCompletions`/`CustomAPIStyleResponses`.
-- Produces: (a) para cada estilo, request ao endpoint custom contém `"type":"image_url"`/`"type":"input_image"` com URL de entrada assinada (`sig=`/`exp=`) e mídia sem `"text":""`; (b) `PublishOutbound` capturado pelo `MockProducer` traz `ContentType="image"`, `Content=""`, anexo `image/png` com URL durável sem assinatura; (c) o objeto existe no storage sob a key extraída da URL; (d) a mensagem persistida e `promptData["output_attachments"]` referenciam a mesma URL durável, e o prompt da auditoria não contém `sig=`/`exp=`; (e) escalonamento não grava objetos, não publica outbound, não cria mensagem e não referencia `output_attachments`; (f) quando `AI_MULTIMODAL_TEST_NATS_URL` está definido, a entrega acontece pela inscrição real `SubscribeBotResponse` com ACK confirmado e cleanup de consumer/subject.
+- Produces: (a) para cada estilo, request ao endpoint custom contém `"type":"image_url"`/`"type":"input_image"` com URL de entrada assinada (`sig=`/`exp=`) e mídia sem `"text":""`; (b) `PublishOutbound` capturado pelo `MockProducer` traz `ContentType="image"`, `Content=""`, anexo `image/png` com URL durável sem assinatura; (c) o objeto existe no storage sob a key extraída da URL; (d) a mensagem persistida e `promptData["output_attachments"]` referenciam a mesma URL durável, e o prompt da auditoria não contém `sig=`/`exp=`; (e) escalonamento não grava objetos, **não tenta nenhum upload (`uploadCount() == 0`, não apenas storage vazio no fim)**, não publica outbound, não cria mensagem e não referencia `output_attachments`; (f) quando `AI_MULTIMODAL_TEST_NATS_URL` está definido, a entrega acontece pela inscrição real `SubscribeBotResponse` com ACK confirmado e cleanup de consumer/subject.
 
 - [ ] **Step 1: Criar o arquivo de teste**
 
@@ -1141,13 +1218,15 @@ func (r *v7intResponseRepo) lastResponse() *entity.AIResponse {
 }
 
 type v7intStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
+	mu             sync.Mutex
+	objects        map[string][]byte
+	uploadAttempts int
 }
 
 func (s *v7intStore) Upload(_ context.Context, key string, data []byte, _ string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.uploadAttempts++
 	if s.objects == nil {
 		s.objects = map[string][]byte{}
 	}
@@ -1174,6 +1253,12 @@ func (s *v7intStore) objectCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.objects)
+}
+
+func (s *v7intStore) uploadCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.uploadAttempts
 }
 
 func (s *v7intStore) object(key string) ([]byte, bool) {
@@ -1389,6 +1474,7 @@ func TestGenerateAIResponse_IntegrationEscalation(t *testing.T) {
 	defer cancel()
 	require.NoError(t, f.callback(ctx, f.req))
 
+	assert.Zero(t, f.store.uploadCount(), "escalated result must not attempt any upload")
 	assert.Zero(t, f.store.objectCount())
 	assert.Empty(t, f.producer.OutboundMessages)
 	f.msgRepo.mu.Lock()
@@ -1420,13 +1506,13 @@ Expected: PASS com entrega via `SubscribeBotResponse` real e ACKs confirmados.
 **Files:**
 - Create: `cmd/server/multimodal_burst_test.go`
 
-**Verify:** sem `AI_MULTIMODAL_TEST_NATS_URL`: `go test ./cmd/server -run '^TestGenerateAIResponse_IntegrationSameConversationBurst$' -count=1 -v` → PASS (skip por variável ausente). Com `AI_MULTIMODAL_TEST_NATS_URL` em `nats-server -js` descartável: `go test ./cmd/server -run '^TestGenerateAIResponse_IntegrationSameConversationBurst$' -count=1 -timeout 180s -v` → PASS (duas entregas pendentes na mesma conversa processadas em série, janela com `native-1` e `native-2`).
+**Verify:** sem `AI_MULTIMODAL_TEST_NATS_URL`: `go test ./cmd/server -run '^TestGenerateAIResponse_IntegrationSameConversationBurst$' -count=1 -v` → PASS (skip por variável ausente). Com `AI_MULTIMODAL_TEST_NATS_URL` em `nats-server -js` descartável: `go test ./cmd/server -run '^TestGenerateAIResponse_IntegrationSameConversationBurst$' -count=1 -timeout 180s -v` → PASS (duas entregas na mesma conversa processadas em série; a segunda confirmada como pendente de ACK via JetStream antes de liberar a primeira; janela com `native-1` e `native-2`).
 
-**Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
+**Commit (controller only):** Task isolada (não pareada): o implementador deixa o arquivo sem stage/commit; o controller atualiza o code graph index e commita somente `cmd/server/multimodal_burst_test.go` após o Verify passar.
 
 **Interfaces:**
 - Consumes: `botResponseCallback` (Task 4), `nats.NewClient`/`NewAIConsumer`/`SubscribeBotResponse`/`NewProducer`/`PublishBotResponse`, `config.NATSConfig`, `jetstream.WithPurgeSubject`, `service.NewAIProviderFactory().Register`, `service.NewConversationContextService`, `usecase.NewGenerateAIResponseUseCase`/`SetMultimodalDeps`, `testutil.NewMockProducer`, `entity.AIProviderOpenAI`.
-- Produces: prova de que a serialização por conversa do consumidor (V5) preserva a janela de contexto para bot não-custom: a segunda resposta não entra em `Update` enquanto a primeira está bloqueada; depois da liberação, a janela tem exatamente `native-1` e `native-2` na ordem.
+- Produces: prova de que a serialização por conversa do consumidor (V5) preserva a janela de contexto para bot não-custom: antes de liberar a primeira entrega, o JetStream confirma que a segunda está entregue e pendente de ACK (`NumAckPending == 2`, `NumPending == 0`), sem nenhum `Update` da segunda; depois da liberação, a janela tem exatamente `native-1` e `native-2` na ordem.
 
 - [ ] **Step 1: Criar o arquivo de teste**
 
@@ -1602,6 +1688,8 @@ func TestGenerateAIResponse_IntegrationSameConversationBurst(t *testing.T) {
 		done <- err
 		return err
 	}))
+	consumer, err := client.JetStream().Consumer(ctx, nats.StreamAI, nats.ConsumerAIResponder)
+	require.NoError(t, err)
 
 	producer := nats.NewProducer(client)
 	publish := func(id string) {
@@ -1623,12 +1711,16 @@ func TestGenerateAIResponse_IntegrationSameConversationBurst(t *testing.T) {
 	publish("native-1")
 	expectUpdate("native-1")
 	publish("native-2")
+	// Confirm through JetStream that the second delivery is in-flight and
+	// awaiting ACK while the first callback is still blocked on the release.
+	require.Eventually(t, func() bool {
+		info, err := consumer.Info(ctx)
+		return err == nil && info != nil && info.NumAckPending == 2 && info.NumPending == 0
+	}, 5*time.Second, 20*time.Millisecond, "second delivery must be pending ACK while the first is blocked")
 	select {
 	case got := <-repo.updating:
 		t.Fatalf("second response updated the context before the first finished: %s", got)
-	case <-time.After(200 * time.Millisecond):
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	default:
 	}
 	releaseFirst()
 	expectUpdate("native-2")
@@ -1640,8 +1732,6 @@ func TestGenerateAIResponse_IntegrationSameConversationBurst(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	consumer, err := client.JetStream().Consumer(ctx, nats.StreamAI, nats.ConsumerAIResponder)
-	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		info, err := consumer.Info(ctx)
 		return err == nil && info != nil && info.NumAckPending == 0 && info.NumPending == 0 &&
@@ -1664,13 +1754,157 @@ Expected: PASS (skip registrado).
 
 Com `nats-server -js` descartável (bloco no Gate final) e `AI_MULTIMODAL_TEST_NATS_URL` definido:
 Run: `go test ./cmd/server -run '^TestGenerateAIResponse_IntegrationSameConversationBurst$' -count=1 -timeout 180s -v`
-Expected: PASS; janela de contexto final com `native-1` e `native-2`; ACKs confirmados; cleanup de consumer/subject.
+Expected: PASS; a segunda entrega é confirmada pendente de ACK via JetStream (`NumAckPending == 2`, `NumPending == 0`) antes de liberar a primeira; janela de contexto final com `native-1` e `native-2`; ACKs confirmados; cleanup de consumer/subject.
+
+---
+
+## Phase 8: Propagação de contexto até a resolução de credenciais (achado 1 do revisor r1)
+
+> **Execution:** non-blocking — Tasks 11 (teste RED) e 12 (implementação, extensão de escopo autorizada) podem ser despachadas assim que a Task 4 (par 2+4) for aprovada e commitada. Extensão de escopo autorizada pelo dono; não altera `AckWait`, `botResponseBudget` nem `internal/infrastructure/nats/*`.
+
+### Task 11: Teste de cancelamento da resolução de credenciais pelo timeout do callback
+
+**Depends on:** [4]
+
+**Files:**
+- Modify: `cmd/server/bot_response_callback_test.go` — adicionar `v7cbBlockingCredentialStore` e `TestBotResponseCallback_CancelsCredentialResolution`.
+
+**Verify:** `go test ./cmd/server -run '^TestBotResponseCallback_CancelsCredentialResolution$' -count=1 -v` — Expected: FAIL em runtime (o store bloqueante não observa o timeout de 80 ms; o fallback de 2 s estoura `time.Since(start) < 1s` e `store.canceled` não fecha) porque `GetForBot`/`get` usam `context.Background()` em `internal/application/service/ai_provider.go:265`. RED baseline desta task; Task 12 fecha.
+
+**Commit (controller only):** Par teste+implementação com a Task 12: o arquivo fica sem commit após esta task (o RED é evidência local registrada no report); o controller atualiza o code graph index e commita teste+implementação juntos em um único commit após o Verify da Task 12 passar (ver Global Constraints, protocolo por task).
+
+**Interfaces:**
+- Consumes: `botResponseCallbackWithTimeout` (Task 4), `v7cbFixture`, `v7cbBotRepo`, `v7cbChannelRepo`, `v7cbConversationRepo`, `v7cbContextRepo`, `v7cbResponseRepo`, `v7cbMessageRepo`, `v7cbFixedProvider` existentes no arquivo; `service.NewAIProviderFactory`, `SetCredentialStore`, `RegisterBuilder`, `service.GlobalCredentialStore`, `entity.AIProviderOpenAI`, `nats.BotResponseRequest`.
+- Produces: prova de que o `ctx` derivado do timeout do callback cancela a consulta de credenciais de bot nativo (`GetGlobalCredential`) e o callback retorna erro em menos de 1 s, sem chamar o provider.
+
+- [ ] **Step 1: Adicionar o store bloqueante e o teste de cancelamento**
+
+Acrescentar ao final de `cmd/server/bot_response_callback_test.go`:
+
+```go
+type v7cbBlockingCredentialStore struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (s *v7cbBlockingCredentialStore) GetGlobalCredential(ctx context.Context, _ entity.AIProviderType) (service.GlobalCredential, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		close(s.canceled)
+		return service.GlobalCredential{}, ctx.Err()
+	case <-time.After(2 * time.Second):
+		return service.GlobalCredential{}, context.DeadlineExceeded
+	}
+}
+
+func (s *v7cbBlockingCredentialStore) SetGlobalCredential(context.Context, entity.AIProviderType, string, string) error {
+	return nil
+}
+
+func (s *v7cbBlockingCredentialStore) DeleteGlobalCredential(context.Context, entity.AIProviderType) error {
+	return nil
+}
+
+func TestBotResponseCallback_CancelsCredentialResolution(t *testing.T) {
+	store := &v7cbBlockingCredentialStore{started: make(chan struct{}, 1), canceled: make(chan struct{})}
+	factory := service.NewAIProviderFactory()
+	factory.SetCredentialStore(store)
+	factory.RegisterBuilder(entity.AIProviderOpenAI, func(service.ProviderBuildInput) service.AIProvider {
+		return &v7cbFixedProvider{resp: &service.CompletionResponse{Content: "não deve gerar", Model: "m"}}
+	})
+
+	ch, conv, _, bot := v7cbFixture()
+	bot.Provider = entity.AIProviderOpenAI
+	bot.Config.ProviderAPIKey = "sk-bot"
+	uc := usecase.NewGenerateAIResponseUseCase(
+		factory, v7cbBotRepo{bot: bot}, &v7cbResponseRepo{},
+		service.NewConversationContextService(v7cbContextRepo{}, nil), nil, testutil.NewMockProducer(),
+		v7cbChannelRepo{ch: ch}, v7cbConversationRepo{conv: conv},
+	)
+	require.NoError(t, uc.SetMultimodalDeps(&v7cbMessageRepo{}, nil, nil, egress.Policy{AllowLocal: true}, "https://api.test"))
+
+	callback := botResponseCallbackWithTimeout(uc, nil, 80*time.Millisecond)
+	start := time.Now()
+	err := callback(context.Background(), &nats.BotResponseRequest{
+		MessageID: "msg-1", ConversationID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1", BotID: "bot-1", Content: "x",
+	})
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), time.Second)
+	select {
+	case <-store.started:
+	default:
+		t.Fatal("credential query was not reached")
+	}
+	select {
+	case <-store.canceled:
+	default:
+		t.Fatal("credential query did not observe the callback timeout")
+	}
+}
+```
+
+- [ ] **Step 2: Rodar o Verify e registrar o RED**
+
+Run: `go test ./cmd/server -run '^TestBotResponseCallback_CancelsCredentialResolution$' -count=1 -v`
+Expected: FAIL — o callback leva ~2 s (fallback do store) e `store.canceled` não fecha, pois a consulta recebe `context.Background()`.
+
+---
+
+### Task 12: Propagar o `ctx` do callback até `GetGlobalCredential` (extensão de escopo autorizada)
+
+**Depends on:** [11]
+
+**Files:**
+- Modify: `internal/application/service/ai_provider.go` — `GetForBot` e `get` passam a receber `ctx`; `get` chama `ResolveCredential(ctx, ...)`; `Get` e `ListProviders` passam `context.Background()`.
+- Modify: `internal/application/usecase/generate_ai_response.go:176` — `uc.aiFactory.GetForBot(ctx, bot)`.
+- Modify: `internal/application/service/bot.go:551,964` — `s.aiFactory.GetForBot(ctx, bot)`.
+- Modify: `internal/application/service/ai_provider_test.go` — chamadas de `GetForBot` passam `context.Background()`.
+- Modify: `cmd/server/dedicated_providers_test.go` — importar `context` e chamadas de `GetForBot` passam `context.Background()`.
+
+**Verify:** `go test ./cmd/server -run '^TestBotResponse' -count=1 -v` → PASS (inclui `TestBotResponseCallback_CancelsCredentialResolution`); `go test ./internal/application/service/... -count=1 -timeout 240s` → PASS; `go test ./internal/application/usecase/... -count=1 -timeout 240s` → PASS; `go test ./cmd/server -run '^TestBuildAIProvider' -count=1 -v` → PASS; `rg -n 'ResolveCredential\(context\.Background\(\)' internal/application/service/ai_provider.go` → exit 1; `rg -n 'GetForBot\(bot\)|GetForBot\(&entity\.Bot' internal cmd --glob '*.go'` → exit 1 (todas as chamadas passam `ctx`); `git diff -- internal/infrastructure/nats` → vazio (`AckWait`/`botResponseBudget` intactos).
+
+**Commit (controller only):** Par teste+implementação com a Task 11: após o Verify passar, o controller atualiza o code graph index e commita em um único commit os 6 arquivos do par — `cmd/server/bot_response_callback_test.go` (Task 11) + `internal/application/service/ai_provider.go`, `internal/application/usecase/generate_ai_response.go`, `internal/application/service/bot.go`, `internal/application/service/ai_provider_test.go`, `cmd/server/dedicated_providers_test.go` (Task 12); envia o par ao `revisor-pleno` (fallback `revisor-senior`).
+
+**Interfaces:**
+- Consumes: `AIProviderFactory.ResolveCredential(ctx, provider, botToken)`, `resolveCredentialState(ctx, ...)`, `GlobalCredentialStore.GetGlobalCredential(ctx, ...)` (já recebem ctx); `GenerateAIResponseUseCase.Execute(ctx, ...)`; `BotServiceImpl.processAIMessage(ctx, ...)`/`TestBot(ctx, ...)`.
+- Produces: `func (f *AIProviderFactory) GetForBot(ctx context.Context, bot *entity.Bot) (AIProvider, error)` e `func (f *AIProviderFactory) get(ctx context.Context, providerType entity.AIProviderType, botToken string) (AIProvider, error)`, com `ResolveCredential(ctx, providerType, botToken)` substituindo o `context.Background()` da linha 265; a consulta `QueryRow(ctx, ...)` de `internal/infrastructure/database/ai_provider_credential_repo.go:34-38` é cancelada quando o deadline do callback expira. `AckWait` e `botResponseBudget` não são alterados.
+
+- [ ] **Step 1: Propagar `ctx` em `internal/application/service/ai_provider.go`**
+
+Trocar, em `internal/application/service/ai_provider.go`:
+- linha 241 (`Get`): `return f.get(context.Background(), providerType, "")`
+- linha 248: `func (f *AIProviderFactory) get(ctx context.Context, providerType entity.AIProviderType, botToken string) (AIProvider, error) {`
+- linha 265: `token, _, err := f.ResolveCredential(ctx, providerType, botToken)`
+- linha 308: `func (f *AIProviderFactory) GetForBot(ctx context.Context, bot *entity.Bot) (AIProvider, error) {` (comentário: `ctx` limita a consulta de credenciais de provedores nativos)
+- linha 324: `return f.get(ctx, bot.Provider, bot.Config.ProviderAPIKey)`
+- linha 516 (`ListProviders`): `instance, _ = f.get(context.Background(), meta.Name, "")`
+
+Não alterar o ramo custom de `GetForBot` (não consulta credenciais) nem o caminho `Get`/`ListProviders` (fora do callback, mantêm `context.Background()`).
+
+- [ ] **Step 2: Atualizar os chamadores de produção**
+
+- `internal/application/usecase/generate_ai_response.go:176`: `provider, err := uc.aiFactory.GetForBot(ctx, bot)` (para bot nativo `ctx` é o contexto recebido pelo callback; o ramo custom já ajusta `ctx` antes).
+- `internal/application/service/bot.go:551` e `:964`: `provider, err := s.aiFactory.GetForBot(ctx, bot)`.
+
+- [ ] **Step 3: Atualizar as chamadas existentes nos testes (assinatura nova)**
+
+- `internal/application/service/ai_provider_test.go`: substituir as 7 ocorrências `factory.GetForBot(bot)` por `factory.GetForBot(context.Background(), bot)` (o arquivo já importa `context`).
+- `cmd/server/dedicated_providers_test.go`: adicionar o import `"context"` e substituir as 2 ocorrências `factory.GetForBot(&entity.Bot{...})` por `factory.GetForBot(context.Background(), &entity.Bot{...})`.
+
+- [ ] **Step 4: Rodar o Verify**
+
+Run: `go test ./cmd/server -run '^TestBotResponse' -count=1 -v` e `go test ./internal/application/service/... -count=1 -timeout 240s` e `go test ./internal/application/usecase/... -count=1 -timeout 240s` e `go test ./cmd/server -run '^TestBuildAIProvider' -count=1 -v`
+Expected: PASS; `TestBotResponseCallback_CancelsCredentialResolution` retorna em < 1 s com `store.canceled` fechado; nenhuma chamada restante a `GetForBot` sem `ctx`; `internal/infrastructure/nats` sem diff.
 
 ---
 
 ## Gate final (T82) — regressão global e lint
 
-**Depends on:** todas as tasks 1–10 aprovadas e commitadas. Sem arquivo/commit próprio; reportar as saídas dos comandos.
+**Depends on:** todas as tasks 1–12 aprovadas e commitadas. Sem arquivo/commit próprio; reportar as saídas dos comandos.
 
 ### 1. Pacotes alterados e regressão próxima (Windows, por pacote com timeout)
 
@@ -1679,11 +1913,11 @@ go test ./internal/adapters/ai/openai/... -count=1 -timeout 300s
 if ($LASTEXITCODE -ne 0) { throw 'openai falhou' }
 go test ./cmd/server/... -count=1 -timeout 180s
 if ($LASTEXITCODE -ne 0) { throw 'cmd/server sem NATS falhou' }
-go test ./internal/application/usecase/... ./internal/api/handlers/... ./internal/infrastructure/nats/... -count=1 -timeout 240s
+go test ./internal/application/usecase/... ./internal/application/service/... ./internal/api/handlers/... ./internal/infrastructure/nats/... -count=1 -timeout 300s
 if ($LASTEXITCODE -ne 0) { throw 'regressão das verticais falhou' }
 ```
 
-Expected: todos PASS (testes JetStream de `cmd/server` skipam sem a variável; `openai` com 302+ testes; `cmd/server` com os novos testes de callback/servidor/integração/escalonamento).
+Expected: todos PASS (testes JetStream de `cmd/server` skipam sem a variável; `openai` com 302+ testes; `cmd/server` com os novos testes de callback/servidor/integração/escalonamento; `internal/application/service` cobre a assinatura nova de `GetForBot`).
 
 ### 2. Integração JetStream com `nats-server -js` descartável
 
@@ -1729,7 +1963,7 @@ $knownSkip = 'TestAdapterTestSuite/TestDescarteSaiNoLog|TestInferMimeType/\.aac_
 $failed = @()
 foreach ($pkg in (go list ./...)) {
     if ($pkg -like '*/internal/adapters/whatsapp') {
-        go test $pkg -count=1 -timeout 120s -skip '^TestDescarteSaiNoLog$'
+        go test $pkg -count=1 -timeout 120s -skip '^TestAdapterTestSuite$/^TestDescarteSaiNoLog$'
     } else {
         go test $pkg -count=1 -timeout 180s -skip $knownSkip
     }
@@ -1740,7 +1974,9 @@ if ($failed.Count -gt 0) { throw "Pacotes falharam: $($failed -join ', ')" }
 
 Expected: todos os pacotes PASS com os skips pré-existentes de ambiente. Se `internal/adapters/webchat` falhar isoladamente em `TestHandleClientMessage_SameSessionKeepsOneConversation`, repetir apenas esse pacote uma vez (flake pré-existente do Windows); registrar saída. A suíte Linux completa `go test ./...` sem filtro roda no CI do PR final F0→main.
 
-### 4. Lint (substituto do `golangci-lint` incompatível)
+### 4. Lint — exceção explícita aprovada pelo dono (U1000 via Staticcheck; lint completo inviável)
+
+**Exceção explícita e documentada (mesma abordagem da V6 mergeada):** o lint completo (`golangci-lint run`) é inviável neste ambiente — `golangci-lint` v1.64.8 é incompatível com Go 1.27.4 (export data v5, máximo v2) e o CI Linux não roda `golangci-lint`. A verificação adotada é o analisador `unused` (`U1000`) do Staticcheck v0.8.2, executado localmente contra o baseline documentado; isso **não** é um substituto silencioso do lint completo e não há upgrade de `golangci-lint` proposto. `go run` com versão fixa não altera `go.mod`.
 
 ```powershell
 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks=U1000 ./internal/adapters/ai/openai/...
@@ -1768,7 +2004,7 @@ $added = $all | Where-Object { $_ -and ($_ -notin $baseline) -and ($_ -notmatch 
 if ($added) { $added; throw 'U1000 novo na árvore' }
 ```
 
-Expected: `openai` e `cmd/server` produção exit 0; `cmd/server` completo só com o baseline `call_signals_test.go:136:2`; árvore completa somente com os 11 diagnósticos pré-existentes acima (zero novos da V7). `golangci-lint` v1.64.8 não é executado localmente (incompatível com Go 1.27.4: export data v5, máximo v2).
+Expected: `openai` e `cmd/server` produção exit 0; `cmd/server` completo só com o baseline `call_signals_test.go:136:2`; árvore completa somente com os 11 diagnósticos pré-existentes acima (zero novos da V7). Registro da exceção: o lint completo (`golangci-lint`) permanece inviável neste ambiente (`golangci-lint` v1.64.8 incompatível com Go 1.27.4: export data v5, máximo v2; CI Linux não roda `golangci-lint`); `U1000` via Staticcheck é a exceção explícita aprovada pelo dono, igual à V6 mergeada.
 
 ### 5. Diff, rota e NATS intactos
 
@@ -1776,10 +2012,10 @@ Expected: `openai` e `cmd/server` produção exit 0; `cmd/server` completo só c
 git diff --check feat/ai-multimodal-f0-fundacao...HEAD
 if ($LASTEXITCODE -ne 0) { throw 'diff com problemas' }
 git diff --name-only feat/ai-multimodal-f0-fundacao...HEAD
-git diff -- internal/infrastructure/nats
+git diff feat/ai-multimodal-f0-fundacao...HEAD -- internal/infrastructure/nats
 ```
 
-Expected: `git diff --check` sem erros; `--name-only` contém apenas o plano V7 e os arquivos do write set (`cmd/server/main.go`, `cmd/server/bot_response_callback_test.go`, `cmd/server/server_wiring_test.go`, `cmd/server/multimodal_integration_test.go`, `cmd/server/multimodal_burst_test.go`, `internal/adapters/ai/openai/custom_types.go`, `internal/adapters/ai/openai/input_chat_test.go`); `git diff -- internal/infrastructure/nats` vazio (orçamento NATS inalterado). Rota publicada confirmada por `rg -n 'ai\.POST\("/generate-response"' cmd/server/main.go` e ausência de `ai.POST("/generate"`.
+Expected: `git diff --check` sem erros; `--name-only` contém apenas o plano V7 e os arquivos do write set (`cmd/server/main.go`, `cmd/server/bot_response_callback_test.go`, `cmd/server/server_wiring_test.go`, `cmd/server/multimodal_integration_test.go`, `cmd/server/multimodal_burst_test.go`, `internal/adapters/ai/openai/custom_types.go`, `internal/adapters/ai/openai/input_chat_test.go`, `internal/application/service/ai_provider.go`, `internal/application/usecase/generate_ai_response.go`, `internal/application/service/bot.go`, `internal/application/service/ai_provider_test.go`, `cmd/server/dedicated_providers_test.go`); `git diff feat/ai-multimodal-f0-fundacao...HEAD -- internal/infrastructure/nats` vazio (orçamento NATS inalterado). Rota publicada confirmada por `rg -n 'ai\.POST\("/generate-response"' cmd/server/main.go`, `registerAIRoutes` chamada pelo `main` e ausência de `ai.POST("/generate"`.
 
 ### 6. Entrega
 
