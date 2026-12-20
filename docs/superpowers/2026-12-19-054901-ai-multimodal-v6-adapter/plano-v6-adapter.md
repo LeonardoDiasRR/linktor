@@ -21,20 +21,34 @@
 - R7: um slot por processo, espera cancelável, liberação em toda saída, inclusive erros e retry.
 - R8: 88 MiB por corpo JSON completo em cada direção só em completion custom, mesmo sem anexos; `ScanCompletionJSON` com 32.768 tokens JSON. Demais leituras custom 4 MiB, OpenRouter 8 MiB, nativo `io.ReadAll`.
 - R9: `*APIStatusError` via `errors.As`, somente status. Nenhum log com URL, credencial, bytes, conteúdo, MIME bruto ou erro de transporte bruto.
+- **Revisão 2 — IDs em logs (R9):** em degradação e retry só permitir `message_id` UUID canônico minúsculo; omitir o campo se inválido. Nunca emitir `conversation_id` nem `attachment_id`. Matriz de teste dos dois eventos: controle com três UUIDs válidos e, em cada campo `req.MessageID`, `req.ConversationID`, `Att.ID` separadamente, URL assinada e credencial `Bearer` com sentinelas distintas. Verificar chaves no JSON e ausência das sentinelas em toda a saída.
 - Sem transcodificação, Files API, `file_id`, vídeo de entrada ou alteração de concorrência NATS. Só o controller faz commits individuais na execução; nenhuma tarefa escreve segundo arquivo.
 
 ---
 
 ## Baseline, limites e aceite
 
-PowerShell, Windows/amd64, HEAD `16ff844`, Go 1.27.4: `go test ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...` → **177 testes passaram em 2 pacotes** antes do plano. `.golangci.yml` habilita `unused`. `golangci-lint run --enable-only=unused ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...` com v1.64.8 saiu 1: typechecking não lê export data v5 (máximo v2). “No issues found” nessa execução **não** comprova lint. Usar binário compatível com o Go em uso no gate, sem alterar configuração/dependências; erro de carregamento bloqueia aceite.
+PowerShell, Windows/amd64, HEAD `16ff844`, Go 1.27.4: `go test ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...` → **177 testes passaram em 2 pacotes** antes do plano.
+
+**Revisão 4 — lint A5.** `.golangci.yml` v1 habilita `unused` sem exceções nesses pacotes, mas golangci-lint v1.64.8 saiu 1 (export data v5, máximo v2). Executar diretamente o analisador `unused` do Staticcheck (`U1000`, inclusive testes), sem carregar/migrar o YAML v1. `go run` com versão fixa não altera o módulo. Baseline real em `ef37398`, na raiz, após download:
+
+```powershell
+go version
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks=U1000 ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...
+"exit=$LASTEXITCODE"
+```
+
+```text
+go version go1.27.4 windows/amd64
+exit=0
+```
 
 | Aceite da spec | Prova |
 |---|---|
 | A1 — matriz, nota/log, bytes #16, isolamento | R1–R4; testes 1, 4–7, 11–13; integração 30 |
 | A2 — um único retry e negativos | R5/R9; testes 2, 8, 11–13, 15 |
 | A3 — extração mista, ordem, descartes e MIME | R6; testes 9, 10, 12, 13, 16 |
-| A4 — exclusão, cancelamento, orçamento seletivo | R7/R8; testes 2, 3, 14, 16 |
+| A4 — exclusão, cancelamento, orçamento seletivo | R7/R8; testes 2, 3, 14, 16; integração pública 30 |
 | A5 — pacotes verdes e sem `unused` | R1/R2, achado 7; 21 e 30 + gate final |
 
 **Handoffs (somente leitura):**
@@ -48,16 +62,32 @@ PowerShell, Windows/amd64, HEAD `16ff844`, Go 1.27.4: `go test ./internal/adapte
 
 Todos em `internal/adapters/ai/openai/`. Dos sete arquivos existentes, modificar só `client.go` (HTTP e política) e `provider.go` (roteamento). Criar `custom_types.go` (wire e mensagem intermediária), `input_media.go` (download/degradação), `input_chat.go` e `input_responses.go` (matrizes), `request_body.go` (serialização), `retry.go` (tentativas), `extract_media.go` (candidatos e conversão), `extract_chat.go` (decoder), `completion_slot.go` (slot), `complete_chat.go` e `complete_responses.go` (execução por estilo), `complete_dispatch.go` (escopo do slot). Os 16 arquivos de teste das tasks 1–16 são independentes e especificam cada fronteira antes da produção.
 
-**Verify — execução isolada dos vermelhos.** `go test -run` também compila os outros testes do pacote. Até a integração, carregar esta função de verificação na sessão PowerShell na raiz (não salvar script); ela usa apenas fontes já commitadas, o único teste indicado e, se presente, a fonte em construção. Validada no baseline com `V6 client client`. Reservar a leitura dos fontes durante a chamada, inclusive `client.go`/`provider.go`; não testar versão parcialmente escrita por outro agente. Nunca incluir alterações alheias no commit.
+**Revisão 1 — Verify isolado.** No despacho o controller fornece `$base` (SHA completo do commit aprovado contendo as dependências, sem pendências de revisão). Fixar o mesmo SHA para RED/GREEN. Carregar a função na raiz em PowerShell, sem salvar script. Cada chamada extrai um snapshot privado, sem consultar índice ou fontes do worktree salvo o único arquivo de `Files:`: teste se não houver `$add`, fonte caso contrário (ausente antes de criar). `go test -run` também compila outros testes; até 29 selecionar só o teste indicado. Em 30 todas as fontes e testes anteriores já estão integrados.
 
 ```powershell
 function V6($test,$add='') {
+  $ErrorActionPreference='Stop'
   $d='internal/adapters/ai/openai'
-  $f=@(git ls-files "$d/*.go" | Where-Object {$_ -notlike '*_test.go'})
-  if ($add -and (Test-Path "$d/$add.go")) { $f += "$d/$add.go" }
-  $f += "$d/${test}_test.go"
-  $f=@($f | Sort-Object -Unique)
-  go test -count=1 @f
+  $file=if ($add) { "$d/$add.go" } else { "$d/${test}_test.go" }
+  $tmp=Join-Path "$env:TEMP/opencode" ([guid]::NewGuid().ToString())
+  New-Item -ItemType Directory -Path $tmp | Out-Null
+  try {
+    git archive --format=tar "--output=$tmp/base.tar" $base -- go.mod go.sum internal pkg
+    if ($LASTEXITCODE) { throw 'git archive' }
+    tar -xf "$tmp/base.tar" -C $tmp
+    if ($LASTEXITCODE) { throw 'tar' }
+    if (Test-Path $file) { Copy-Item $file "$tmp/$file" -Force }
+    Push-Location $tmp
+    try {
+      if ($test -eq 'integration') {
+        go test -count=1 "./$d" -run '^TestV6(Wire|URLSize|PublicRetry|Budget|PublicSlot|Dispatch)$'
+      } else {
+        $f=@(Get-ChildItem "$d/*.go" -Exclude '*_test.go' -Name | ForEach-Object { "./$d/$_" })
+        go test -count=1 @f "./$d/${test}_test.go"
+      }
+      "exit=$LASTEXITCODE"
+    } finally { Pop-Location }
+  } finally { Remove-Item $tmp -Recurse -Force }
 }
 ```
 
@@ -94,6 +124,7 @@ function V6($test,$add='') {
 
 - [ ] `TestV6HTTP`: para 401/422/503 com segredo no corpo, verificar `errors.As` após wrapping, `StatusCode`, mensagem exata `API error (401)` no caso 401 e ausência de segredo também nas rotas legadas. Conferir `allowLocal` para ambos os valores.
 - [ ] Enviar JSON válido preenchido com espaços até 88 MiB e +1; limite passa e excesso não chega ao servidor. Responder com JSON de mesmos tamanhos; rejeitar excesso inclusive sem Content-Length. Helper legado aceita 4 MiB e rejeita +1 na leitura. Usar streams e casos sequenciais.
+- [ ] Para resposta de 200 sem Content-Length, usar `RoundTripper` local com `Body` contador de 89 MiB; exigir erro após exatamente `(88<<20)+1` bytes lidos. Testar `logMessageIDField(string) []zap.Field`: UUID canônico passa, vazio, maiúsculo e URL não geram campo.
 - [ ] Para ambos os valores de strict, array de 32.766 zeros + delimitadores passa, mais um falha antes do decode (destino `Raw`); duplicata tokenless passa em Chat, falha em Responses; chave refletida falha nos dois com token.
 - [ ] **Verify:** `V6 custom_http` → RED método/tipo/campo ausentes; GREEN 18.
 
@@ -119,7 +150,7 @@ function V6($test,$add='') {
 **Interfaces:** `p.fetchAttachmentMedia(Ctx,Att,int) ([]byte,string)`, `attachmentNote(Att,string) string`, `combineTextNotes(string,[]string) string`, `logAttachmentDegraded(Req,Att,string)`.
 
 - [ ] `TestV6Fetch`: URL com usuário/senha, host ausente, fragmento ou esquema inválido → `invalid_url`, zero GET. Loopback negado com AllowLocal false; com true GET sem Authorization, 404 → `fetch_failed`, zero bytes → `empty_download`, bytes acima do saldo declarado ou efetivo → `too_large`; sucesso com saldo exato.
-- [ ] `TestV6Notes`: conteúdo preservado sem trim, junção com LF sem linha inicial vazia, nome `a/b.pdf` vira `a_b.pdf`. Verificar log `ai_attachment_degraded`, IDs válidos, type e reason fechados, sem query assinada, token, bytes, MIME ou tipo hostil.
+- [ ] `TestV6Notes`: conteúdo preservado sem trim, junção com LF sem linha inicial vazia, nome `a/b.pdf` vira `a_b.pdf`. Aplicar matriz da revisão 2 a `logAttachmentDegraded` (`ai_attachment_degraded`), type e reason fechados, sem query assinada, token, bytes, MIME ou tipo hostil.
 - [ ] **Verify:** `V6 input_media` → RED helpers ausentes; GREEN 21.
 
 ### Task 5: Especificar entrada Chat (R4 → A1)
@@ -171,7 +202,7 @@ function V6($test,$add='') {
 **Interfaces:** `c.postWithRetry(Ctx,Req,string,[]byte,func() ([]byte,error),int,any,bool) error`; argumentos após path: corpo, reconstrução, contagem, destino, strict.
 
 - [ ] `TestV6Retry`: servidor devolve 400 ou 499 e depois sucesso; obter duas chamadas e uma reconstrução. Segundo 422 encerra com erro do segundo status. Reconstrução falha → nenhum segundo POST. 399 sem redirect, 500, zero partes ou contexto cancelado não reconstroem.
-- [ ] Verificar `ai_multimodal_retry_text_only` uma vez com status, número de partes, IDs válidos, sem URL/token/base64. Não depender de `APIStatusError` no teste: comparar a mensagem externa.
+- [ ] Aplicar matriz da revisão 2 com `Att` na última mensagem de `req`. Verificar `ai_multimodal_retry_text_only` uma vez por retry com status, número de partes, sem URL/token/base64. Não depender de `APIStatusError` no teste: comparar a mensagem externa.
 - [ ] **Verify:** `V6 retry` → RED método ausente; GREEN 22.
 
 ### Task 9: Especificar candidatos de mídia (R6/R8 → A3)
@@ -262,6 +293,7 @@ function V6($test,$add='') {
 **Interfaces:** `p.Complete(Ctx,Req) (Resp,error)`.
 
 - [ ] `TestV6PublicRetry`: ambos estilos, 400 → 200 e 429 → 401 com histórico, vídeo e duas imagens. Exigir dois POSTs, três notas no segundo, nenhuma mídia/URL, mesmo histórico e opções; erro final sanitizado. Apenas mídia gera retry não vazio.
+- [ ] Repetir 400 → 200 com a matriz de IDs da revisão 2 em `Complete`, inclusive `ID` da imagem enviada; validar o JSON do evento de retry e a ausência de segredos também no evento de degradação do vídeo.
 - [ ] Uma chamada para 4xx textual, tudo degradado, 5xx, JSON inválido em 200 e falha de transporte (RoundTripper local que conta e retorna erro com URL sentinela). Nenhum log de retry nos negativos; nativo 400 com anexos não repete.
 - [ ] **Verify:** `V6 custom_retry` → RED uma chamada em vez de duas nos positivos; GREEN 30.
 
@@ -276,7 +308,8 @@ function V6($test,$add='') {
 
 - [ ] `TestV6Budget`: em ambos estilos, texto-only >4 MiB deve aceitar resposta com PNG inline >4 MiB; validar bytes/tamanho e detectar PNG. Corpo JSON de entrada >88 MiB não chega à rede; resposta >88 MiB ou >32.768 tokens dá erro, e próxima completion curta passa. Usar padding por streaming para excesso de resposta.
 - [ ] Mesmo servidor com envelope válido e espaços >4 MiB falha em embeddings e Chat direto custom; nativo com texto >8 MiB mantém sucesso. Usar instâncias separadas, não editar OpenRouter.
-- [ ] **Verify:** `V6 custom_budget` → RED leitura limitada a 4 MiB em completion custom; GREEN 30.
+- [ ] **Revisão 3 — `TestV6PublicSlot`:** dois providers custom distintos, somente via `p.Complete`. Bloquear por canal o primeiro POST Chat com imagem por URL, aguardar entrada no handler. Em outro servidor, Responses **sem anexos** com prazo curto deve retornar erro `errors.Is(err, context.DeadlineExceeded)` e zero GET/POST. Liberar o primeiro, aguardar sucesso, repetir a segunda requisição com contexto novo: sucesso, zero GET e um POST. Inverter os estilos. Usar contadores sincronizados, prazos de segurança e cleanup que desbloqueia mesmo em falha, sem sleep.
+- [ ] **Verify:** `V6 custom_budget` → RED leitura limitada a 4 MiB em completion custom e segundo POST concorrente indevido; GREEN 30.
 
 ## Phase 2: Fronteiras independentes
 
@@ -305,6 +338,7 @@ function V6($test,$add='') {
 **Interfaces:** `Client.allowLocal bool`, `APIStatusError{StatusCode int}`, `(*APIStatusError).Error() string`, `c.postCompletion(Ctx,string,[]byte,any,bool) error`; manter assinaturas de `postCustom` e `postCustomWithScan`.
 
 - [ ] RED 2. Copiar `AllowLocalEndpoints`; compartilhar construção via `egress.BuildEndpoint`, headers, HTTP, fechamento, `egress.ReadLimited` e decode entre helper legado e completion, sem decidir pelo path. Não mudar `readResponseBody` nem requests/responses legados.
+- [ ] Disponibilizar `logMessageIDField(raw string) []zap.Field` para 21 e 22, conforme guarda privada da V4: `id, err := uuid.Parse(raw)`; se `err != nil || id.String() != raw` retornar nil, senão `[]zap.Field{zap.String("message_id", raw)}`. Usar `github.com/google/uuid` já no módulo.
 - [ ] Toda resposta custom não 200 → ponteiro tipado com mensagem #16 sem ler/refletir corpo. Preservar mensagens sanitizadas de transporte, leitura e JSON. Legado mantém `egress.MaxResponseBytes` e `ScanJSON` strict ou `ScanLegacyJSON` só com chave.
 - [ ] Só `postCompletion`: conferir `len(body)` ≤ `88<<20` antes de POST, limitar leitura a esse valor e sempre chamar `custombody.ScanCompletionJSON([]byte,string,bool) error` antes de unmarshal, strict apenas Responses, inclusive tokenless. Rate limit pertence a cada tentativa em 22.
 - [ ] **Verify:** `V6 custom_http client` → GREEN 2; `V6 client client` → PASS legado.
@@ -348,7 +382,7 @@ function V6($test,$add='') {
 **Interfaces:** funções de 4, `validMediaURL(string) bool`, `inputKind(Att) string`; usa `p.client.allowLocal` de 18.
 
 - [ ] RED 4. Normalizar tipo canônico e MIME com F0, preservar tipo explicitamente desconhecido como não suportado. Validar a URL efetivamente usada (HTTP(S), hostname, sem credenciais, espaços periféricos ou fragmento). Checar `SizeBytes` conhecido e saldo antes do GET, `media.FetchMediaWithPolicy(ctx,url,filename,egress.Policy{AllowLocal: p.client.allowLocal})`, `media.ErrorReason`, vazio e tamanho real após download.
-- [ ] Notas por motivo fechado (`unsupported_type`, `unsupported_mime`, `invalid_url`, `too_large`, `empty_download`, `fetch_failed`, `provider_rejected`), tipo seguro e filename sanitizado, sem URL; juntar por LF ignorando texto vazio. Log estruturado com `message_id` quando válido, `conversation_id`, `attachment_id`, `type`, `reason` sem texto livre hostil.
+- [ ] Notas por motivo fechado (`unsupported_type`, `unsupported_mime`, `invalid_url`, `too_large`, `empty_download`, `fetch_failed`, `provider_rejected`), tipo seguro e filename sanitizado, sem URL; juntar por LF ignorando texto vazio. `logAttachmentDegraded`: emitir `ai_attachment_degraded` somente com `type` e `reason` fechados e campos de `logMessageIDField(req.MessageID)` de 18; omitir os demais IDs.
 - [ ] **Achado 7:** excluir `requestHasAttachments` do desenho antigo; não criá-lo nem condicionar dispatch a anexos. Contagem real de partes de 26 controla retry.
 - [ ] **Verify:** `V6 input_media input_media` → GREEN 4; `rg -n 'requestHasAttachments' internal/adapters/ai/openai` → exit 1, nenhuma ocorrência.
 
@@ -362,7 +396,7 @@ function V6($test,$add='') {
 **Interfaces:** `c.postWithRetry(Ctx,Req,string,[]byte,func() ([]byte,error),int,any,bool) error` consome `c.postCompletion` e `*APIStatusError`.
 
 - [ ] RED 8. Para cada tentativa esperar `c.rateLimiter.Wait(ctx)` e chamar transporte com mesmo path, strict e contexto. Sem recursão. Só reconstruir se `errors.As` encontrar status 400–499, count positivo e contexto ativo. Erro anterior a 200 não preenche destino.
-- [ ] Se reconstrução falhar, retornar erro. Emitir um `logger.Warn` de retry com status, `attachment_count`, IDs seguros disponíveis; executar uma segunda tentativa e propagar resultado final. Sem rebaixar downloads, repetir validação de 200 ou expor corpo.
+- [ ] Se reconstrução falhar, retornar erro. Emitir um `logger.Warn` de retry só com status, `attachment_count` e campos de `logMessageIDField(req.MessageID)` de 18; executar uma segunda tentativa e propagar resultado final. Sem rebaixar downloads, repetir validação de 200 ou expor corpo.
 - [ ] **Verify:** `V6 retry retry` → GREEN 8.
 
 ### Task 23: Decodificar primeira choice por item (R2/R6 → A3)
@@ -488,13 +522,13 @@ function V6($test,$add='') {
 
 **Interfaces:** mantém `p.Complete(context.Context,*service.CompletionRequest) (*service.CompletionResponse,error)`; consome `p.completeCustomMultimodal` assinatura C.
 
-- [ ] **RED:** `go test -count=1 ./internal/adapters/ai/openai -run '^TestV6(Wire|URLSize|PublicRetry|Budget)$'` → faltam partes, retry e orçamento em `Complete`; bytes legados passam.
+- [ ] **RED:** `V6 integration provider` → faltam partes, retry, orçamento e contenção pública em `Complete` (`TestV6PublicSlot` envia o segundo POST); bytes legados e dispatch privado passam.
 - [ ] Resolver `startTime`, modelo default, `maxTokens=1024` e `temperature=0.7` quando zero antes de construir mensagens legadas. Substituir ramo antigo de Responses por retorno direto ao dispatch em **todo** `p.client.customEndpoint`, inclusive sem anexos. Não duplicar wrapping. Remover import órfão. Não introduzir `requestHasAttachments`.
 - [ ] Preservar caminho nativo com `ChatMessage` string sem anexos, chamadas de análise/intenção/embedding e APIs públicas do client sem mudança de contrato.
-- [ ] **Verify:** repetir comando RED → GREEN 7/15/16; `go test -count=1 ./internal/adapters/ai/openai -run '^TestV6Dispatch$'` → PASS. Rodar gate abaixo.
+- [ ] **Verify:** `V6 integration provider` → GREEN 7/15/16, inclusive `TestV6PublicSlot` da revisão 3 e regressão privada `TestV6Dispatch`. Controller roda o gate abaixo após commit e aprovação de 30.
 
 ## Gate e entrega pelo controller
 
-- [ ] `go test ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...` → ambos verdes, incluindo testes #16 e novos; sem JetStream. `go test -count=10 ./internal/adapters/ai/openai -run '^TestV6(Slot|Dispatch)$'` → sem bloqueio/vazamento.
-- [ ] `rg -n 'requestHasAttachments' internal/adapters/ai/openai` → nenhuma ocorrência (exit 1). `golangci-lint run --enable-only=unused ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...` → exit 0, sem falha de análise nem diagnóstico `unused`; se necessário usar versão compatível em ambiente isolado/CI. Busca textual não substitui lint.
+- [ ] `go test ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...` → ambos verdes, incluindo testes #16 e novos; sem JetStream. `go test -count=10 ./internal/adapters/ai/openai -run '^TestV6(Slot|Dispatch|PublicSlot)$'` → sem bloqueio/vazamento.
+- [ ] `rg -n 'requestHasAttachments' internal/adapters/ai/openai` → nenhuma ocorrência (exit 1). Com Go 1.27.4, `go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks=U1000 ./internal/adapters/ai/openai/... ./internal/adapters/ai/openrouter/...` → exigir exit 0 sem erro de carregamento/análise nem diagnóstico `unused` (revisão 4). Busca textual não substitui lint.
 - [ ] `git diff --check feat/ai-multimodal-f0-fundacao...HEAD` e `git diff --name-only feat/ai-multimodal-f0-fundacao...HEAD` → sem erros e somente plano V6 e arquivos previstos. Revisão do diff por `revisor-pleno`, PR via `gh pr create --base feat/ai-multimodal-f0-fundacao`, revisão `revisor-senior` antes de merge na F0. Entregar a V7 os resultados e contratos públicos inalterados.
