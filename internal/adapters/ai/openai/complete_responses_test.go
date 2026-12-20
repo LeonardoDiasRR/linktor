@@ -419,7 +419,7 @@ func TestV6CompleteResponses(t *testing.T) {
 
 			events := v6crLogEvents(t, text, v6crSkipLog)
 			require.Len(t, events, 1, "um evento por descarte")
-			assert.EqualValues(t, 1, events[0]["index"], "índice 1-based do candidato descartado")
+			assert.EqualValues(t, 1, events[0]["attachment_index"], "índice 1-based do candidato descartado")
 			assert.Equal(t, "invalid_media", events[0]["reason"])
 			for _, forbidden := range []string{
 				"ftp://", "cdn.v13.example", "127.0.0.1",
