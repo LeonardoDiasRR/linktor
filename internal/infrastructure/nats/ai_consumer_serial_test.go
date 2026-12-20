@@ -25,9 +25,12 @@ func TestSubscribeBotAnalysisAndEscalationRemainSerial(t *testing.T) {
 		subject := SubjectBotAnalyze(tenant)
 		name := ConsumerAIAnalyzer
 
-		// Both messages are pending before the subscription starts.
+		// Both messages are pending before the subscription starts. The second
+		// uses a different conversation on purpose: a per-conversation
+		// concurrent path would not queue it behind the first, failing the
+		// guard below.
 		seq1 := publishTestMessage(t, ctx, client, subject, BotAnalysisRequest{MessageID: "a1", TenantID: tenant, ConversationID: "conv-1", Content: "one"})
-		seq2 := publishTestMessage(t, ctx, client, subject, BotAnalysisRequest{MessageID: "a2", TenantID: tenant, ConversationID: "conv-1", Content: "two"})
+		seq2 := publishTestMessage(t, ctx, client, subject, BotAnalysisRequest{MessageID: "a2", TenantID: tenant, ConversationID: "conv-2", Content: "two"})
 		require.Less(t, seq1, seq2)
 
 		consumeCtx, cancelConsume := context.WithCancel(ctx)
@@ -93,9 +96,12 @@ func TestSubscribeBotAnalysisAndEscalationRemainSerial(t *testing.T) {
 		subject := SubjectBotEscalate(tenant)
 		name := ConsumerAIEscalation
 
-		// Both messages are pending before the subscription starts.
+		// Both messages are pending before the subscription starts. The second
+		// uses a different conversation on purpose: a per-conversation
+		// concurrent path would not queue it behind the first, failing the
+		// guard below.
 		seq1 := publishTestMessage(t, ctx, client, subject, BotEscalationRequest{ConversationID: "conv-1", TenantID: tenant, Reason: "one"})
-		seq2 := publishTestMessage(t, ctx, client, subject, BotEscalationRequest{ConversationID: "conv-1", TenantID: tenant, Reason: "two"})
+		seq2 := publishTestMessage(t, ctx, client, subject, BotEscalationRequest{ConversationID: "conv-2", TenantID: tenant, Reason: "two"})
 		require.Less(t, seq1, seq2)
 
 		consumeCtx, cancelConsume := context.WithCancel(ctx)
