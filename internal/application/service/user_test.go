@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/pkg/errors"
 	"github.com/msgfy/linktor/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -274,4 +275,21 @@ func TestUserService_UpdateForTenant_SameTenant(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "New Name", user.Name)
+}
+
+func TestUserService_Create_RepoConflictPropagates(t *testing.T) {
+	svc, userRepo, _ := setupUserService()
+	userRepo.ReturnError = errors.New(errors.ErrCodeConflict, "Email already in use")
+
+	_, err := svc.Create(context.Background(), &CreateUserInput{
+		TenantID: "tenant-1",
+		Email:    "taken@test.org",
+		Password: "password123",
+		Name:     "User",
+		Role:     entity.UserRoleAgent,
+	})
+
+	var app *errors.AppError
+	require.ErrorAs(t, err, &app)
+	assert.Equal(t, errors.ErrCodeConflict, app.Code)
 }
