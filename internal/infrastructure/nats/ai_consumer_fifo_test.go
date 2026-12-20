@@ -72,14 +72,17 @@ func TestBotResponseFIFOPendingDeliveries(t *testing.T) {
 		require.Less(t, seq1, seq2)
 
 		wg.Add(1)
-		go ai.responseWorker(consumeCtx, cfg, &fifoPausingConsumer{
-			Consumer: consumer,
-			seq:      seq1,
-			paused:   paused,
-			resume:   resume,
-			unblock:  unblock,
-			metaErr:  metaErr,
-		}, gate, slots, handler)
+		go func() {
+			defer wg.Done()
+			ai.responseWorker(consumeCtx, cfg, &fifoPausingConsumer{
+				Consumer: consumer,
+				seq:      seq1,
+				paused:   paused,
+				resume:   resume,
+				unblock:  unblock,
+				metaErr:  metaErr,
+			}, gate, slots, handler)
+		}()
 
 		select {
 		case <-paused:
@@ -91,7 +94,10 @@ func TestBotResponseFIFOPendingDeliveries(t *testing.T) {
 		held := len(gate) == 1
 
 		wg.Add(1)
-		go ai.responseWorker(consumeCtx, cfg, consumer, gate, slots, handler)
+		go func() {
+			defer wg.Done()
+			ai.responseWorker(consumeCtx, cfg, consumer, gate, slots, handler)
+		}()
 
 		if !held {
 			// Mutant: the second worker pulled m2 while m1 was still undecoded.
