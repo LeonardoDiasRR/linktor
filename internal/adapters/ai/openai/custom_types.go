@@ -88,6 +88,22 @@ type customResponsesPart struct {
 	Format   *customAudioFormat `json:"format,omitempty"`
 }
 
+// MarshalJSON drops an empty text from the media parts: only input_text carries
+// text, and there the key is always present, even empty (Task 1 contract). The
+// outer *string shadows the embedded Text field: nil omits the key, a non-nil
+// pointer emits it even when empty.
+func (p customResponsesPart) MarshalJSON() ([]byte, error) {
+	type responsesPartAlias customResponsesPart
+	wire := struct {
+		responsesPartAlias
+		Text *string `json:"text,omitempty"`
+	}{responsesPartAlias: responsesPartAlias(p)}
+	if p.Type == "input_text" || p.Text != "" {
+		wire.Text = &p.Text
+	}
+	return json.Marshal(wire)
+}
+
 type customAudioFormat struct {
 	Type string `json:"type"`
 }
