@@ -61,7 +61,9 @@ func TestBotResponseFIFOPendingDeliveries(t *testing.T) {
 
 		consumer, err := ai.createConsumer(consumeCtx, cfg)
 		require.NoError(t, err)
-		cleanupTestConsumer(t, client, name, subject)
+		// cleanupTestConsumer deletes and purges right away, so it must run in
+		// cleanup: after the defer that stops the workers.
+		t.Cleanup(func() { cleanupTestConsumer(t, client, name, subject) })
 
 		// Both deliveries are pending before any subscription, so neither can
 		// reserve a slot before the other one is fetched.
@@ -141,7 +143,6 @@ func TestBotResponseFIFOPendingDeliveries(t *testing.T) {
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
-		t.Cleanup(releaseAll)
 
 		m1Started := make(chan struct{})
 		var startedOnce sync.Once
@@ -165,7 +166,13 @@ func TestBotResponseFIFOPendingDeliveries(t *testing.T) {
 		require.Less(t, seq1, seq2)
 
 		require.NoError(t, ai.subscribeResponses(consumeCtx, cfg, handler))
-		cleanupTestConsumer(t, client, name, subject)
+		// cleanupTestConsumer deletes and purges right away, so register it in
+		// cleanup after the subscription; the defer above cancels first.
+		t.Cleanup(func() {
+			cancelConsume()
+			releaseAll()
+			cleanupTestConsumer(t, client, name, subject)
+		})
 
 		select {
 		case <-m1Started:
