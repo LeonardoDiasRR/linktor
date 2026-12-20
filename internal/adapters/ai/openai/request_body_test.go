@@ -36,6 +36,17 @@ const (
 // only their length and base64.
 var v6rbWAVPayload = []byte("RIFF\x18\x00\x00\x00WAVEv6rb-wav")
 
+// v6rbWAVPayloadN builds n bytes of the same WAV-shaped audio for the budget
+// fixtures: the RIFF/WAVE header that media.DetectMIME recognizes, plus padding.
+func v6rbWAVPayloadN(n int) []byte {
+	data := make([]byte, n)
+	copy(data, v6rbWAVPayload)
+	for i := len(v6rbWAVPayload); i < n; i++ {
+		data[i] = byte('a' + i%26)
+	}
+	return data
+}
+
 // v6rbStyle selects the wire style under test and the wire type names it uses.
 type v6rbStyle struct {
 	name      string
@@ -249,6 +260,33 @@ func v6rbAssertAudio(t *testing.T, style v6rbStyle, part map[string]any) {
 	assert.Equal(t, "wav", obj["format"])
 }
 
+// v6rbAudioBytes extracts the inlined audio bytes of a mapped part, decoding the
+// wire JSON: chat inlines base64 in input_audio.data, responses uses the
+// audio_url data URL.
+func v6rbAudioBytes(t *testing.T, style v6rbStyle, part any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(part)
+	require.NoError(t, err)
+	var obj map[string]any
+	require.NoError(t, json.Unmarshal(raw, &obj), string(raw))
+	if style.responses {
+		const prefix = "data:audio/wav;base64,"
+		url, ok := obj["audio_url"].(string)
+		require.True(t, ok, "audio_url deve ser string: %v", obj)
+		require.True(t, strings.HasPrefix(url, prefix), "prefixo data URL: %q", url)
+		decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(url, prefix))
+		require.NoError(t, err, "audio_url deve ser base64 padrão")
+		return decoded
+	}
+	inlined, ok := obj["input_audio"].(map[string]any)
+	require.True(t, ok, "input_audio deve ser objeto: %v", obj)
+	data, ok := inlined["data"].(string)
+	require.True(t, ok, "input_audio.data deve ser string: %v", inlined)
+	decoded, err := base64.StdEncoding.Strict().DecodeString(data)
+	require.NoError(t, err, "input_audio.data deve ser base64 padrão")
+	return decoded
+}
+
 // v6rbLogEvents returns the JSON log entries whose msg matches, in output order.
 func v6rbLogEvents(t *testing.T, output, msg string) []map[string]any {
 	t.Helper()
@@ -284,6 +322,7 @@ func TestV6Bodies(t *testing.T) {
 		t.Run("orcamento_64mib_"+style.name, func(t *testing.T) { v6rbBudget(t, ctx, style) })
 	}
 	t.Run("cancelamento", func(t *testing.T) { v6rbCancelled(t) })
+	t.Run("cancelamento_durante_get", func(t *testing.T) { v6rbCancelledInFlight(t) })
 	t.Run("log_um_por_degradacao", func(t *testing.T) { v6rbLogPerDegradation(t, ctx) })
 }
 
@@ -323,6 +362,7 @@ func v6rbMatrix(t *testing.T, ctx context.Context, style v6rbStyle) {
 	assert.Equal(t, []string{"system", "user", "assistant", "user"}, env.roles)
 	assert.Equal(t, v6rbSystem, v6rbContentText(t, env.contents[0]))
 	assert.Equal(t, v6rbHistory, v6rbContentText(t, env.contents[1]), "o anexo do histórico não sai no corpo")
+	assert.Equal(t, v6rbAssistant, v6rbContentText(t, env.contents[2]), "o histórico inteiro é preservado")
 
 	parts := v6rbContentParts(t, env.contents[3])
 	require.Len(t, parts, 3, "texto + imagem + áudio")
@@ -443,13 +483,25 @@ func v6rbAllDegraded(t *testing.T, ctx context.Context, style v6rbStyle) {
 }
 
 // v6rbBudget pins the aggregate inline budget (R4): two downloads summing above
-// media.MaxMediaBytes leave only the first one sendable.
+// media.MaxMediaBytes leave only the first one sendable, and the survivor is the
+// first payload — not the second, which the Responses 50 MiB encoded cap would
+// also reject on its own.
 func v6rbBudget(t *testing.T, ctx context.Context, style v6rbStyle) {
 	t.Helper()
 
-	first := make([]byte, 1<<20)
-	second := make([]byte, media.MaxMediaBytes)
+	first := v6rbWAVPayloadN(30 << 20)
+	second := v6rbWAVPayloadN(35 << 20)
+	// Cada áudio precisa caber no teto codificado do Responses (50 MiB, prefixo
+	// incluso) para o veredito vir do orçamento agregado; a soma excede os
+	// 64 MiB de media.MaxMediaBytes.
 	require.Greater(t, len(first)+len(second), media.MaxMediaBytes, "a fixture precisa exceder o orçamento")
+	for _, payload := range [][]byte{first, second} {
+		require.Less(t, len("data:audio/wav;base64,")+base64.StdEncoding.EncodedLen(len(payload)),
+			media.ResponsesAudioMaxBytes, "cada áudio precisa caber no teto codificado do Responses")
+	}
+	detected, ok := media.DetectMIME(first)
+	require.True(t, ok, "a fixture precisa ser detectável")
+	assert.Equal(t, "audio/wav", detected, "a fixture é áudio WAV")
 
 	srv := newV6RBServer(t, map[string][]byte{
 		"/a.wav": first,
@@ -471,9 +523,13 @@ func v6rbBudget(t *testing.T, ctx context.Context, style v6rbStyle) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, count, "só o primeiro cabe no orçamento")
 	require.Len(t, msgs, 1)
-	assert.Len(t, msgs[0].parts, 1)
+	require.Len(t, msgs[0].parts, 1)
 	assert.Len(t, msgs[0].notes, 1, "o segundo degrada por estourar o saldo")
 	assert.Len(t, msgs[0].retryNotes, 1)
+	assert.Contains(t, msgs[0].notes[0], "b.wav", "a nota identifica o anexo retirado")
+	// A parte sobrevivente é a primeira: o áudio inlined decodifica para o
+	// payload de /a.wav, não para o de /b.wav.
+	assert.Equal(t, first, v6rbAudioBytes(t, style, msgs[0].parts[0]), "a parte que sobrou é a primeira")
 	assert.Equal(t, 2, srv.count(), "os dois downloads acontecem")
 	assert.Equal(t, 1, srv.countPath("/a.wav"))
 	assert.Equal(t, 1, srv.countPath("/b.wav"))
@@ -497,7 +553,65 @@ func v6rbCancelled(t *testing.T) {
 	assert.Zero(t, srv.count(), "contexto cancelado não chega ao servidor")
 }
 
-// v6rbLogPerDegradation pins the degradation log (R4/R9): exactly one
+// v6rbCancelledInFlight pins the cancellation with a GET in flight (R4: the
+// context is checked after the download too). The cancelled attachment yields no
+// part, no note and no degradation log: a transport failure caused by the
+// cancellation is not a degradation.
+func v6rbCancelledInFlight(t *testing.T) {
+	t.Helper()
+
+	const childEnv = "V6_RB_CANCEL_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestV6Bodies$/^cancelamento_durante_get$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		assert.NotContains(t, string(out), "ai_attachment_degraded",
+			"cancelamento durante o GET não pode virar degradação logada")
+		return
+	}
+
+	// O handler sinaliza que o GET está em voo e só então bloqueia até o
+	// contexto do pedido morrer; uma goroutine cancela logo após o sinal.
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	base, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(base)
+	defer cancel()
+
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	p := v6rbProvider(srv.URL + "/v1/")
+	req := &service.CompletionRequest{
+		Messages: []service.Message{{
+			Role:    "user",
+			Content: v6rbQuestion,
+			Attachments: []service.MediaAttachment{{
+				Type:     "audio",
+				MimeType: "audio/wav",
+				Filename: "audio.wav",
+				URL:      srv.URL + "/audio.wav",
+			}},
+		}},
+	}
+
+	msgs, count, err := p.mapMessages(ctx, req, false)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled, "cancelar durante o GET é erro de contexto")
+	assert.Empty(t, msgs, "nenhuma mensagem com parte ou nota do anexo cancelado")
+	assert.Zero(t, count)
+}
+
+// v6rbLogPerDegradation pins the degradation log (R4/R9): one
 // ai_attachment_degraded event per degradation, and the text-only retry does
 // not log it again.
 func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
@@ -511,7 +625,7 @@ func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
 		require.NoError(t, err, "%s", out)
 
 		events := v6rbLogEvents(t, string(out), "ai_attachment_degraded")
-		require.Len(t, events, 1, "um evento por degradação, sem duplicar no retry")
+		require.Len(t, events, 2, "um evento por degradação, sem duplicar no retry")
 		for _, entry := range events {
 			assert.NotEmpty(t, entry["reason"], "a degradação registra o motivo fechado")
 			_, hasConversation := entry["conversation_id"]
@@ -523,14 +637,25 @@ func v6rbLogPerDegradation(t *testing.T, ctx context.Context) {
 	}
 
 	require.NoError(t, logger.Init("warn", "json"))
-	srv := newV6RBServer(t, map[string][]byte{
-		"/historico.wav": v6rbWAVPayload,
-		"/audio.wav":     v6rbWAVPayload,
-	})
+	srv := newV6RBServer(t, nil)
 	p := v6rbProvider(srv.baseURL())
-	req := v6rbRequest(srv)
+	// Duas degradações na mesma mensagem: o contador só prova "um log por
+	// degradação" quando há mais de uma.
+	req := &service.CompletionRequest{
+		Messages: []service.Message{{
+			Role:    "user",
+			Content: v6rbQuestion,
+			Attachments: []service.MediaAttachment{
+				{Type: "video", MimeType: "video/mp4", Filename: "clip.mp4", URL: srv.url("/clip.mp4")},
+				{Type: "sticker", Filename: "figura.bin", URL: srv.url("/figura.bin")},
+			},
+		}},
+	}
 
 	msgs, _, err := p.mapMessages(ctx, req, false)
+	require.NoError(t, err)
+	require.Len(t, msgs[0].notes, 2, "as duas degradações geram nota")
+	_, err = requestBody(msgs, v6rbModel, 7, 0.4, false, false)
 	require.NoError(t, err)
 	_, err = requestBody(msgs, v6rbModel, 7, 0.4, false, true)
 	require.NoError(t, err)
