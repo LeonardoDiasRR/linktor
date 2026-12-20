@@ -25,12 +25,16 @@
 | `internal/domain/entity/user.go` | `internal/domain/entity/platform_user_test.go` | Papel e JSON; `internal/domain/entity/role.go` já exclui nomes desconhecidos, não editar. |
 | `internal/infrastructure/database/migrations/00023_super_admin_platform_user.sql` (novo) | `internal/infrastructure/database/migrations_00023_integration_test.go` | Nulabilidade e reversão destrutiva restrita; fixture descartável. |
 | `internal/api/middleware/tenant_scope.go` (novo) | `internal/api/middleware/tenant_scope_test.go` | Guardas; `internal/api/middleware/auth.go` já põe as claims inclusive vazias e oferece `RequireRole`/`abortWithError`. |
-| `internal/infrastructure/database/user_repo.go` | `internal/infrastructure/database/platform_user_integration_test.go` | Tradução de UUID e INV-001. Interface estável: `pkg/testutil/mock_repos.go` não precisa mudar; o mock real está em `pkg/testutil/mock_user_repo.go`, somente leitura. |
+| `internal/application/service/user.go` | `internal/application/service/user_test.go` (modificar) | Propagar conflito do repositório como 409; não implementar as regras da trilha D. |
+| `internal/api/handlers/websocket.go` | `internal/api/handlers/websocket_test.go` (modificar) | Identidade do WebSocket vem do contexto autenticado; remover releitura do JWT. |
+| `internal/infrastructure/database/user_repo.go` | `internal/infrastructure/database/platform_user_integration_test.go` | Tradução de UUID, INV-001, colisão com identidade de plataforma no `Create` e desempate do `FindByEmail` para a conta de plataforma. Interface estável: `pkg/testutil/mock_repos.go` não precisa mudar; o mock real está em `pkg/testutil/mock_user_repo.go`, somente leitura. |
 | `internal/infrastructure/database/observability_repo.go` | `internal/infrastructure/database/platform_observability_integration_test.go` | SQL por escopo, mantendo `GetLogsByChannel` restrito. |
-| `internal/infrastructure/database/seed.go` | `internal/infrastructure/database/platform_seed_integration_test.go` | Bootstrap independente do seed demo. |
-| `cmd/server/main.go` | `cmd/server/platform_integration_test.go` | Startup e grupos de produção; testar via `internal/api/handlers/observability.go` → `internal/application/service/observability.go` → PostgreSQL. Ambos já repassam o tenant sem rejeitar `""`; não duplicar lógica. |
+| `internal/infrastructure/database/seed.go` | `internal/infrastructure/database/platform_seed_integration_test.go` | Bootstrap validado e independente do seed demo; reset não apaga a conta de plataforma. |
+| `cmd/server/main.go` | `cmd/server/platform_integration_test.go` | Startup, grupos de produção (`platform`/`protected`), registro real das rotas de tenant testável e contrato `platform` para B/E; testar via `internal/api/handlers/observability.go` → `internal/application/service/observability.go` → PostgreSQL. Ambos já repassam o tenant sem rejeitar `""`; não duplicar lógica. |
 
 Nenhuma escrita fora do mapa. `internal/api/handlers/user.go` aceita hoje role arbitrária em update: **não** confiar somente no nome do papel para liberar plataforma. Exigir também tenant vazio, sem implementar o CRUD da trilha D. O servidor em `release` pula `db.Seed`: chamar somente o bootstrap nesse ramo, nunca habilitar demo por causa das novas envs.
+
+**Contrato para as trilhas B (spec 02) e E (spec 05):** `registerAccessGroups` retorna `accessGroups{platform, protected *gin.RouterGroup}`. B e E registram suas rotas no campo `platform` (mesma cadeia de `Authenticate`, rate limit, `RequireRole("super_admin")` e `RequirePlatformScope()`), sem recriar grupo nem guardas: B monta `/admin/tenants` e `/admin/tenants/:id`; E monta `/admin/tenants/:id/owner` e demais verbos do owner. `internal/api/handlers/user.go`, `internal/application/service/user.go` e `internal/infrastructure/database/user_repo.go` são tocados também por D/E; rebase resolve os acréscimos.
 
 ### Preparação e isolamento (PowerShell na raiz)
 
@@ -53,7 +57,7 @@ Só executar com `accepting connections` na instância criada; repetir `pg_isrea
 
 ## Phase 1: Contratos independentes
 
-> **Execution:** nível 1 sem barreira; 3 tarefas, um subagente independente por tarefa, despacho imediato conforme disponibilidade dos arquivos.
+> **Execution:** nível 1 sem barreira; 5 tarefas, um subagente independente por tarefa, despacho imediato conforme disponibilidade dos arquivos.
 
 ### Task 1: Contrato de identidade e RBAC
 
@@ -198,11 +202,110 @@ func TestPlatformScopes(t *testing.T) {
 
 - [ ] **Done:** Verify acusa funções de escopo ausentes, sem falha nos imports.
 
-## Phase 2: Papel, schema e escopo
+### Task 4: Contrato de propagação do conflito de e-mail no serviço
 
-> **Execution:** nível 2 sem barreira; 2 tarefas, um subagente independente por tarefa, despachado assim que suas dependências estiverem aprovadas e commitadas e seu arquivo livre.
+**Depends on:** []
 
-### Task 4: Representar o papel sem herdar privilégios de tenant
+**Files:**
+- Modify: `internal/application/service/user_test.go` (só acrescentar o teste e o import de `pkg/errors`)
+
+**Verify:** `go test -count=1 -v ./internal/application/service -run '^TestUserService_Create_RepoConflictPropagates$'`
+
+**Interfaces:** consome `setupUserService`, `MockUserRepository.ReturnError`, `CreateUserInput`; produz `TestUserService_Create_RepoConflictPropagates(t *testing.T)`.
+
+- [ ] Em `package service`, importar `pkg/errors` e acrescentar o teste (o repositório devolve `*errors.AppError` de conflito; hoje o serviço o reembrulha como `INTERNAL_ERROR`):
+
+```go
+func TestUserService_Create_RepoConflictPropagates(t *testing.T) {
+    svc, userRepo, _ := setupUserService()
+    userRepo.ReturnError = errors.New(errors.ErrCodeConflict, "Email already in use")
+
+    _, err := svc.Create(context.Background(), &CreateUserInput{
+        TenantID: "tenant-1",
+        Email:    "taken@test.org",
+        Password: "password123",
+        Name:     "User",
+        Role:     entity.UserRoleAgent,
+    })
+
+    var app *errors.AppError
+    require.ErrorAs(t, err, &app)
+    assert.Equal(t, errors.ErrCodeConflict, app.Code)
+}
+```
+
+- [ ] **Done:** Verify acusa `INTERNAL_ERROR` em vez de `CONFLICT`, sem falha nos imports.
+
+### Task 5: Contrato de identidade do WebSocket pelo contexto
+
+**Depends on:** []
+
+**Files:**
+- Modify: `internal/api/handlers/websocket_test.go` (só alterar `TestNewWebSocketHandler` e acrescentar os dois testes)
+
+**Verify:** `go test -count=1 -v ./internal/api/handlers -run '^(TestWebSocketHandler_UsesContextIdentity|TestWebSocketHandler_RequiresContextIdentity|TestNewWebSocketHandler)$'`
+
+**Interfaces:** consome `NewAgentHub`, `WebSocketHandler`, `WSMessage`, `WSEventConnected`, `middleware.UserIDKey`/`TenantIDKey`/`UserEmailKey`; especifica `NewWebSocketHandler(hub *AgentHub) *WebSocketHandler` (sem segredo JWT) e `HandleConnection` lendo apenas o contexto.
+
+- [ ] Em `package handlers`, importar `net/http`, `net/http/httptest`, `strings`, `time`, `github.com/gorilla/websocket` e `github.com/msgfy/linktor/internal/api/middleware`; substituir `TestNewWebSocketHandler` (remove a asserção de `jwtSecret` e a chamada de 2 argumentos) e acrescentar:
+
+```go
+func TestNewWebSocketHandler(t *testing.T) {
+    gin.SetMode(gin.TestMode)
+    hub := NewAgentHub()
+    handler := NewWebSocketHandler(hub)
+    require.NotNil(t, handler)
+    assert.Equal(t, hub, handler.hub)
+}
+
+func TestWebSocketHandler_UsesContextIdentity(t *testing.T) {
+    gin.SetMode(gin.TestMode)
+    hub := NewAgentHub()
+    go hub.Run()
+    h := NewWebSocketHandler(hub)
+    r := gin.New()
+    r.Use(func(c *gin.Context) {
+        c.Set(middleware.UserIDKey, "user-1")
+        c.Set(middleware.TenantIDKey, "tenant-1")
+        c.Set(middleware.UserEmailKey, "agent@test.org")
+        c.Next()
+    })
+    r.GET("/ws", h.HandleConnection)
+    srv := httptest.NewServer(r)
+    t.Cleanup(srv.Close)
+
+    conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws?token=ignored", nil)
+    require.NoError(t, err)
+    require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+    defer conn.Close()
+    require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+    var msg WSMessage
+    require.NoError(t, conn.ReadJSON(&msg))
+    require.Equal(t, WSEventConnected, msg.Type)
+    payload, ok := msg.Payload.(map[string]interface{})
+    require.True(t, ok)
+    require.Equal(t, "user-1", payload["user_id"])
+    require.Equal(t, "tenant-1", payload["tenant_id"])
+}
+
+func TestWebSocketHandler_RequiresContextIdentity(t *testing.T) {
+    gin.SetMode(gin.TestMode)
+    h := NewWebSocketHandler(NewAgentHub())
+    r := gin.New()
+    r.GET("/ws", h.HandleConnection)
+    w := httptest.NewRecorder()
+    r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ws?token=x", nil))
+    require.Equal(t, http.StatusUnauthorized, w.Code)
+}
+```
+
+- [ ] **Done:** Verify falha por aridade/símbolo ausente (vermelho de contrato) e, após o verde de T9, o token de query é ignorado e a identidade é a do contexto.
+
+## Phase 2: Implementações de contrato
+
+> **Execution:** nível 2 sem barreira; 4 tarefas, um subagente independente por tarefa, despachado assim que suas dependências estiverem aprovadas e commitadas e seu arquivo livre.
+
+### Task 6: Representar o papel sem herdar privilégios de tenant
 
 **Depends on:** [1]
 
@@ -225,7 +328,7 @@ TenantID string `json:"tenant_id"` // Empty for platform users.
 
 - [ ] **Done:** Verify verde sem alterar helpers de tenant nem o registro de papéis.
 
-### Task 5: Aplicar migration reversível
+### Task 7: Aplicar migration reversível
 
 **Depends on:** [2]
 
@@ -250,57 +353,97 @@ ALTER TABLE users ALTER COLUMN tenant_id SET NOT NULL;
 
 - [ ] **Done:** Verify exibe `22 NO`, `23 YES`, `22 NO`, preserva os dois registros de tenant e comprova SQLSTATE `23502`. Não apagar outros nulos para forçar o rollback.
 
+### Task 8: Propagar o conflito de e-mail do repositório
+
+**Depends on:** [4]
+
+**Files:**
+- Modify: `internal/application/service/user.go:79-82`
+
+**Verify:** `go test -count=1 -v ./internal/application/service -run '^TestUserService_Create_RepoConflictPropagates$'`
+
+**Interfaces:** consome T4; mantém `CreateUserInput` e `UserService.Create`; produz o retorno direto do `*errors.AppError` devolvido por `userRepo.Create` (409 para colisão de plataforma), sem reembrulhar como `ErrCodeInternal`.
+
+- [ ] Reproduzir o vermelho. Substituir o tratamento de erro de `s.userRepo.Create` por:
+
+```go
+if err := s.userRepo.Create(ctx, user); err != nil {
+    if errors.IsAppError(err) {
+        return nil, err
+    }
+    return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to create user")
+}
+```
+
+- [ ] **Done:** Verify verde; o `CONFLICT` do repositório chega ao handler como 409 sem alterar as demais regras do serviço.
+
+### Task 9: Usar a identidade autenticada no WebSocket
+
+**Depends on:** [5]
+
+**Files:**
+- Modify: `internal/api/handlers/websocket.go:236-289`
+
+**Verify:** `go test -count=1 -v ./internal/api/handlers -run '^(TestWebSocketHandler_UsesContextIdentity|TestWebSocketHandler_RequiresContextIdentity|TestNewWebSocketHandler)$'`
+
+**Interfaces:** consome T5 e `middleware.GetUserID`/`GetTenantID`/`GetUserEmail`; produz `NewWebSocketHandler(hub *AgentHub) *WebSocketHandler` e `HandleConnection(c *gin.Context)` lendo somente o contexto preenchido por `Authenticate`, sem query, cookie nem JWT.
+
+- [ ] Remover o campo `jwtSecret`, o import `github.com/golang-jwt/jwt/v5` e o bloco de extração/parsing de token de `HandleConnection`; trocar o construtor e o início do handler por:
+
+```go
+type WebSocketHandler struct {
+    hub      *AgentHub
+    upgrader websocket.Upgrader
+}
+
+func NewWebSocketHandler(hub *AgentHub) *WebSocketHandler {
+    return &WebSocketHandler{
+        hub: hub,
+        upgrader: websocket.Upgrader{
+            ReadBufferSize:  1024,
+            WriteBufferSize: 1024,
+            CheckOrigin: func(r *http.Request) bool {
+                return isWebSocketOriginAllowed(r)
+            },
+        },
+    }
+}
+
+// HandleConnection handles WebSocket upgrade and connection
+func (h *WebSocketHandler) HandleConnection(c *gin.Context) {
+    userID := middleware.GetUserID(c)
+    tenantID := middleware.GetTenantID(c)
+    email := middleware.GetUserEmail(c)
+    if userID == "" || tenantID == "" {
+        c.JSON(http.StatusUnauthorized, gin.H{"error": "missing identity"})
+        return
+    }
+
+    // Upgrade connection
+    conn, err := h.upgrader.Upgrade(c.Writer, c.Request, nil)
+    if err != nil {
+        return
+    }
+```
+
+- [ ] Manter o restante de `HandleConnection` (criação de `AgentClient`, `h.hub.register`, `connected` e pumps) e `isWebSocketOriginAllowed` inalterados.
+
+- [ ] **Done:** Verify verde; a guarda e o WebSocket usam a mesma identidade de `AuthMiddleware.Authenticate`; `main` atualiza a chamada do construtor em T18.
+
 ## Phase 3: Guardas e contratos SQL
 
 > **Execution:** nível 3 sem barreira; 3 tarefas, um subagente independente por tarefa, despachado ao liberar suas dependências aprovadas e commitadas e seu arquivo.
 
-### Task 6: Abortar escopos incompatíveis
+### Task 10: Exercitar UUID nulo, defesa INV-001 e colisão de e-mail com a plataforma
 
-**Depends on:** [3, 4]
-
-**Files:**
-- Create: `internal/api/middleware/tenant_scope.go`
-
-**Verify:** `go test -count=1 -v ./internal/api/middleware -run 'TestPlatformScopes|TestAuthenticate'`
-
-**Interfaces:** consome T3, `entity.UserRoleSuperAdmin`, `GetTenantID`, `GetUserRole`, `abortWithError`; produz as duas funções Gin abaixo. `RequirePlatformScope` complementa, não substitui `RequireRole`.
-
-- [ ] Reproduzir vermelho. Em `package middleware`, importar `pkg/errors` como `apperrors`:
-
-```go
-func RequireTenantUser() gin.HandlerFunc {
-    return func(c *gin.Context) {
-        if GetUserRole(c)==string(entity.UserRoleSuperAdmin) || GetTenantID(c)=="" {
-            abortWithError(c,apperrors.Forbidden("tenant user required"))
-            return
-        }
-        c.Next()
-    }
-}
-
-func RequirePlatformScope() gin.HandlerFunc {
-    return func(c *gin.Context) {
-        if GetTenantID(c)!="" {
-            abortWithError(c,apperrors.Forbidden("platform scope required"))
-            return
-        }
-        c.Next()
-    }
-}
-```
-
-- [ ] **Done:** Verify verde, inclusive token de refresh recusado como acesso; não usar `MustGetTenantID`, que geraria 401.
-
-### Task 7: Exercitar UUID nulo e defesa INV-001
-
-**Depends on:** [4, 5]
+**Depends on:** [6, 7]
 
 **Files:**
 - Create: `internal/infrastructure/database/platform_user_integration_test.go`
 
 **Verify:** `go test -tags=integration -count=1 -v ./internal/infrastructure/database -run '^TestPlatformUserRepository$'`
 
-**Interfaces:** consome `platformDB(t,23)`, `entity.UserRoleSuperAdmin` e `NewUserRepository`; produz `TestPlatformUserRepository(t *testing.T)`.
+**Interfaces:** consome `platformDB(t,23)`, `entity.UserRoleSuperAdmin` (T6), migration 23 (T7) e `NewUserRepository`; produz `TestPlatformUserRepository(t *testing.T)`.
 
 - [ ] Escrever em `package database`:
 
@@ -336,6 +479,25 @@ func TestPlatformUserRepository(t *testing.T) {
         require.Equal(t,tc.target.Name,got.Name)
         require.Equal(t,tc.target.TenantID,got.TenantID)
     }
+    for _, dup := range []*entity.User{
+        entity.NewUser(a,p.Email,"hash","Dup",entity.UserRoleAgent),
+        entity.NewUser("",u.Email,"hash","Dup",entity.UserRoleSuperAdmin),
+    } {
+        dup.ID = uuid.NewString()
+        err := r.Create(ctx,dup)
+        var app *apperrors.AppError
+        require.ErrorAs(t,err,&app)
+        require.Equal(t,apperrors.ErrCodeConflict,app.Code)
+        _, err = r.FindByID(ctx,dup.ID)
+        require.Error(t,err)
+    }
+    _, err = db.Pool.Exec(ctx,`INSERT INTO users(tenant_id,email,password_hash,name,role)
+        VALUES ($1,$2,'h','Legacy','agent')`,a,p.Email)
+    require.NoError(t,err)
+    legacy,err := r.FindByEmail(ctx,p.Email)
+    require.NoError(t,err)
+    require.Equal(t,p.ID,legacy.ID)
+    require.Empty(t,legacy.TenantID)
     p.Name="Updated"
     require.NoError(t,r.Update(ctx,p))
     got,err := r.FindByID(ctx,p.ID)
@@ -353,18 +515,18 @@ func TestPlatformUserRepository(t *testing.T) {
 }
 ```
 
-- [ ] **Done:** capturar falha ao criar o UUID vazio, não erro de migration.
+- [ ] **Done:** capturar falha ao criar o UUID vazio, não erro de migration; registrar também que a criação de tenant com e-mail da plataforma e a criação de plataforma com e-mail de tenant devem devolver `CONFLICT`, e que `FindByEmail` com duplicata legada devolve a linha de plataforma.
 
-### Task 8: Fixar resultados de observabilidade em dois tenants
+### Task 11: Fixar resultados de observabilidade em dois tenants
 
-**Depends on:** [5]
+**Depends on:** [7]
 
 **Files:**
 - Create: `internal/infrastructure/database/platform_observability_integration_test.go`
 
 **Verify:** `go test -tags=integration -count=1 -v ./internal/infrastructure/database -run '^TestPlatformObservability$'`
 
-**Interfaces:** usa schema 23 de T5, `platformDB`, `seedConversation(t,ctx,db) string` e `NewObservabilityRepository(db)`; produz `TestPlatformObservability(t *testing.T)`.
+**Interfaces:** usa schema 23 de T7, `platformDB`, `seedConversation(t,ctx,db) string` e `NewObservabilityRepository(db)`; produz `TestPlatformObservability(t *testing.T)`.
 
 - [ ] Em `package database`, criar uma conversa por tenant, tempos distintos e um log antigo e recente por tenant:
 
@@ -443,31 +605,96 @@ func TestPlatformObservability(t *testing.T) {
 
 - [ ] **Done:** registrar falha de escopo vazio em SQL; guardar também erros de codificação de intervalo revelados por pgx.
 
+### Task 12: Abortar escopos incompatíveis
+
+**Depends on:** [3, 6]
+
+**Files:**
+- Create: `internal/api/middleware/tenant_scope.go`
+
+**Verify:** `go test -count=1 -v ./internal/api/middleware -run 'TestPlatformScopes|TestAuthenticate'`
+
+**Interfaces:** consome T3, `entity.UserRoleSuperAdmin` (T6), `GetTenantID`, `GetUserRole`, `abortWithError`; produz as duas funções Gin abaixo. `RequirePlatformScope` complementa, não substitui `RequireRole`.
+
+- [ ] Reproduzir vermelho. Em `package middleware`, importar `pkg/errors` como `apperrors`:
+
+```go
+func RequireTenantUser() gin.HandlerFunc {
+    return func(c *gin.Context) {
+        if GetUserRole(c)==string(entity.UserRoleSuperAdmin) || GetTenantID(c)=="" {
+            abortWithError(c,apperrors.Forbidden("tenant user required"))
+            return
+        }
+        c.Next()
+    }
+}
+
+func RequirePlatformScope() gin.HandlerFunc {
+    return func(c *gin.Context) {
+        if GetTenantID(c)!="" {
+            abortWithError(c,apperrors.Forbidden("platform scope required"))
+            return
+        }
+        c.Next()
+    }
+}
+```
+
+- [ ] **Done:** Verify verde, inclusive token de refresh recusado como acesso; não usar `MustGetTenantID`, que geraria 401.
+
 ## Phase 4: Persistência e agregação
 
 > **Execution:** nível 4 sem barreira; 2 tarefas, um subagente independente por tarefa assim que suas dependências estiverem aprovadas e commitadas e o arquivo livre.
 
-### Task 9: Traduzir tenant vazio somente nas operações globais de usuário
+### Task 13: Traduzir tenant vazio nas operações de usuário e impedir colisão com a plataforma
 
-**Depends on:** [7]
+**Depends on:** [10]
 
 **Files:**
 - Modify: `internal/infrastructure/database/user_repo.go:25-211`
 
 **Verify:** `go test -tags=integration -count=1 -v ./internal/infrastructure/database -run 'TestPlatformUserRepository|TestUserRepository_TenantIsolation_DefenseInDepth'`
 
-**Interfaces:** consome T7; mantém `Create(ctx,*entity.User) error`, `FindByID`/`FindByEmail(ctx,string) (*entity.User,error)`, `Update(ctx,*entity.User) error`, `Delete(ctx,id,tenantID string) error` (ctx é `context.Context`).
+**Interfaces:** consome T10; mantém `Create(ctx,*entity.User) error`, `FindByID`/`FindByEmail(ctx,string) (*entity.User,error)`, `Update(ctx,*entity.User) error`, `Delete(ctx,id,tenantID string) error` (ctx é `context.Context`). Produz `CONFLICT` para colisão com a identidade de plataforma e desempate determinístico do `FindByEmail`.
 
-- [ ] Reproduzir T7. Substituir somente `VALUES` de Create, início dos dois SELECT globais e predicados de Update e Delete, respectivamente:
+- [ ] Reproduzir T10. Em `Create`, abrir transação, executar `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE` (mesma serialização do bootstrap), consultar `SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND (tenant_id IS NULL OR $2 = ''))` com `user.Email,user.TenantID`; se existir, retornar `errors.New(errors.ErrCodeConflict, "Email already in use")`. Executar o mesmo `INSERT` de 11 parâmetros em `tx.Exec` com `VALUES ($1, NULLIF($2, '')::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, envolver erro SQL em `errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")` e concluir com `tx.Commit(ctx)` (com `defer tx.Rollback(ctx)`). Sem mexer no formato dos 11 argumentos além do `user.TenantID` passado como está:
 
-```sql
-VALUES ($1, NULLIF($2, '')::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+```go
+tx, err := r.db.Pool.Begin(ctx)
+if err != nil {
+    return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
+}
+defer tx.Rollback(ctx)
+if _, err := tx.Exec(ctx, `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+    return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
+}
+var taken bool
+if err := tx.QueryRow(ctx, `SELECT EXISTS(
+    SELECT 1 FROM users WHERE email = $1 AND (tenant_id IS NULL OR $2 = '')
+)`, user.Email, user.TenantID).Scan(&taken); err != nil {
+    return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
+}
+if taken {
+    return errors.New(errors.ErrCodeConflict, "Email already in use")
+}
+if _, err := tx.Exec(ctx, query,
+    user.ID, user.TenantID, user.Email, user.PasswordHash, user.Name,
+    string(user.Role), user.AvatarURL, string(user.Status), user.LastLoginAt, user.CreatedAt, user.UpdatedAt,
+); err != nil {
+    return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
+}
+return tx.Commit(ctx)
 ```
 
+- [ ] Nos dois SELECT globais (`FindByID` e `FindByEmail`), trocar as colunas iniciais por `SELECT id, COALESCE(tenant_id::text, ''), email, password_hash, name, role, avatar_url,` (mantendo `status, last_login_at, created_at, updated_at`). Em `FindByEmail`, acrescentar desempate para a identidade de plataforma em duplicatas legadas:
+
 ```sql
-SELECT id, COALESCE(tenant_id::text, ''), email, password_hash, name, role, avatar_url,
-       status, last_login_at, created_at, updated_at
+WHERE email = $1
+ORDER BY users.tenant_id NULLS FIRST, users.created_at ASC
+LIMIT 1
 ```
+
+- [ ] Substituir os predicados de `Update` e `Delete`, respectivamente:
 
 ```sql
 WHERE id = $9 AND tenant_id IS NOT DISTINCT FROM NULLIF($10, '')::uuid
@@ -477,18 +704,18 @@ WHERE id = $9 AND tenant_id IS NOT DISTINCT FROM NULLIF($10, '')::uuid
 DELETE FROM users WHERE id = $1 AND tenant_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid
 ```
 
-- [ ] **Done:** Verify verde com `RowsAffected()==0` ainda not-found. Conferir `git diff -- internal/infrastructure/database/user_repo.go`: não alterar `FindByTenantAndEmail`, `FindByTenant`, `CountByTenant`, `FindAvailableAgents` ou scanners.
+- [ ] **Done:** Verify verde com `RowsAffected()==0` ainda not-found; `Create` recusa colisão com a plataforma (tenant bloqueia e-mail de plataforma; plataforma bloqueia qualquer e-mail existente) e continua aceitando e-mails repetidos entre tenants distintos; `FindByEmail` devolve a linha de plataforma mesmo com duplicata legada. Conferir `git diff -- internal/infrastructure/database/user_repo.go`: não alterar `FindByTenantAndEmail`, `FindByTenant`, `CountByTenant`, `FindAvailableAgents` ou scanners.
 
-### Task 10: Remover apenas a restrição de tenant no escopo global
+### Task 14: Remover apenas a restrição de tenant no escopo global
 
-**Depends on:** [8]
+**Depends on:** [11]
 
 **Files:**
 - Modify: `internal/infrastructure/database/observability_repo.go:44-411`
 
 **Verify:** `go test -tags=integration -count=1 -v ./internal/infrastructure/database -run '^TestPlatformObservability$'`
 
-**Interfaces:** consome T8; preserva `repository.ObservabilityRepository`, `entity.MessageLogFilter`, `entity.StatsFilter`, retornos e períodos.
+**Interfaces:** consome T11; preserva `repository.ObservabilityRepository`, `entity.MessageLogFilter`, `entity.StatsFilter`, retornos e períodos.
 
 - [ ] Confirmar vermelho. Em `GetLogs` substituir a construção inicial até `argIdx := 4` pelo trecho abaixo. Manter os filtros seguintes, count e paginação na mesma base:
 
@@ -541,18 +768,18 @@ if err := r.db.Pool.QueryRow(ctx,rtQuery,filter.TenantID).Scan(&rtStats.AvgMs,&r
 
 > **Execution:** nível 5 sem barreira; 1 tarefa, um subagente independente assim que sua dependência estiver aprovada e commitada e o arquivo livre.
 
-### Task 11: Testar bootstrap com base povoada
+### Task 15: Testar bootstrap com base povoada, credenciais inválidas e reset concorrente
 
-**Depends on:** [9]
+**Depends on:** [13]
 
 **Files:**
 - Create: `internal/infrastructure/database/platform_seed_integration_test.go`
 
 **Verify:** `go test -tags=integration -count=1 -v ./internal/infrastructure/database -run '^TestPlatformSeed'`
 
-**Interfaces:** usa T9 para criar e reler contas reais, `(*PostgresDB).Seed(context.Context) error`; produz `TestPlatformSeed(t *testing.T)`.
+**Interfaces:** usa T13 para criar e reler contas reais, `(*PostgresDB).Seed(context.Context) error`, `SeedSuperAdmin(ctx) error` e `resetDemoData(ctx context.Context, tx pgx.Tx) error` (T16); produz `TestPlatformSeed`, `TestPlatformSeedReservedDemoEmail`, `TestPlatformSeedResetPreservesPlatform` e `TestPlatformSeedConcurrentReset`.
 
-- [ ] Em `package database`, isolar envs com `t.Setenv`; testar ausência, valores parciais, conflito e reconciliação:
+- [ ] Em `package database`, isolar envs com `t.Setenv`; testar ausência, valores parciais, credenciais inválidas, conflito, reconciliação, reset que preserva a conta de plataforma e dois `Seed` concorrentes:
 
 ```go
 func TestPlatformSeed(t *testing.T) {
@@ -576,7 +803,7 @@ func TestPlatformSeed(t *testing.T) {
         require.NoError(t,db.Pool.QueryRow(ctx,`SELECT count(*) FROM users`).Scan(&n))
         require.Equal(t,want,n)
     }
-    for _, pair := range [][2]string{{"",""},{"",pass},{email,""},{u.Email,pass}} {
+    for _, pair := range [][2]string{{"",""},{"",pass},{email,""},{u.Email,pass},{"not-an-email",pass},{email,"12345"}} {
         seed(pair[0],pair[1])
         count(1)
     }
@@ -603,6 +830,10 @@ func TestPlatformSeed(t *testing.T) {
     again:=root(pass)
     require.Equal(t,p.ID,again.ID)
     require.Equal(t,p.PasswordHash,again.PasswordHash)
+    seed("not-an-email",uuid.NewString())
+    seed(email,"12345")
+    count(2)
+    require.Equal(t,p.ID,root(pass).ID)
     p.Status=entity.UserStatusInactive
     require.NoError(t,r.Update(ctx,p))
     next:=uuid.NewString()
@@ -626,102 +857,228 @@ func TestPlatformSeedReservedDemoEmail(t *testing.T) {
     require.Equal(t,1,total)
     require.Equal(t,1,platform)
 }
+
+func TestPlatformSeedResetPreservesPlatform(t *testing.T) {
+    ctx, db := t.Context(),platformDB(t,23)
+    t.Setenv("SEED_RESET_DESTRUCTIVE","true")
+    t.Setenv("SEED_SUPER_ADMIN_EMAIL","root@test.org")
+    pass := uuid.NewString()
+    t.Setenv("SEED_SUPER_ADMIN_PASSWORD",pass)
+    require.NoError(t,db.SeedSuperAdmin(ctx))
+    tenantID := seedBareTenant(t,ctx,db)
+    r := NewUserRepository(db)
+    u := entity.NewUser(tenantID,"member@test.org","hash","Member",entity.UserRoleAgent)
+    u.ID=uuid.NewString()
+    require.NoError(t,r.Create(ctx,u))
+    tx,err:=db.Pool.Begin(ctx)
+    require.NoError(t,err)
+    require.NoError(t,resetDemoData(ctx,tx))
+    require.NoError(t,tx.Commit(ctx))
+    root,err:=r.FindByEmail(ctx,"root@test.org")
+    require.NoError(t,err)
+    require.Empty(t,root.TenantID)
+    require.NoError(t,bcrypt.CompareHashAndPassword([]byte(root.PasswordHash),[]byte(pass)))
+    _,err=r.FindByID(ctx,u.ID)
+    var app *apperrors.AppError
+    require.ErrorAs(t,err,&app)
+    require.Equal(t,apperrors.ErrCodeUserNotFound,app.Code)
+    var tenants int
+    require.NoError(t,db.Pool.QueryRow(ctx,`SELECT count(*) FROM tenants`).Scan(&tenants))
+    require.Zero(t,tenants)
+}
+
+func TestPlatformSeedConcurrentReset(t *testing.T) {
+    ctx, db := t.Context(),platformDB(t,23)
+    pass := uuid.NewString()
+    t.Setenv("SEED_RESET_DESTRUCTIVE","true")
+    t.Setenv("SEED_SUPER_ADMIN_EMAIL","root@test.org")
+    t.Setenv("SEED_SUPER_ADMIN_PASSWORD",pass)
+    errs:=make(chan error,2)
+    var wg sync.WaitGroup
+    for range 2 {
+        wg.Add(1)
+        go func(){ defer wg.Done(); errs<-db.Seed(ctx) }()
+    }
+    wg.Wait()
+    close(errs)
+    for err:=range errs { require.NoError(t,err) }
+    var platform,demo,tenants int
+    require.NoError(t,db.Pool.QueryRow(ctx,`SELECT count(*) FILTER (WHERE tenant_id IS NULL AND role='super_admin'),
+        count(*) FILTER (WHERE tenant_id IS NOT NULL), count(DISTINCT tenant_id) FILTER (WHERE tenant_id IS NOT NULL)
+        FROM users`).Scan(&platform,&demo,&tenants))
+    require.Equal(t,1,platform)
+    require.Equal(t,2,demo)
+    require.Equal(t,1,tenants)
+    root,err:=NewUserRepository(db).FindByEmail(ctx,"root@test.org")
+    require.NoError(t,err)
+    require.NoError(t,bcrypt.CompareHashAndPassword([]byte(root.PasswordHash),[]byte(pass)))
+}
 ```
 
-- [ ] **Done:** Verify falha em `count(2)` porque hoje `users > 0` impede o bootstrap e a conta demo não é de plataforma. O seed demo atual imprime a senha aleatória: excluir essa linha do relato. Conferir no verde também os níveis de log de T12.
+- [ ] **Done:** Verify falha por símbolo ausente (`resetDemoData`) e por comportamento: hoje `users > 0` impede o bootstrap, a conta demo não é de plataforma, credenciais inválidas criam/alteram conta e o reset apaga a conta de plataforma. `TestPlatformSeedResetPreservesPlatform` reproduz o `DELETE FROM users` antigo sobre base com plataforma; `TestPlatformSeedConcurrentReset` exige que só um startup semeie demo e que a conta de plataforma fique única e ativa. O seed demo atual imprime a senha aleatória: excluir essa linha do relato. Conferir no verde também os níveis de log de T16.
 
-## Phase 6: Bootstrap idempotente
+## Phase 6: Bootstrap idempotente, validado e serializado
 
 > **Execution:** nível 6 sem barreira; 1 tarefa, um subagente independente despachado ao liberar a dependência aprovada e commitada e o arquivo.
 
-### Task 12: Garantir a identidade configurada sem promover outra conta
+### Task 16: Garantir a identidade configurada sem promover outra conta e sem apagá-la no reset
 
-**Depends on:** [11]
+**Depends on:** [15]
 
 **Files:**
 - Modify: `internal/infrastructure/database/seed.go:3-75`
 
 **Verify:** `go test -tags=integration -count=1 -v ./internal/infrastructure/database -run 'TestPlatformSeed|TestSeedResetDestructive|TestGenerateSeedPassword'`
 
-**Interfaces:** consome T11; produz `(*PostgresDB).SeedSuperAdmin(ctx context.Context) error` e preserva `Seed(ctx context.Context) error`.
+**Interfaces:** consome T15; produz `(*PostgresDB).SeedSuperAdmin(ctx context.Context) error`, `(*PostgresDB).seedPlatform(ctx context.Context, allowReset bool) (int64, error)`, `applyPlatformBootstrap(ctx, tx, email, password) error`, `validSuperAdminCredentials(email, password string) bool` e `resetDemoData(ctx context.Context, tx pgx.Tx) error`; preserva `Seed(ctx context.Context) error`.
 
-- [ ] Reproduzir vermelho. A unicidade atual é `(tenant_id,email)`, incapaz de serializar duas inserções com `NULL`. Usar transação curta com lock no bootstrap configurado; não usar `FindByEmail` isoladamente, pois poderia escolher uma conta arbitrária entre duplicatas. Não expor segredo no logger. Inserir o método:
+- [ ] Reproduzir vermelho. A unicidade atual é `(tenant_id,email)`, incapaz de serializar duas inserções com `NULL`. Usar transação curta com lock na decisão de reset, na contagem e no bootstrap (tudo sob o mesmo lock, evitando que outro startup apague a conta de plataforma). Validar e-mail e senha com os mesmos tags de `LoginRequest` em `handlers/auth.go` (`binding:"required,email"` e `binding:"required,min=6"`) **antes de gravar**; não logar segredo. Importar `strings`, `github.com/gin-gonic/gin/binding` e `github.com/jackc/pgx/v5` no arquivo. Inserir:
 
 ```go
-func (db *PostgresDB) SeedSuperAdmin(ctx context.Context) error {
-    email:=strings.TrimSpace(os.Getenv("SEED_SUPER_ADMIN_EMAIL"))
-    password:=os.Getenv("SEED_SUPER_ADMIN_PASSWORD")
-    if email=="" || password=="" {
-        logger.Warn("Super admin bootstrap skipped: missing credentials")
-        return nil
+func validSuperAdminCredentials(email, password string) bool {
+    return binding.Validator.ValidateStruct(&struct {
+        Email    string `binding:"required,email"`
+        Password string `binding:"required,min=6"`
+    }{Email: email, Password: password}) == nil
+}
+
+func resetDemoData(ctx context.Context, tx pgx.Tx) error {
+    for _, query := range []string{
+        "DELETE FROM messages",
+        "DELETE FROM conversations",
+        "DELETE FROM contact_identities",
+        "DELETE FROM contacts",
+        "DELETE FROM channels",
+        "DELETE FROM users WHERE tenant_id IS NOT NULL",
+        "DELETE FROM tenants",
+    } {
+        if _, err := tx.Exec(ctx, query); err != nil {
+            return err
+        }
     }
-    tx,err:=db.Pool.Begin(ctx)
-    if err!=nil { return err }
-    defer tx.Rollback(ctx)
-    if _,err=tx.Exec(ctx,`LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`); err!=nil { return err }
+    return nil
+}
+
+func applyPlatformBootstrap(ctx context.Context, tx pgx.Tx, email, password string) error {
     var count int
     var eligible bool
-    var hash,status string
-    err=tx.QueryRow(ctx,`SELECT count(*),COALESCE(bool_and(tenant_id IS NULL AND role=$2),false),
+    var hash, status string
+    err := tx.QueryRow(ctx, `SELECT count(*),COALESCE(bool_and(tenant_id IS NULL AND role=$2),false),
         COALESCE(min(password_hash),''),COALESCE(min(status),'') FROM users WHERE email=$1`,
-        email,string(entity.UserRoleSuperAdmin)).Scan(&count,&eligible,&hash,&status)
-    if err!=nil { return err }
-    if count>1 || (count==1 && !eligible) {
+        email, string(entity.UserRoleSuperAdmin)).Scan(&count, &eligible, &hash, &status)
+    if err != nil { return err }
+    if count > 1 || (count == 1 && !eligible) {
         logger.Error("Super admin bootstrap skipped: email already in use")
         return nil
     }
-    if count==0 || bcrypt.CompareHashAndPassword([]byte(hash),[]byte(password))!=nil {
-        b,err:=bcrypt.GenerateFromPassword([]byte(password),bcrypt.DefaultCost)
-        if err!=nil { return err }
-        hash=string(b)
-    } else if status==string(entity.UserStatusActive) {
+    if count == 0 || bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
+        b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+        if err != nil { return err }
+        hash = string(b)
+    } else if status == string(entity.UserStatusActive) {
         return nil
     }
-    if count==0 {
-        _,err=tx.Exec(ctx,`INSERT INTO users(tenant_id,email,password_hash,name,role,status)
-            VALUES(NULL,$1,$2,'Super Admin',$3,'active')`,email,hash,string(entity.UserRoleSuperAdmin))
+    if count == 0 {
+        _, err = tx.Exec(ctx, `INSERT INTO users(tenant_id,email,password_hash,name,role,status)
+            VALUES(NULL,$1,$2,'Super Admin',$3,'active')`, email, hash, string(entity.UserRoleSuperAdmin))
     } else {
-        _,err=tx.Exec(ctx,`UPDATE users SET password_hash=$2,status='active',updated_at=now()
-            WHERE email=$1 AND tenant_id IS NULL AND role=$3`,email,hash,string(entity.UserRoleSuperAdmin))
+        _, err = tx.Exec(ctx, `UPDATE users SET password_hash=$2,status='active',updated_at=now()
+            WHERE email=$1 AND tenant_id IS NULL AND role=$3`, email, hash, string(entity.UserRoleSuperAdmin))
     }
-    if err!=nil { return err }
-    return tx.Commit(ctx)
+    return err
+}
+
+// seedPlatform serializes the reset decision, the pre-bootstrap count and the
+// platform bootstrap on the users table. It returns the user count observed
+// before the platform insert.
+func (db *PostgresDB) seedPlatform(ctx context.Context, allowReset bool) (int64, error) {
+    email := strings.TrimSpace(os.Getenv("SEED_SUPER_ADMIN_EMAIL"))
+    password := os.Getenv("SEED_SUPER_ADMIN_PASSWORD")
+    bootstrap := email != "" && password != ""
+    if !bootstrap {
+        logger.Warn("Super admin bootstrap skipped: missing credentials")
+    } else if !validSuperAdminCredentials(email, password) {
+        logger.Error("Super admin bootstrap skipped: invalid credentials")
+        bootstrap = false
+    }
+    tx, err := db.Pool.Begin(ctx)
+    if err != nil { return 0, err }
+    defer tx.Rollback(ctx)
+    if _, err = tx.Exec(ctx, `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`); err != nil { return 0, err }
+    var userCount int64
+    if err = tx.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&userCount); err != nil { return 0, err }
+    if allowReset && userCount == 0 && seedResetDestructiveEnabled() {
+        logger.Warn("SEED_RESET_DESTRUCTIVE=true: wiping demo data before seeding")
+        if err = resetDemoData(ctx, tx); err != nil { return 0, err }
+    }
+    if bootstrap {
+        if err = applyPlatformBootstrap(ctx, tx, email, password); err != nil { return 0, err }
+    }
+    return userCount, tx.Commit(ctx)
+}
+
+func (db *PostgresDB) SeedSuperAdmin(ctx context.Context) error {
+    _, err := db.seedPlatform(ctx, false)
+    return err
 }
 ```
 
-- [ ] Em `Seed` manter a contagem **anterior** ao bootstrap para não suprimir demo em banco vazio. Mover o bloco existente `if userCount > 0` para depois do reset opt-in e do bootstrap. No reset mudar apenas a condição para `if userCount == 0 && seedResetDestructiveEnabled()`, garantindo que ele nunca apague a conta recém-criada nem dados de base ocupada. Imediatamente após o reset inserir:
+- [ ] Em `Seed`, remover a contagem/early-return e o bloco de reset antigos do topo; manter o restante do seed demo. Trocar o início por (a contagem retornada é a **anterior** ao bootstrap, para não suprimir demo em banco vazio; o reset já ocorreu sob lock e `DELETE FROM users WHERE tenant_id IS NOT NULL` nunca apaga a plataforma):
 
 ```go
-if err := db.SeedSuperAdmin(ctx); err != nil { return err }
-if userCount > 0 {
-    logger.Info("Database already seeded, skipping...")
-    return nil
-}
-email:=strings.TrimSpace(os.Getenv("SEED_SUPER_ADMIN_EMAIL"))
-if os.Getenv("SEED_SUPER_ADMIN_PASSWORD")!="" && (email=="admin@demo.com" || email=="agent@demo.com") {
-    logger.Warn("Demo seed skipped: reserved platform email")
-    return nil
-}
+func (db *PostgresDB) Seed(ctx context.Context) error {
+    userCount, err := db.seedPlatform(ctx, true)
+    if err != nil {
+        return err
+    }
+    if userCount > 0 {
+        logger.Info("Database already seeded, skipping...")
+        return nil
+    }
+    email := strings.TrimSpace(os.Getenv("SEED_SUPER_ADMIN_EMAIL"))
+    if os.Getenv("SEED_SUPER_ADMIN_PASSWORD") != "" && (email == "admin@demo.com" || email == "agent@demo.com") {
+        logger.Warn("Demo seed skipped: reserved platform email")
+        return nil
+    }
+    logger.Info("Seeding database with initial data...")
 ```
 
-- [ ] **Done:** Verify verde, saída `WARN` para ausência/parcial e `ERROR` para e-mail ocupado, sem senha de plataforma. Conferir que erro SQL ou bcrypt retorna ao chamador e não vira criação alternativa. Explicitar no relato: com as duas envs persistentes o próximo startup reconcilia senha/status da conta de plataforma configurada, inclusive após mudança via `/me/password`.
+- [ ] **Done:** Verify verde, saída `WARN` para ausência/parcial, `ERROR` para e-mail ocupado e credenciais inválidas, sem senha de plataforma. Conferir que erro SQL ou bcrypt retorna ao chamador e não vira criação alternativa. Explicitar no relato: com as duas envs persistentes o próximo startup reconcilia senha/status da conta de plataforma configurada, inclusive após mudança via `/me/password`; o reset opt-in preserva a conta de plataforma e a decisão/count/bootstrap compartilham o lock.
 
 ## Phase 7: Contrato de borda HTTP
 
 > **Execution:** nível 7 sem barreira; 1 tarefa, um subagente independente assim que as dependências estiverem aprovadas e commitadas e o arquivo livre.
 
-### Task 13: Provar startup, login, refresh, isolamento e observabilidade ponta a ponta
+### Task 17: Provar startup, login, refresh, isolamento em rotas reais, WebSocket e observabilidade ponta a ponta
 
-**Depends on:** [6, 10, 12]
+**Depends on:** [12, 14, 16, 8, 9]
 
 **Files:**
 - Create: `cmd/server/platform_integration_test.go`
 
 **Verify:** `go test -tags=integration -count=1 -v ./cmd/server -run '^TestPlatformHTTP$'`
 
-**Interfaces:** usa guardas T6 via grupos de produção, SQL T10, bootstrap T12. Especifica `seedStartup(ctx context.Context, db *database.PostgresDB, demo bool) error` e `registerAccessGroups(api *gin.RouterGroup, auth *middleware.AuthMiddleware, limiter *middleware.RateLimiter, profile *handlers.AuthHandler, obs *handlers.ObservabilityHandler) *gin.RouterGroup`. O retorno é o grupo `protected` real; os três handlers de negócio de tenant serão sentinelas. O teste não reconstrói as guardas, `/me` ou o grupo de observabilidade.
+**Interfaces:** usa guardas T12 via grupos de produção, SQL T14, bootstrap T16, propagação de conflito T8 e identidade WS T9. Especifica:
 
-- [ ] Em `package main` abrir o PostgreSQL descartável com as mesmas envs (helpers privados de `package database` não são exportados). Exercitar o ramo sem demo primeiro sem envs e depois com credenciais; conectar os handlers reais. Blocos seguintes são sequenciais, no mesmo arquivo:
+```go
+type accessGroups struct {
+    platform  *gin.RouterGroup
+    protected *gin.RouterGroup
+}
+
+func registerAccessGroups(api *gin.RouterGroup,auth *middleware.AuthMiddleware,limiter *middleware.RateLimiter,
+    profile *handlers.AuthHandler,obs *handlers.ObservabilityHandler) accessGroups
+
+type tenantRouteDeps struct { /* campos com os nomes das variáveis locais do bloco de rotas de tenant em main.go */ }
+
+func registerTenantRoutes(protected *gin.RouterGroup,deps tenantRouteDeps)
+
+func seedStartup(ctx context.Context,db *database.PostgresDB,demo bool) error
+```
+
+- `groups.platform` é o ponto de montagem de B/E (herda `Authenticate`, limite, `RequireRole("super_admin")` e `RequirePlatformScope()`); `groups.protected` é o grupo real das rotas de tenant. O teste registra um probe autenticado em `groups.platform` (`GET /admin/tenants`) para provar que o ponto de montagem de B/E herda as guardas, e registra todas as rotas de tenant reais via `registerTenantRoutes(groups.protected, ...)`, sem sentinelas. Só os campos usados nas rotas exercitadas positivamente (`tenantHandler`, `userHandler`, `auditMw`, `authMiddleware`, `wsHandler`) são reais; os demais ficam nil porque as guardas abortam 403/401 antes dos handlers. O teste não reconstrói as guardas, `/me`, `/observability`, rotas de tenant nem `/ws`.
+
+- [ ] Em `package main` abrir o PostgreSQL descartável com as mesmas envs (helpers privados de `package database` não são exportados). Exercitar o ramo sem demo primeiro sem envs, depois com credencial inválida (não cria nada) e depois com credenciais válidas; conectar os handlers reais. Blocos seguintes são sequenciais, no mesmo arquivo:
 
 ```go
 func TestPlatformHTTP(t *testing.T) {
@@ -752,15 +1109,24 @@ func TestPlatformHTTP(t *testing.T) {
     require.NoError(t,db.Pool.QueryRow(ctx,`SELECT count(*) FROM users`).Scan(&n))
     require.Zero(t,n)
     pass:=uuid.NewString()
-    t.Setenv("SEED_SUPER_ADMIN_EMAIL","root@test.org")
+    t.Setenv("SEED_SUPER_ADMIN_EMAIL","not-an-email")
     t.Setenv("SEED_SUPER_ADMIN_PASSWORD",pass)
+    require.NoError(t,seedStartup(ctx,db,false))
+    require.NoError(t,db.Pool.QueryRow(ctx,`SELECT count(*) FROM users`).Scan(&n))
+    require.Zero(t,n)
+    t.Setenv("SEED_SUPER_ADMIN_EMAIL","root@test.org")
     require.NoError(t,seedStartup(ctx,db,false))
     require.NoError(t,db.Pool.QueryRow(ctx,`SELECT count(*) FROM tenants`).Scan(&n))
     require.Zero(t,n)
     users:=database.NewUserRepository(db)
+    tenantRepo:=database.NewTenantRepository(db)
+    tenantService:=service.NewTenantService(tenantRepo,users,nil,nil)
+    auditMw:=middleware.NewAuditMiddleware(service.NewAuditService(database.NewAuditLogRepository(db)))
+    hub:=handlers.NewAgentHub()
+    go hub.Run()
     auth:=service.NewAuthService(users,&config.JWTConfig{Secret:uuid.NewString(),Issuer:"track-a",AccessTokenTTL:15,RefreshTokenTTL:168})
     keys:=service.NewAPIKeyService(database.NewAPIKeyRepository(db))
-    profile:=handlers.NewAuthHandler(auth,service.NewUserService(users,nil),handlers.AuthCookieConfig{})
+    profile:=handlers.NewAuthHandler(auth,service.NewUserService(users,tenantRepo),handlers.AuthCookieConfig{})
     obsService:=service.NewObservabilityService(database.NewObservabilityRepository(db),nil)
     obs:=handlers.NewObservabilityHandler(obsService)
     r:=gin.New()
@@ -776,10 +1142,19 @@ func TestPlatformHTTP(t *testing.T) {
     api:=r.Group("/api/v1")
     api.POST("/auth/login",profile.Login)
     api.POST("/auth/refresh",profile.RefreshToken)
-    protected:=registerAccessGroups(api,middleware.NewAuthMiddleware(auth,keys),nil,profile,obs)
-    for _,path:=range []string{"/tenant","/users","/conversations"} {
-        protected.GET(path,func(c *gin.Context){ c.Status(204) })
-    }
+    authMw:=middleware.NewAuthMiddleware(auth,keys)
+    groups:=registerAccessGroups(api,authMw,nil,profile,obs)
+    require.NotNil(t,groups.platform)
+    require.NotNil(t,groups.protected)
+    mountCalled:=false
+    groups.platform.GET("/admin/tenants",func(c *gin.Context){ mountCalled=true; c.Status(204) })
+    registerTenantRoutes(groups.protected,tenantRouteDeps{
+        tenantHandler:handlers.NewTenantHandler(tenantService),
+        userHandler:handlers.NewUserHandler(service.NewUserService(users,tenantRepo)),
+        auditMw:auditMw,
+        authMiddleware:authMw,
+        wsHandler:handlers.NewWebSocketHandler(hub),
+    })
     call:=func(method,path,token string,body any,want int) []byte {
         t.Helper()
         b,err:=json.Marshal(body)
@@ -820,10 +1195,26 @@ func TestPlatformHTTP(t *testing.T) {
     token:=refreshed.Data.AccessToken
     call("PUT","/me",token,gin.H{"name":"Updated"},200)
     require.Contains(t,string(call("GET","/me",token,nil,200)),`"name":"Updated"`)
-    for _,path:=range []string{"/tenant","/users","/conversations"} { call("GET",path,token,nil,403) }
-    for _,bad:=range []string{"","invalid",root.RefreshToken} {
-        for _,path:=range []string{"/me","/tenant","/observability/logs"} { call("GET",path,bad,nil,401) }
+    require.False(t,mountCalled)
+    call("GET","/admin/tenants",token,nil,204)
+    require.True(t,mountCalled)
+    var tenantRoutes []string
+    for _,route:=range r.Routes() {
+        path:=route.Path
+        if !strings.HasPrefix(path,"/api/v1/") || path=="/api/v1/me" || strings.HasPrefix(path,"/api/v1/me/") ||
+            strings.HasPrefix(path,"/api/v1/observability") || strings.HasPrefix(path,"/api/v1/admin/") ||
+            strings.HasPrefix(path,"/api/v1/auth/") { continue }
+        tenantRoutes=append(tenantRoutes,path)
+        call(route.Method,strings.TrimPrefix(path,"/api/v1"),token,nil,403)
     }
+    require.Greater(t,len(tenantRoutes),100)
+    for _,path:=range []string{"/api/v1/ws","/api/v1/tenant","/api/v1/users","/api/v1/conversations"} {
+        require.Contains(t,tenantRoutes,path)
+    }
+    for _,bad:=range []string{"","invalid",root.RefreshToken} {
+        for _,path:=range []string{"/me","/tenant","/observability/logs","/ws"} { call("GET",path,bad,nil,401) }
+    }
+    t.Logf("real tenant routes=%d",len(tenantRoutes))
 ```
 
 - [ ] Continuar a função com duas organizações, uma mensagem e dois logs por organização. Usar o serviço com tenant preenchido como controle, sem alterar o roteamento de produção:
@@ -874,8 +1265,36 @@ func TestPlatformHTTP(t *testing.T) {
         for _,path:=range []string{"/logs/cleanup","/queue/reset-consumer","/whatsapp-version/check"} {
             call("POST","/observability"+path,credential,nil,403)
         }
-        if role!="super_admin" { call("GET","/tenant",credential,nil,204) }
+        call("GET","/admin/tenants",credential,nil,403)
+        wantTenant:=200
+        if role=="super_admin" { wantTenant=403 }
+        call("GET","/tenant",credential,nil,wantTenant)
     }
+    adminLogin:=login("admin@test.org")
+    conflict:=call("POST","/users",adminLogin.AccessToken,gin.H{"email":"root@test.org","password":pass,"name":"Dup","role":"agent"},409)
+    require.Contains(t,string(conflict),`"code":"CONFLICT"`)
+    require.NoError(t,db.Pool.QueryRow(ctx,`SELECT count(*) FROM users WHERE email='root@test.org'`).Scan(&n))
+    require.Equal(t,1,n)
+    require.Equal(t,root.User.ID,login("root@test.org").User.ID)
+    wsSrv:=httptest.NewServer(r)
+    t.Cleanup(wsSrv.Close)
+    wsBase:="ws"+strings.TrimPrefix(wsSrv.URL,"http")+"/api/v1/ws"
+    conn,resp,err:=websocket.DefaultDialer.Dial(wsBase+"?token="+url.QueryEscape(token),
+        http.Header{"Cookie":{"access_token="+adminLogin.AccessToken}})
+    require.NoError(t,err)
+    require.Equal(t,http.StatusSwitchingProtocols,resp.StatusCode)
+    require.NoError(t,conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+    var connected handlers.WSMessage
+    require.NoError(t,conn.ReadJSON(&connected))
+    require.Equal(t,handlers.WSEventConnected,connected.Type)
+    payload,ok:=connected.Payload.(map[string]interface{})
+    require.True(t,ok)
+    require.Equal(t,ids[0],payload["tenant_id"])
+    require.Equal(t,adminLogin.User.ID,payload["user_id"])
+    require.NoError(t,conn.Close())
+    _,resp,err=websocket.DefaultDialer.Dial(wsBase+"?token="+url.QueryEscape(adminLogin.AccessToken),nil)
+    if resp!=nil { resp.Body.Close() }
+    require.Error(t,err)
 ```
 
 - [ ] Concluir a função com respostas reais (logs/stats/cleanup **sem** envelope `data`), conferir persistência e senha:
@@ -909,22 +1328,22 @@ func TestPlatformHTTP(t *testing.T) {
 }
 ```
 
-- [ ] **Done:** Verify vermelho pelos dois símbolos de composição ausentes. Não chamar NATS ou WhatsApp externos: para filas e versão, matrizes de negação antes dos handlers; sucesso real de plataforma comprovado em logs/stats/cleanup. O controlador deve confirmar as rotas de tenant no diff da T14, além das sentinelas.
+- [ ] **Done:** Verify vermelho pelos símbolos de composição ausentes (`accessGroups`, `registerTenantRoutes`, `seedStartup`) e pela chamada antiga do construtor do WebSocket. A matriz de tenant percorre `r.Routes()` reais (mais de 100 rotas-método, incluindo `/api/v1/ws`, `/tenant`, `/users`, `/conversations`), não sentinelas; o handshake autenticado do WebSocket é exercitado com cookie de tenant e token de `super_admin` injetado em query (ignorado), provando a mesma identidade da guarda. `POST /users` com e-mail da plataforma retorna 409 e o login do `super_admin` continua 200. Não chamar NATS ou WhatsApp externos: para filas e versão, matrizes de negação antes dos handlers; sucesso real de plataforma comprovado em logs/stats/cleanup.
 
 ## Phase 8: Integração no servidor
 
 > **Execution:** nível 8 sem barreira; 1 tarefa, um subagente independente ao liberar a dependência aprovada e commitada e o arquivo.
 
-### Task 14: Ligar bootstrap e grupos de acesso na composição de produção
+### Task 18: Ligar bootstrap, grupos de acesso e rotas reais na composição de produção
 
-**Depends on:** [13]
+**Depends on:** [17]
 
 **Files:**
-- Modify: `cmd/server/main.go:170-177,1318-1329,1581-1593`
+- Modify: `cmd/server/main.go` (startup, construtor do `wsHandler`, grupos de acesso, registro das rotas de tenant)
 
 **Verify:** `go test -tags=integration -count=1 -v ./cmd/server -run '^TestPlatformHTTP$'`
 
-**Interfaces:** satisfaz ambos os helpers da T13; recebe os objetos já construídos em `main`, entrega `protected *gin.RouterGroup` e mantém o ponto de montagem `platform` para B/E.
+**Interfaces:** satisfaz todos os helpers da T17; recebe os objetos já construídos em `main`; entrega `accessGroups{platform, protected}`; `registerTenantRoutes(protected *gin.RouterGroup, deps tenantRouteDeps)` contém o registro real das rotas de tenant; o campo `platform` é o ponto de montagem de B/E (herda as mesmas guardas).
 
 - [ ] Confirmar vermelho. Substituir apenas a decisão de seed após `RunMigrations` por:
 
@@ -935,7 +1354,9 @@ if err := seedStartup(context.Background(),db,demo); err!=nil {
 }
 ```
 
-- [ ] Fora de `main`, definir os helpers. O limitador existente deve preceder todos os filhos; manter métodos, caminhos e handlers, sem prefixo `/platform` ou `/protected`:
+- [ ] Atualizar a construção do WebSocket em `main` para a assinatura de T9: `wsHandler := handlers.NewWebSocketHandler(agentHub)`.
+
+- [ ] Fora de `main`, definir `seedStartup`, `accessGroups` e `registerAccessGroups`. O limitador existente deve preceder todos os filhos; manter métodos, caminhos e handlers, sem prefixo `/platform` ou `/protected`:
 
 ```go
 func seedStartup(ctx context.Context,db *database.PostgresDB,demo bool) error {
@@ -944,14 +1365,21 @@ func seedStartup(ctx context.Context,db *database.PostgresDB,demo bool) error {
     return db.SeedSuperAdmin(ctx)
 }
 
+type accessGroups struct {
+    platform  *gin.RouterGroup
+    protected *gin.RouterGroup
+}
+
 func registerAccessGroups(api *gin.RouterGroup,auth *middleware.AuthMiddleware,limiter *middleware.RateLimiter,
-    profile *handlers.AuthHandler,obs *handlers.ObservabilityHandler) *gin.RouterGroup {
+    profile *handlers.AuthHandler,obs *handlers.ObservabilityHandler) accessGroups {
     authenticated:=api.Group("",auth.Authenticate())
     if limiter!=nil { authenticated.Use(limiter.Limit()) }
     authenticated.GET("/me",profile.Me)
     authenticated.PUT("/me",profile.UpdateMe)
     authenticated.PUT("/me/password",profile.ChangePassword)
 
+    // platform is the mount point for platform routes (specs 02/05), including
+    // /admin/tenants and /admin/tenants/:id/owner; it inherits these guards.
     platform:=authenticated.Group("",auth.RequireRole(string(entity.UserRoleSuperAdmin)),middleware.RequirePlatformScope())
     observability:=platform.Group("/observability")
     observability.GET("/logs",obs.GetLogs)
@@ -964,27 +1392,67 @@ func registerAccessGroups(api *gin.RouterGroup,auth *middleware.AuthMiddleware,l
     observability.POST("/whatsapp-version/check",handlers.CheckWhatsAppClientVersion)
 
     protected:=authenticated.Group("",middleware.RequireTenantUser())
-    return protected
+    return accessGroups{platform:platform,protected:protected}
 }
 ```
 
-- [ ] Em `main`, substituir a criação de `protected`, `Use` e três rotas de perfil pela linha seguinte, preservando o bloco `{` que começa agora com widget-token. Remover o antigo bloco `// Observability` inteiro, inclusive `RequireRole("admin", "owner")` **somente nele**.
+- [ ] Mover o bloco `{ ... }` de rotas de tenant de `main` (de `protected.POST("/webchat/:channelId/widget-token", ...)` até `protected.GET("/ws", wsHandler.HandleConnection)`, já sem o antigo bloco `// Observability`) para `func registerTenantRoutes(protected *gin.RouterGroup, deps tenantRouteDeps)`. Declarar `tenantRouteDeps` com um campo por variável local usada no bloco, tipado como a variável atual e nomeado exatamente: `aiHandler`, `aiProviderCredentialHandler`, `analyticsHandler`, `apiKeyHandler`, `attachmentHandler`, `auditHandler`, `auditMw`, `authMiddleware`, `botHandler`, `callingHandler`, `callTracker`, `campaignHandler`, `cannedHandler`, `channelHandler`, `channelService`, `contactHandler`, `conversationHandler`, `ctwaHandler`, `flowHandler`, `gatewayHandler`, `groupHandler`, `knowledgeHandler`, `mediaHandler`, `messageHandler`, `oauthHandler`, `orderHandler`, `paymentsHandler`, `roleHandler`, `sandboxAllowlistHandler`, `settingsHandler`, `templateHandler`, `tenantHandler`, `userHandler`, `vreHandler`, `waEmbeddedSignupHandler`, `whatsappAnalyticsHandler`, `whatsappFlowsHandler`, `wsHandler`. No corpo, trocar cada referência a essas variáveis por `deps.<nome>` (inclusive `rejectCallHandler(deps.channelService, deps.callTracker)` e `deps.wsHandler.HandleConnection`), preservando caminhos, métodos, escopos, papéis, auditoria e handlers; atualizar o comentário do WebSocket para identidade do contexto autenticado. Em `main`, substituir a criação de `protected`, `Use`, três rotas de perfil e o bloco de rotas por:
 
 ```go
-protected := registerAccessGroups(api,authMiddleware,rateLimiter,authHandler,observabilityHandler)
+groups := registerAccessGroups(api,authMiddleware,rateLimiter,authHandler,observabilityHandler)
+registerTenantRoutes(groups.protected,tenantRouteDeps{
+    aiHandler: aiHandler,
+    aiProviderCredentialHandler: aiProviderCredentialHandler,
+    analyticsHandler: analyticsHandler,
+    apiKeyHandler: apiKeyHandler,
+    attachmentHandler: attachmentHandler,
+    auditHandler: auditHandler,
+    auditMw: auditMw,
+    authMiddleware: authMiddleware,
+    botHandler: botHandler,
+    callingHandler: callingHandler,
+    callTracker: callTracker,
+    campaignHandler: campaignHandler,
+    cannedHandler: cannedHandler,
+    channelHandler: channelHandler,
+    channelService: channelService,
+    contactHandler: contactHandler,
+    conversationHandler: conversationHandler,
+    ctwaHandler: ctwaHandler,
+    flowHandler: flowHandler,
+    gatewayHandler: gatewayHandler,
+    groupHandler: groupHandler,
+    knowledgeHandler: knowledgeHandler,
+    mediaHandler: mediaHandler,
+    messageHandler: messageHandler,
+    oauthHandler: oauthHandler,
+    orderHandler: orderHandler,
+    paymentsHandler: paymentsHandler,
+    roleHandler: roleHandler,
+    sandboxAllowlistHandler: sandboxAllowlistHandler,
+    settingsHandler: settingsHandler,
+    templateHandler: templateHandler,
+    tenantHandler: tenantHandler,
+    userHandler: userHandler,
+    vreHandler: vreHandler,
+    waEmbeddedSignupHandler: waEmbeddedSignupHandler,
+    whatsappAnalyticsHandler: whatsappAnalyticsHandler,
+    whatsappFlowsHandler: whatsappFlowsHandler,
+    wsHandler: wsHandler,
+})
 ```
 
-- [ ] **Done:** Verify verde; `git diff e57fc38 -- cmd/server/main.go` confirma que todo registro de tenant continua sob `protected`, inclusive `protected.GET("/tenant",...)`, `protected.Group("/conversations")` e `protected.Group("/users")` com seus escopos, papéis e auditoria preservados. Conferir que não há segundo registro de `/me` ou `/observability`, que login/refresh, webhooks, mídia pública e WebSockets não foram movidos. Registrar o diff de grupos e a matriz HTTP.
+- [ ] **Done:** Verify verde; `git diff e57fc38 -- cmd/server/main.go` confirma que todo registro de tenant continua sob `groups.protected` via `registerTenantRoutes`, com escopos, papéis e auditoria preservados, e que o teste T17 exercita as rotas reais de `r.Routes()` (incluindo `/ws`) contra 403 de `super_admin` e 401. Conferir `groups.platform` disponível para B/E (probe `GET /admin/tenants` herda as guardas) e ausência de segundo registro de `/me` ou `/observability`; login/refresh, webhooks, mídia pública e o WebSocket público `/ws/:channelId` não foram movidos. Registrar o diff de grupos e a matriz HTTP.
 
 ## Rastreabilidade e gate de saída — controlador, sem nova escrita
 
 | Critério de aceite da spec 01 | Tarefas | Verificação e evidência exigida |
 |---|---|---|
-| 1. Papel de plataforma sem tenant; migration aplica/reverte | 1, 2, 4, 5, 7, 9, 13, 14 | `TestPlatformRole`, `TestMigration00023Platform`, `TestPlatformUserRepository`, `TestUserRepository_TenantIsolation_DefenseInDepth`: JSON, RBAC sem super, wildcard owner, `22 NO → 23 YES → 22 NO`, NULL real, CRUD/guardas; `TestPlatformHTTP`: login e refresh com claims vazias. |
-| 2. Observabilidade exclusiva, tenant 403, logs/stats/cleanup globais | 3, 6, 8, 10, 13, 14 | `TestPlatformScopes`, `TestPlatformObservability`, `TestPlatformHTTP`: negação para os cinco papéis de tenant inclusive API key nos oito caminhos; 200 nos três handlers com SQL real, dois IDs, métricas e logs de ambos, dois antigos apagados e recentes preservados, controle local restrito. |
-| 3. Super recebe 403 nas rotas de tenant; `/me` funciona | 3, 6, 13, 14 | `TestPlatformScopes` + `TestPlatformHTTP` + diff de T14: grupo inteiro com guarda, 403 `FORBIDDEN` nos três caminhos, 401 ausente/inválido, GET/PUT de perfil e PUT de senha 200 com releitura e novo login. |
-| 4. Bootstrap só com credenciais explícitas | 11, 12, 13, 14 | `TestPlatformSeed` e `TestPlatformHTTP`: ausência/parcial, aviso, conflito com erro sem sobrescrita, bcrypt ativo e idempotência, base povoada, release sem demo. |
-| 5. Vet, build e testes da área verdes | 1–14 e comandos abaixo | Saídas por SHA, inclusive compilação dos mocks de handlers/serviços e integração real sem cache. |
+| 1. Papel de plataforma sem tenant; migration aplica/reverte | 1, 2, 4, 6, 7, 8, 10, 13, 17, 18 | `TestPlatformRole`, `TestMigration00023Platform`, `TestPlatformUserRepository`, `TestUserRepository_TenantIsolation_DefenseInDepth`: JSON, RBAC sem super, wildcard owner, `22 NO → 23 YES → 22 NO`, NULL real, CRUD/guardas, colisão CRUD↔plataforma (`CONFLICT`) e `FindByEmail` desempatado para a plataforma mesmo com duplicata legada; `TestPlatformHTTP`: login e refresh com claims vazias, `POST /users` 409 e login do super_admin mantido. |
+| 2. Observabilidade exclusiva, tenant 403, logs/stats/cleanup globais | 3, 11, 12, 14, 17, 18 | `TestPlatformScopes`, `TestPlatformObservability`, `TestPlatformHTTP`: negação para os cinco papéis de tenant inclusive API key nos oito caminhos e em `groups.platform`; 200 nos três handlers com SQL real, dois IDs, métricas e logs de ambos, dois antigos apagados e recentes preservados, controle local restrito. |
+| 3. Super recebe 403 nas rotas de tenant; `/me` funciona | 3, 5, 9, 12, 17, 18 | `TestPlatformScopes` + `TestPlatformHTTP`: todas as rotas reais de tenant enumeradas de `r.Routes()` (mais de 100 rotas-método, inclusive `/ws`, `/tenant`, `/users`, `/conversations`) devolvem 403 `FORBIDDEN` para `super_admin`; handshake `/api/v1/ws` autenticado de tenant usa a identidade do contexto (ignora token em query) e nega `super_admin`; 401 ausente/inválido/refresh; GET/PUT de perfil e PUT de senha 200 com releitura e novo login. |
+| 4. Bootstrap só com credenciais explícitas | 15, 16, 17, 18 | `TestPlatformSeed`, `TestPlatformSeedResetPreservesPlatform`, `TestPlatformSeedConcurrentReset`, `TestPlatformSeedReservedDemoEmail` e `TestPlatformHTTP`: ausência/parcial, aviso, credenciais inválidas não criam nem alteram conta, e-mail ocupado com erro sem sobrescrita, reset preserva a conta de plataforma sob lock, bcrypt ativo e idempotência, base povoada, release sem demo. |
+| 5. Vet, build e testes da área verdes | 1–18 e comandos abaixo | Saídas por SHA, inclusive compilação dos mocks de handlers/serviços e integração real sem cache. |
 
 - [ ] Com todas as tarefas aprovadas e commitadas, executar na raiz no mesmo SHA, usando a preparação PostgreSQL acima para os comandos `integration`. Interromper em qualquer exit code não zero:
 
@@ -996,9 +1464,9 @@ go vet ./...
 go build ./...
 go test ./internal/api/middleware/... ./internal/infrastructure/database/... ./internal/application/service/...
 go test -count=1 ./internal/domain/entity/... ./internal/api/handlers/... ./cmd/server/... ./pkg/testutil/...
-go test -count=1 -v ./internal/domain/entity ./internal/api/middleware -run 'TestPlatformRole|TestPlatformScopes|TestAuthenticate'
+go test -count=1 -v ./internal/domain/entity ./internal/api/middleware ./internal/application/service ./internal/api/handlers -run 'TestPlatformRole|TestPlatformScopes|TestAuthenticate|TestUserService_Create_RepoConflictPropagates|TestWebSocketHandler|TestNewWebSocketHandler'
 go test -tags=integration -count=1 -v ./internal/infrastructure/database -run 'TestMigration00023Platform|TestPlatformUserRepository|TestUserRepository_TenantIsolation_DefenseInDepth|TestPlatformSeed|TestPlatformObservability'
 go test -tags=integration -count=1 -v ./cmd/server -run '^TestPlatformHTTP$'
 ```
 
-- [ ] Anexar ao relato da Task 14 do orquestrador as saídas vermelho → verde de **1→4, 2→5, 3→6, 7→9, 8→10, 11→12, 13→14**, níveis de log, resultado dos cinco critérios e SHA. Repetir gates e revisão após rebase, conforme Tasks 15–16 do orquestrador. Não abrir PR nem liberar as trilhas dependentes com falha, ausência de evidência ou teste pulado.
+- [ ] Anexar ao relato da Task 14 do orquestrador as saídas vermelho → verde de **1→6, 2→7, 3→12, 4→8, 5→9, 10→13, 11→14, 15→16, 17→18**, níveis de log, resultado dos cinco critérios e SHA. Repetir gates e revisão após rebase, conforme Tasks 15–16 do orquestrador. Não abrir PR nem liberar as trilhas dependentes com falha, ausência de evidência ou teste pulado.
