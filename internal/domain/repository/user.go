@@ -15,6 +15,9 @@ type UserRepository interface {
 	// FindByID finds a user by ID
 	FindByID(ctx context.Context, id string) (*entity.User, error)
 
+	// FindOwnerByTenant finds the tenant's owner (inactive included)
+	FindOwnerByTenant(ctx context.Context, tenantID string) (*entity.User, error)
+
 	// FindByEmail finds a user by email (across all tenants)
 	FindByEmail(ctx context.Context, email string) (*entity.User, error)
 
