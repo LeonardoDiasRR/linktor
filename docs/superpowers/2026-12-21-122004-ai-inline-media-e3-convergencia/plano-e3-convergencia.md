@@ -253,6 +253,7 @@ func (p *Provider) fetchAttachmentMedia(ctx context.Context, att service.MediaAt
 12. **Dependências:** Tasks 1–9 são independentes (arquivos distintos). Task 10 depende de 1 (fecha
     o RED do vocabulário). Task 11 depende de 1–10 (gate final). Nenhuma task escreve o mesmo
     arquivo de outra.
+13. Comentários renomeados `cancelled`→`canceled` para passar no gate `misspell` (locale US) — decisão do gate, 2026-12-21.
 
 ### Cobertura da spec (requisitos 1–7 e critérios de aceite)
 
@@ -2366,8 +2367,8 @@ apenas `internal/adapters/ai/openai/request_body.go` após o report do implement
 // fetch or size failure degrades locally, while a provider rejection follows
 // the text-only retry. Each accepted part adds the part, its retryNote and the
 // cost debit; each local failure adds a note and exactly one
-// ai_attachment_degraded log. A cancelled context aborts the mapping with no
-// part, note or log for the cancelled attachment: the context is checked on
+// ai_attachment_degraded log. A canceled context aborts the mapping with no
+// part, note or log for the canceled attachment: the context is checked on
 // entry and again after every mapping, including after a download (R4).
 ```
 
