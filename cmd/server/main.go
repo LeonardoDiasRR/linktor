@@ -2363,6 +2363,81 @@ func statusEventType(status string) string {
 // ListParams alias for database package
 type ListParams = database.ListParams
 
+// botResponseTimeout bounds the whole callback (generation, downloads, uploads,
+// cleanup and outbound send). SubscribeBotResponse already derives deliveryCtx
+// from botResponseBudget(AckWait=60s)=50s; this cap is defense in depth:
+// WithTimeout never extends the parent deadline (effective = min of both) and
+// the NATS budget is not reduced.
+const botResponseTimeout = 50 * time.Second
+
+// botResponseSendInput maps a generated AI response (text and/or attachments)
+// to the outbound message sent to the contact. Attachment-only responses use
+// the first valid attachment type as ContentType; escalation/empty responses
+// are not sent.
+func botResponseSendInput(req *nats.BotResponseRequest, result *usecase.GenerateAIResponseOutput) (*usecase.SendMessageInput, bool) {
+	if result == nil || result.ShouldEscalate {
+		return nil, false
+	}
+	var attachments []*usecase.AttachmentInput
+	firstType := ""
+	for _, att := range result.Attachments {
+		if att == nil || att.Type == "" {
+			continue
+		}
+		attachments = append(attachments, att)
+		if firstType == "" {
+			firstType = att.Type
+		}
+	}
+	if result.Response == "" && firstType == "" {
+		return nil, false
+	}
+	contentType := entity.ContentTypeText
+	if result.Response == "" {
+		contentType = entity.ContentType(firstType)
+	}
+	return &usecase.SendMessageInput{
+		TenantID:       req.TenantID,
+		ConversationID: req.ConversationID,
+		SenderID:       req.BotID,
+		SenderType:     entity.SenderTypeBot,
+		ContentType:    contentType,
+		Content:        result.Response,
+		Metadata: map[string]string{
+			"ai_model":      result.Model,
+			"ai_confidence": fmt.Sprintf("%.2f", result.Confidence),
+		},
+		Attachments: attachments,
+	}, true
+}
+
+// botResponseCallbackWithTimeout is the callback shared with production and
+// tests; the timeout covers generation, downloads, uploads, cleanup and send.
+func botResponseCallbackWithTimeout(generate *usecase.GenerateAIResponseUseCase, send *usecase.SendMessageUseCase, timeout time.Duration) nats.BotResponseHandler {
+	return func(ctx context.Context, req *nats.BotResponseRequest) error {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		result, err := generate.Execute(ctx, &usecase.GenerateAIResponseInput{
+			MessageID:      req.MessageID,
+			ConversationID: req.ConversationID,
+			TenantID:       req.TenantID,
+			ChannelID:      req.ChannelID,
+			Content:        req.Content,
+		})
+		if err != nil {
+			return err
+		}
+		if input, ok := botResponseSendInput(req, result); ok {
+			_, err = send.Execute(ctx, input)
+		}
+		return err
+	}
+}
+
+func botResponseCallback(generate *usecase.GenerateAIResponseUseCase, send *usecase.SendMessageUseCase) nats.BotResponseHandler {
+	return botResponseCallbackWithTimeout(generate, send, botResponseTimeout)
+}
+
 // buildCustomAIProvider builds the per-bot OpenAI-compatible provider using the
 // deployment's outbound egress policy.
 func buildCustomAIProvider(bot *entity.Bot, allowLocalEndpoints bool) service.AIProvider {
