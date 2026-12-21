@@ -1168,35 +1168,7 @@ func main() {
 			}
 
 			// Subscribe to bot response requests
-			if err := aiConsumer.SubscribeBotResponse(ctx, func(ctx context.Context, req *nats.BotResponseRequest) error {
-				result, err := generateAIResponseUC.Execute(ctx, &usecase.GenerateAIResponseInput{
-					MessageID:      req.MessageID,
-					ConversationID: req.ConversationID,
-					TenantID:       req.TenantID,
-					ChannelID:      req.ChannelID,
-					Content:        req.Content,
-				})
-				if err != nil {
-					return err
-				}
-
-				// If response was generated, send it via the send message use case
-				if result != nil && result.Response != "" && !result.ShouldEscalate {
-					_, err = sendMessageUC.Execute(ctx, &usecase.SendMessageInput{
-						TenantID:       req.TenantID,
-						ConversationID: req.ConversationID,
-						SenderID:       req.BotID,
-						SenderType:     entity.SenderTypeBot,
-						ContentType:    entity.ContentTypeText,
-						Content:        result.Response,
-						Metadata: map[string]string{
-							"ai_model":      result.Model,
-							"ai_confidence": fmt.Sprintf("%.2f", result.Confidence),
-						},
-					})
-				}
-				return err
-			}); err != nil {
+			if err := aiConsumer.SubscribeBotResponse(ctx, botResponseCallback(generateAIResponseUC, sendMessageUC)); err != nil {
 				logger.Warn("Failed to subscribe to bot response: " + err.Error())
 			}
 
