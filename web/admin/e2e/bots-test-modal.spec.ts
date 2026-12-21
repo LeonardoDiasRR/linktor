@@ -110,11 +110,11 @@ test.describe('Bot test modal', () => {
 
   test('clears the previous response while a new test is pending', async ({ page }) => {
     let requests = 0
-    let releaseSecond: (() => void) | null = null
+    let releaseSecond!: () => void
     const secondRequestReceived = new Promise<void>((resolve) => {
       releaseSecond = resolve
     })
-    let allowSecondResponse: (() => void) | null = null
+    let allowSecondResponse!: () => void
     const waitForSecondResponse = new Promise<void>((resolve) => {
       allowSecondResponse = resolve
     })
@@ -126,7 +126,7 @@ test.describe('Bot test modal', () => {
         await fulfillJson(route, botResponse('Primeira resposta'))
         return
       }
-      releaseSecond?.()
+      releaseSecond()
       await waitForSecondResponse
       await fulfillJson(route, botResponse('Segunda resposta'))
     })
@@ -144,8 +144,55 @@ test.describe('Bot test modal', () => {
     // is in flight.
     await expect(dialog.getByText('Response', { exact: true })).toHaveCount(0)
 
-    allowSecondResponse?.()
+    allowSecondResponse()
     await expect(dialog.getByText('Segunda resposta')).toBeVisible()
     await expect(dialog.getByText('Primeira resposta')).toHaveCount(0)
+  })
+
+  test('blocks a second submission while a test is pending', async ({ page }) => {
+    let requests = 0
+    let releaseFirst!: () => void
+    const firstRequestReceived = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let allowFirstResponse!: () => void
+    const waitForFirstResponse = new Promise<void>((resolve) => {
+      allowFirstResponse = resolve
+    })
+
+    const dialog = await openTestModal(page)
+    await page.route('**/api/v1/bots/bot-1/test', async (route) => {
+      requests += 1
+      releaseFirst()
+      await waitForFirstResponse
+      await fulfillJson(route, botResponse('Resposta única'))
+    })
+    const input = dialog.getByPlaceholder('Type a message...')
+    const send = dialog.locator('button:has(svg.lucide-send)')
+
+    await input.fill('primeira pergunta')
+    await send.click()
+    await firstRequestReceived
+
+    // Pending: the send button is disabled and the card is clear.
+    await expect(send).toBeDisabled()
+    await expect(dialog.getByText('Response', { exact: true })).toHaveCount(0)
+    expect(requests).toBe(1)
+
+    // Enter in the input (not disabled) must not fire a concurrent request.
+    await input.fill('segunda pergunta')
+    await input.press('Enter')
+
+    // Deterministic sync: release the first request and wait for its card.
+    // A second request fired by Enter was dispatched before this point, so it
+    // would already have reached the route handler and bumped `requests`.
+    allowFirstResponse()
+    await expect(dialog.getByText('Resposta única')).toBeVisible()
+    await expect(dialog.getByText('Response', { exact: true })).toBeVisible()
+    expect(requests).toBe(1)
+
+    // Still exactly one request after the response completes.
+    await expect(send).toBeEnabled()
+    expect(requests).toBe(1)
   })
 })
