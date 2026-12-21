@@ -24,7 +24,7 @@ test.describe('Tenants management', () => {
     await expect(page.getByRole('cell', { name: 'Tenant 01' })).toBeVisible()
     await expect(page.getByRole('columnheader', { name: 'Name' })).toBeVisible()
 
-    await page.getByRole('button', { name: 'Next' }).click()
+    await page.getByRole('button', { name: 'Next', exact: true }).click()
     await expect(page.getByRole('cell', { name: 'Zeta Suspended' })).toBeVisible()
     expect(backend.requests.some((r) => r.method === 'GET' && r.query.page === '2')).toBe(true)
 
