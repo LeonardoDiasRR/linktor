@@ -68,6 +68,10 @@ func TestPlatformUserRepository(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, p.ID, legacy.ID)
 	require.Empty(t, legacy.TenantID)
+	mixed, err := r.FindByEmail(ctx, " ROOT@Test.Org ")
+	require.NoError(t, err)
+	require.Equal(t, p.ID, mixed.ID)
+	require.Empty(t, mixed.TenantID)
 	p.Name = "Updated"
 	require.NoError(t, r.Update(ctx, p))
 	got, err := r.FindByID(ctx, p.ID)
@@ -92,7 +96,7 @@ func TestPlatformUserRepository_ConcurrentCreatesAcrossTenants(t *testing.T) {
 		email, first, second string
 		wantRows             int
 	}{
-		{"tenants@test.org", a, b, 2},
+		{"tenants@test.org", a, b, 1},
 		{"mixed@test.org", a, "", 1},
 		{"platform@test.org", "", "", 1},
 	} {
@@ -153,11 +157,19 @@ func TestPlatformUserRepository_EmailUniqueness(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Member@Test.Org", got.Email)
 
+	t.Run("lookup", func(t *testing.T) {
+		found, err := r.FindByEmail(ctx, " mEMBER@test.ORG ")
+		require.NoError(t, err)
+		require.Equal(t, tenantUser.ID, found.ID)
+		require.Equal(t, "Member@Test.Org", found.Email)
+	})
+
 	for _, tc := range []struct{ tenantID, email string }{
 		{b, " root@test.org "},
 		{b, "ROOT@TEST.ORG"},
 		{"", "member@test.org"},
 		{"", "ROOT@test.org"},
+		{b, tenantUser.Email}, {c, "MEMBER@test.ORG"},
 	} {
 		dup := entity.NewUser(tc.tenantID, tc.email, "hash", "Dup", entity.UserRoleAgent)
 		dup.ID = uuid.NewString()
@@ -173,16 +185,6 @@ func TestPlatformUserRepository_EmailUniqueness(t *testing.T) {
 			`SELECT count(*) FROM users WHERE LOWER(email)=$1`,
 			strings.ToLower(strings.TrimSpace(tc.email))).Scan(&n))
 		require.Equal(t, 1, n, tc.email)
-	}
-	for _, tc := range []struct{ tenantID, email string }{
-		{b, tenantUser.Email}, {c, "MEMBER@test.ORG"},
-	} {
-		member := entity.NewUser(tc.tenantID, tc.email, "hash", "Member", entity.UserRoleAgent)
-		member.ID = uuid.NewString()
-		require.NoError(t, r.Create(ctx, member))
-		got, err := r.FindByID(ctx, member.ID)
-		require.NoError(t, err)
-		require.Equal(t, tc.email, got.Email)
 	}
 }
 
