@@ -174,7 +174,7 @@ func (db *PostgresDB) Seed(ctx context.Context) error {
 
 	// Create default tenant
 	tenantID := uuid.New().String()
-	tenant := entity.NewTenant("Demo Company", "demo", entity.PlanProfessional)
+	tenant := entity.NewTenant("Demo Company", "demo", entity.PlanFree)
 	tenant.ID = tenantID
 
 	tenantRepo := NewTenantRepository(db)
