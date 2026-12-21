@@ -107,6 +107,7 @@ import (
 	"github.com/msgfy/linktor/internal/application/usecase"
 	"github.com/msgfy/linktor/internal/callsignal"
 	"github.com/msgfy/linktor/internal/domain/entity"
+	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/internal/gateway"
 	"github.com/msgfy/linktor/internal/infrastructure/config"
@@ -227,7 +228,7 @@ func main() {
 	// Initialize services
 	logger.Info("Initializing services...")
 	normalizer := service.NewMessageNormalizer()
-	authService := service.NewAuthService(userRepo, &cfg.JWT)
+	authService := service.NewAuthService(userRepo, &cfg.JWT, tenantRepo)
 	userService := service.NewUserService(userRepo, tenantRepo)
 	apiKeyService := service.NewAPIKeyService(apiKeyRepo)
 
@@ -457,6 +458,9 @@ func main() {
 		// observability log store so the admin channel-log viewer shows why a
 		// message did or did not reach the channel.
 		outboundWorker.SetChannelLogger(channelActivityLogger{svc: observabilityService, source: entity.LogSourceChannel})
+		// Tenant inactive guard for outbound delivery: consulted before each
+		// delivery; an inactive tenant is not retried.
+		outboundWorker.SetTenantChecker(service.TenantAccess{Repo: tenantRepo})
 		if mediaSigner != nil {
 			outboundWorker.SetMediaURLSigner(mediaSigner.SignURL)
 		}
@@ -628,7 +632,7 @@ func main() {
 	conversationHandler := handlers.NewConversationHandler(conversationService, escalateConversationUC)
 
 	// Create message service and handler
-	messageService := service.NewMessageService(messageRepo, conversationRepo, channelRepo, contactRepo, producer)
+	messageService := service.NewMessageService(messageRepo, conversationRepo, channelRepo, contactRepo, producer, tenantRepo)
 	// Synchronous sandbox recipient check (UX): the API rejects immediately;
 	// the authoritative guard remains in the outbound delivery funnel.
 	messageService.SetSandboxAllowlist(sandboxAllowlistRepo)
@@ -1250,46 +1254,7 @@ func main() {
 		api.GET("/media/*key", authMiddleware.OptionalAuthenticate(), mediaHandler.Serve)
 
 		// Webhook routes (auth via signature verification)
-		webhooks := api.Group("/webhooks")
-		if rateLimiter != nil {
-			webhooks.Use(rateLimiter.LimitByKey(func(c *gin.Context) string {
-				return "webhook:" + c.ClientIP()
-			}))
-		}
-		if rateLimiter != nil {
-			webhookDedup := middleware.NewWebhookDedup(rateRedis, 6*time.Hour)
-			webhooks.Use(webhookDedup.Middleware("global"))
-			logger.Info("Webhook deduplication enabled (Redis-backed, 6h TTL)")
-		}
-		{
-			webhooks.Any("/whatsapp/:channelId", webhookHandler.WhatsAppWebhook)
-			webhooks.POST("/direto/:channelId", webhookHandler.DiretoWebhook)
-			webhooks.POST("/telegram/:channelId", webhookHandler.TelegramWebhook)
-			webhooks.POST("/teams/:channelId", webhookHandler.TeamsWebhook)
-			// Multi-tenant Teams: one shared Bot Framework messaging endpoint (no
-			// channelId) resolves the channel from the token audience + AAD tenant.
-			webhooks.POST("/teams", webhookHandler.TeamsWebhookShared)
-			webhooks.POST("/slack/:channelId", webhookHandler.SlackWebhook)
-			webhooks.Any("/twilio/:channelId", webhookHandler.TwilioWebhook)
-			webhooks.Any("/sms/:channelId", webhookHandler.TwilioWebhook) // Alias for Twilio
-			webhooks.Any("/facebook/:channelId", webhookHandler.FacebookWebhook)
-			webhooks.Any("/messenger/:channelId", webhookHandler.FacebookWebhook) // Alias for Facebook
-			webhooks.Any("/instagram/:channelId", webhookHandler.InstagramWebhook)
-			webhooks.Any("/rcs/:channelId", webhookHandler.RCSWebhook)
-			webhooks.Any("/voice/:channelId", webhookHandler.VoiceWebhook)
-			webhooks.Any("/email/:channelId", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/sendgrid", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/mailgun", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/ses", webhookHandler.EmailWebhook)
-			webhooks.Any("/email/:channelId/postmark", webhookHandler.EmailWebhook)
-			webhooks.POST("/generic/:channelId", webhookHandler.GenericWebhook)
-			webhooks.POST("/status/:channelId", webhookHandler.StatusCallback)
-
-			// WhatsApp-specific webhooks
-			webhooks.POST("/payments/:channelId", paymentsHandler.HandleWebhook)
-			webhooks.POST("/calls/:channelId", callingHandler.HandleWebhook)
-			webhooks.POST("/ctwa/:channelId", ctwaHandler.ProcessReferralWebhook)
-		}
+		registerWebhookRoutes(api, rateLimiter, rateRedis, channelRepo, tenantRepo, webhookHandler, paymentsHandler, callingHandler, ctwaHandler)
 
 		// Protected routes: shared authentication, rate limit and tenant guard.
 		// Platform routes (specs 02/05, e.g. /admin/tenants) mount on
@@ -1330,6 +1295,7 @@ func main() {
 			settingsHandler:             settingsHandler,
 			templateHandler:             templateHandler,
 			tenantHandler:               tenantHandler,
+			tenantRepo:                  tenantRepo,
 			userHandler:                 userHandler,
 			vreHandler:                  vreHandler,
 			waEmbeddedSignupHandler:     waEmbeddedSignupHandler,
@@ -1467,6 +1433,59 @@ func registerOwnerRoutes(platform *gin.RouterGroup, h *handlers.PlatformOwnerHan
 	h.Register(platform)
 }
 
+// registerWebhookRoutes mounts the provider webhooks under /webhooks: rate
+// limit, active-tenant guard, Redis dedup on both delivery groups and the
+// shared Teams endpoint, followed by the per-channel (:channelId) routes.
+func registerWebhookRoutes(api *gin.RouterGroup, rateLimiter *middleware.RateLimiter, rateRedis *redisv9.Client,
+	channelRepo repository.ChannelRepository, tenantRepo repository.TenantRepository,
+	webhookHandler *handlers.WebhookHandler, paymentsHandler *handlers.PaymentsHandler,
+	callingHandler *handlers.CallingHandler, ctwaHandler *handlers.CTWAHandler) {
+	hooks := api.Group("/webhooks")
+	if rateLimiter != nil {
+		hooks.Use(rateLimiter.LimitByKey(func(c *gin.Context) string {
+			return "webhook:" + c.ClientIP()
+		}))
+	}
+	hooks.Use(middleware.RequireActiveTenant(channelRepo, tenantRepo))
+	shared := hooks.Group("", webhookHandler.PrepareTeamsShared(tenantRepo))
+	webhooks := hooks.Group("")
+	if rateLimiter != nil {
+		dedup := middleware.NewWebhookDedup(rateRedis, 6*time.Hour).Middleware("global")
+		shared.Use(dedup)
+		webhooks.Use(dedup)
+		logger.Info("Webhook deduplication enabled (Redis-backed, 6h TTL)")
+	}
+	// Multi-tenant Teams: one shared Bot Framework messaging endpoint (no
+	// channelId) resolves the channel from the token audience + AAD tenant.
+	shared.POST("/teams", webhookHandler.TeamsWebhookShared)
+	{
+		webhooks.Any("/whatsapp/:channelId", webhookHandler.WhatsAppWebhook)
+		webhooks.POST("/direto/:channelId", webhookHandler.DiretoWebhook)
+		webhooks.POST("/telegram/:channelId", webhookHandler.TelegramWebhook)
+		webhooks.POST("/teams/:channelId", webhookHandler.TeamsWebhook)
+		webhooks.POST("/slack/:channelId", webhookHandler.SlackWebhook)
+		webhooks.Any("/twilio/:channelId", webhookHandler.TwilioWebhook)
+		webhooks.Any("/sms/:channelId", webhookHandler.TwilioWebhook) // Alias for Twilio
+		webhooks.Any("/facebook/:channelId", webhookHandler.FacebookWebhook)
+		webhooks.Any("/messenger/:channelId", webhookHandler.FacebookWebhook) // Alias for Facebook
+		webhooks.Any("/instagram/:channelId", webhookHandler.InstagramWebhook)
+		webhooks.Any("/rcs/:channelId", webhookHandler.RCSWebhook)
+		webhooks.Any("/voice/:channelId", webhookHandler.VoiceWebhook)
+		webhooks.Any("/email/:channelId", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/sendgrid", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/mailgun", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/ses", webhookHandler.EmailWebhook)
+		webhooks.Any("/email/:channelId/postmark", webhookHandler.EmailWebhook)
+		webhooks.POST("/generic/:channelId", webhookHandler.GenericWebhook)
+		webhooks.POST("/status/:channelId", webhookHandler.StatusCallback)
+
+		// WhatsApp-specific webhooks
+		webhooks.POST("/payments/:channelId", paymentsHandler.HandleWebhook)
+		webhooks.POST("/calls/:channelId", callingHandler.HandleWebhook)
+		webhooks.POST("/ctwa/:channelId", ctwaHandler.ProcessReferralWebhook)
+	}
+}
+
 // tenantRouteDeps carries every collaborator the tenant route block needs.
 type tenantRouteDeps struct {
 	aiHandler                   *handlers.AIHandler
@@ -1502,6 +1521,7 @@ type tenantRouteDeps struct {
 	settingsHandler             *handlers.SettingsHandler
 	templateHandler             *handlers.TemplateHandler
 	tenantHandler               *handlers.TenantHandler
+	tenantRepo                  repository.TenantRepository
 	userHandler                 *handlers.UserHandler
 	vreHandler                  *handlers.VREHandler
 	waEmbeddedSignupHandler     *handlers.WhatsAppEmbeddedSignupHandler
@@ -1604,6 +1624,7 @@ func registerTenantRoutes(protected *gin.RouterGroup, deps tenantRouteDeps) {
 	// (e implicitamente conceder) permissão para editar canais.
 	protected.POST("/channels/:id/groups/:groupId/messages",
 		deps.authMiddleware.RequireScope(middleware.ScopeMessagesSend),
+		middleware.RequireActiveSender(deps.tenantRepo),
 		deps.auditMw.Record(),
 		deps.groupHandler.SendMessage)
 
