@@ -1314,6 +1314,30 @@ test.describe('Bots — custom provider', () => {
       await expect(page.getByRole('button', { name: 'modelo-1' })).toBeVisible()
     })
 
+    test('a custom to openai refetch never sends or saves the previous token', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const bot = customBot('https://api.exemplo.com/v1')
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, discovery)
+      await page.clock.install()
+      await openBotDetail(page)
+      await detailTokenInput(page).fill('nk-custom-key')
+      await viewModelsButton(page).click()
+      await selectModel(page, page.getByRole('button', { name: 'modelo-1' }), 'modelo-2')
+
+      Object.assign(bot, openaiBot)
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+      await expect(page.getByRole('combobox').filter({ hasText: 'OpenAI' })).toBeVisible()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({ bot_id: 'bot-1' })
+      await selectModel(page, page.getByRole('button', { name: 'gpt-4' }))
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{ model: 'modelo-1' }])
+    })
+
     test('reconverts an existing custom bot after switching provider away and back, requiring validation', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []

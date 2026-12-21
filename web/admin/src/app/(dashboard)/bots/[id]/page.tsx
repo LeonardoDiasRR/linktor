@@ -328,12 +328,16 @@ export default function BotDetailPage() {
   const customDestinationChanged = currentCustomBaseUrlKey !== savedCustomBaseUrlKey
   // Never expose a previous destination's token to this render's handlers.
   // An explicit URL draft stays pinned across background refetches.
-  const [lastSavedCustomBaseUrlKey, setLastSavedCustomBaseUrlKey] = useState<string | null>(null)
-  const destinationRefetched =
-    activeProvider === 'custom' &&
-    !config.custom_base_url?.trim() &&
-    lastSavedCustomBaseUrlKey !== null &&
-    lastSavedCustomBaseUrlKey !== savedCustomBaseUrlKey
+  const [lastDestination, setLastDestination] = useState<{
+    provider: AIProvider
+    baseUrlKey: string
+  } | null>(null)
+  const destinationRefetched = lastDestination !== null && (
+    (selectedProvider === null && lastDestination.provider !== activeProvider) ||
+    (activeProvider === 'custom' &&
+      !config.custom_base_url?.trim() &&
+      lastDestination.baseUrlKey !== savedCustomBaseUrlKey)
+  )
   const typedToken = destinationRefetched ? '' : effectiveToken(token)
   // Custom empty token: the stored token is preserved only for the same
   // destination. A new destination or "Remove bot token" runs tokenless; a
@@ -392,12 +396,13 @@ export default function BotDetailPage() {
 
   // Clear the old discovery before a click can start a new one.
   useLayoutEffect(() => {
-    if (!bot || lastSavedCustomBaseUrlKey === savedCustomBaseUrlKey) return
-    setLastSavedCustomBaseUrlKey(savedCustomBaseUrlKey)
+    if (!bot || (lastDestination?.provider === activeProvider &&
+      lastDestination.baseUrlKey === savedCustomBaseUrlKey)) return
+    setLastDestination({ provider: activeProvider, baseUrlKey: savedCustomBaseUrlKey })
     if (!destinationRefetched) return
     setToken('')
     discovery.clearDiscovery()
-  }, [bot, lastSavedCustomBaseUrlKey, savedCustomBaseUrlKey, destinationRefetched])
+  }, [bot, lastDestination, activeProvider, savedCustomBaseUrlKey, destinationRefetched])
 
   // The saved model stays selectable even when the listing fails: it is
   // offered as an option while it is the model saved for this provider.
