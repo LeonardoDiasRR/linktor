@@ -80,6 +80,15 @@ type SaveBotInput = UpdateBotInput & {
   original_custom_api_style?: string
 }
 
+const DEFAULT_MAX_OUTPUT_TOKENS = 64000
+
+// Runtime treats zero/absent saved max_tokens as the shared default. Apply
+// the fallback only to the saved value: a draft NaN from clearing the field
+// must stay editable instead of jumping to 64000.
+function effectiveSavedMaxTokens(saved: number | undefined): number {
+  return saved && saved > 0 ? saved : DEFAULT_MAX_OUTPUT_TOKENS
+}
+
 // Raw stored custom endpoint settings captured when a probe succeeds; Save
 // compares against and binds to this baseline instead of a later refetch.
 type EndpointSnapshot = {
@@ -1005,7 +1014,7 @@ export default function BotDetailPage() {
                     <Label>{t('maxTokens')}</Label>
                     <Input
                       type="number"
-                      value={config.max_tokens ?? bot.config?.max_tokens ?? 1024}
+                      value={config.max_tokens ?? effectiveSavedMaxTokens(bot.config?.max_tokens)}
                       onChange={(e) => {
                         setConfig({ ...config, max_tokens: parseInt(e.target.value) })
                         setHasChanges(true)
