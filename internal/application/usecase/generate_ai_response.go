@@ -173,7 +173,7 @@ func (uc *GenerateAIResponseUseCase) Execute(ctx context.Context, input *Generat
 	}
 
 	// Get AI provider (custom bots resolve to their own endpoint)
-	provider, err := uc.aiFactory.GetForBot(bot)
+	provider, err := uc.aiFactory.GetForBot(ctx, bot)
 	if err != nil {
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to get AI provider")
 	}

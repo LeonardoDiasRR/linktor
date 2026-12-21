@@ -548,7 +548,7 @@ func (s *BotServiceImpl) startFlow(ctx context.Context, flow *entity.Flow, messa
 // processAIMessage processes a message through the AI
 func (s *BotServiceImpl) processAIMessage(ctx context.Context, message *entity.Message, conversation *entity.Conversation, bot *entity.Bot, convContext *entity.ConversationContext) (*BotResponse, error) {
 	// Get AI provider (custom bots resolve to their own endpoint)
-	provider, err := s.aiFactory.GetForBot(bot)
+	provider, err := s.aiFactory.GetForBot(ctx, bot)
 	if err != nil {
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to get AI provider")
 	}
@@ -961,7 +961,7 @@ func (s *BotServiceImpl) TestBot(ctx context.Context, botID, message string) (*B
 	}
 
 	// Get AI provider (custom bots resolve to their own endpoint)
-	provider, err := s.aiFactory.GetForBot(bot)
+	provider, err := s.aiFactory.GetForBot(ctx, bot)
 	if err != nil {
 		// Dedicated providers surface the clear GetForBot cause (spec §1);
 		// legacy providers keep the historical public message.

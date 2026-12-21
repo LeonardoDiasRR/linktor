@@ -84,8 +84,9 @@ func v6ciRequest(att service.MediaAttachment) *service.CompletionRequest {
 }
 
 // v6ciPart decodes the mapped part through JSON, so the assertions stay on the
-// wire shape and never on the concrete Go type. "text" is always present:
-// customChatPart.Text carries no omitempty (Task 1 contract).
+// wire shape and never on the concrete Go type. Chat media parts omit the text
+// key; only the text part carries it, always present even empty (Task 1
+// contract in custom_types_test.go).
 func v6ciPart(t *testing.T, part any) map[string]any {
 	t.Helper()
 	raw, err := json.Marshal(part)
@@ -125,7 +126,6 @@ func TestV6ChatInput(t *testing.T) {
 		assert.Zero(t, used, "parte por URL não consome saldo")
 		assert.Equal(t, map[string]any{
 			"type":      "image_url",
-			"text":      "",
 			"image_url": map[string]any{"url": att.URL},
 		}, v6ciPart(t, part), "imagem viaja como image_url com a URL original")
 		assert.Zero(t, srv.count(), "imagem por URL não faz GET")
@@ -159,7 +159,6 @@ func TestV6ChatInput(t *testing.T) {
 			assert.Equal(t, len(tc.payload), used, "inline debita o tamanho real baixado")
 			assert.Equal(t, map[string]any{
 				"type": "input_audio",
-				"text": "",
 				"input_audio": map[string]any{
 					"data":   base64.StdEncoding.EncodeToString(tc.payload),
 					"format": tc.format,
@@ -183,7 +182,6 @@ func TestV6ChatInput(t *testing.T) {
 		assert.Equal(t, len(v6ciPDFPayload), used, "inline debita o tamanho real baixado")
 		assert.Equal(t, map[string]any{
 			"type": "file",
-			"text": "",
 			"file": map[string]any{
 				"file_data": "data:application/pdf;base64," + base64.StdEncoding.EncodeToString(v6ciPDFPayload),
 				"filename":  "rel_a_b.pdf",
@@ -203,7 +201,6 @@ func TestV6ChatInput(t *testing.T) {
 		assert.Empty(t, reason)
 		assert.Equal(t, map[string]any{
 			"type": "file",
-			"text": "",
 			"file": map[string]any{
 				"file_data": "data:application/pdf;base64," + base64.StdEncoding.EncodeToString(v6ciPDFPayload),
 				"filename":  "document.pdf",

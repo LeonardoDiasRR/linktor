@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -123,5 +124,57 @@ func TestGenerateResponse_HTTPDeadlineNativeResolutionPendingLimit(t *testing.T)
 		require.Len(t, entered, limit)
 		unblock()
 		waitIdle()
+	}
+}
+
+type dlCancelStore struct {
+	dlBlockingCredentialStore
+	immediate error
+	observed  chan error
+}
+
+func (s *dlCancelStore) GetGlobalCredential(ctx context.Context, _ entity.AIProviderType) (service.GlobalCredential, error) {
+	err := s.immediate
+	if err == nil {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-time.After(2 * time.Second):
+			err = errors.New("store did not receive cancellation")
+		}
+		s.observed <- err
+	}
+	return service.GlobalCredential{}, fmt.Errorf("private-store-detail: %w", err)
+}
+
+func TestGenerateResponse_HTTPDeadlineNativeResolutionCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		immediate error
+	}{
+		{"request_deadline", nil},
+		{"ready_deadline", context.DeadlineExceeded},
+		{"ready_cancel", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &dlCancelStore{immediate: tc.immediate, observed: make(chan error, 1)}
+			factory := service.NewAIProviderFactory()
+			factory.SetCredentialStore(store)
+			factory.RegisterBuilder(entity.AIProviderOpenAI, func(service.ProviderBuildInput) service.AIProvider { return dlProvider{} })
+			srv := dlServer(t, factory, entity.AIProviderOpenAI, false)
+			resp := dlPost(t, srv, "analise")
+			body := dlError(t, resp, http.StatusBadGateway, "BAD_GATEWAY", "AI generation timed out or was canceled")
+			require.True(t, resp.Close)
+			require.NotContains(t, body, "private-store-detail")
+			require.NotContains(t, body, "failed to get AI provider")
+			if tc.immediate == nil {
+				select {
+				case err := <-store.observed:
+					require.True(t, errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
+				case <-time.After(time.Second):
+					t.Fatal("credential lookup did not observe HTTP cancellation")
+				}
+			}
+		})
 	}
 }
