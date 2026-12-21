@@ -22,8 +22,8 @@ Exibir na UI o problema exato retornado pelo endpoint upstream quando a listagem
   - quando o corpo traz uma mensagem, acrescentar `: <mensagem>`:
     - corpo JSON: extrair `error.message` (envelope OpenAI), `error` quando string, `message` ou `detail`;
     - corpo não-JSON ou JSON sem esses campos: usar o corpo cru (trim);
-  - o texto extraído DEVE ser sanitizado com `upstreamerr.New(statusCode, detail, apiKey).Body`, que redige o token efetivo (formas crua, JSON-escaped e URL-encoded) e trunca em 512 runas;
-  - corpo vazio ou ilegível → apenas `custom endpoint returned HTTP <status>`.
+  - o texto extraído DEVE ser sanitizado com `upstreamerr.New(statusCode, detail, apiKey).Body`, que redige o token efetivo (formas crua, JSON-escaped e URL-encoded) e trunca em 512 runas; após sanitizar, se o token efetivo ainda for detectado (`upstreamerr.ContainsKey`, inclusive após decodificar escapes Unicode `\uXXXX`), o detalhe é omitido (fail-closed);
+  - corpo vazio, ilegível, ou que atinge o limite de leitura de `upstreamerr.MaxErrorBodyBytes` (possivelmente truncado) → apenas `custom endpoint returned HTTP <status>`.
 - O status HTTP continua 502 com código `BAD_GATEWAY`; o token efetivo nunca pode aparecer na resposta.
 - Respostas 200 (inclusive erros in-band do probe), falhas de transporte, demais mensagens e o caminho de probe ficam inalterados.
 
