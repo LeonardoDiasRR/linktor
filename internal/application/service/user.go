@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,8 +42,32 @@ func NewUserService(userRepo repository.UserRepository, tenantRepo repository.Te
 	}
 }
 
+// tenantRoleAllowed reports whether the role is delegable through tenant user
+// management; owner and super_admin are not.
+func tenantRoleAllowed(role entity.UserRole) bool {
+	return role == entity.UserRoleAgent || role == entity.UserRoleSupervisor || role == entity.UserRoleAdmin
+}
+
+// ensureEmailAvailable normalizes raw and checks global uniqueness through
+// FindByEmail, returning the normalized email when it is free.
+func (s *UserService) ensureEmailAvailable(ctx context.Context, raw string) (string, error) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	_, err := s.userRepo.FindByEmail(ctx, email)
+	if err == nil {
+		return "", errors.New(errors.ErrCodeConflict, "Email already in use")
+	}
+	if app := errors.GetAppError(err); app != nil && app.Code == errors.ErrCodeUserNotFound {
+		return email, nil
+	}
+	return "", errors.Wrap(err, errors.ErrCodeInternal, "Failed to check email")
+}
+
 // Create creates a new user
 func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*entity.User, error) {
+	if !tenantRoleAllowed(input.Role) {
+		return nil, errors.Validation("Invalid role")
+	}
+
 	// Check if tenant exists
 	tenant, err := s.tenantRepo.FindByID(ctx, input.TenantID)
 	if err != nil {
@@ -60,10 +85,10 @@ func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*enti
 		}
 	}
 
-	// Check if email already exists
-	existing, _ := s.userRepo.FindByTenantAndEmail(ctx, input.TenantID, input.Email)
-	if existing != nil {
-		return nil, errors.New(errors.ErrCodeConflict, "Email already in use")
+	// Check global email uniqueness (any tenant or the platform)
+	email, err := s.ensureEmailAvailable(ctx, input.Email)
+	if err != nil {
+		return nil, err
 	}
 
 	// Hash password
@@ -73,7 +98,7 @@ func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*enti
 	}
 
 	// Create user
-	user := entity.NewUser(input.TenantID, input.Email, passwordHash, input.Name, input.Role)
+	user := entity.NewUser(input.TenantID, email, passwordHash, input.Name, input.Role)
 	user.ID = uuid.New().String()
 
 	if err := s.userRepo.Create(ctx, user); err != nil {
@@ -107,6 +132,23 @@ func (s *UserService) GetByTenantAndID(ctx context.Context, tenantID, id string)
 	return user, nil
 }
 
+// GetManageableTenantUser returns a user that tenant write operations may
+// target: same tenant, not a platform account (super_admin or empty scope)
+// and not the tenant owner, which is managed by the platform.
+func (s *UserService) GetManageableTenantUser(ctx context.Context, tenantID, id string) (*entity.User, error) {
+	user, err := s.GetByTenantAndID(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	if tenantID == "" || user.Role == entity.UserRoleSuperAdmin {
+		return nil, errors.New(errors.ErrCodeUserNotFound, "User not found")
+	}
+	if user.Role == entity.UserRoleOwner {
+		return nil, errors.Forbidden("Owner account is managed by platform")
+	}
+	return user, nil
+}
+
 // List returns users for a tenant
 func (s *UserService) List(ctx context.Context, tenantID string, params *repository.ListParams) ([]*entity.User, int64, error) {
 	if params == nil {
@@ -121,6 +163,13 @@ func (s *UserService) Update(ctx context.Context, id string, input *UpdateUserIn
 	if err != nil {
 		return nil, errors.New(errors.ErrCodeUserNotFound, "User not found")
 	}
+	return s.applyUserUpdate(ctx, user, input)
+}
+
+// applyUserUpdate performs the field-specific writes on an already-loaded
+// user, so authorization and write share a single read.
+func (s *UserService) applyUserUpdate(ctx context.Context, user *entity.User, input *UpdateUserInput) (*entity.User, error) {
+	var err error
 	hasProfile := input.Name != nil || input.Role != nil || input.AvatarURL != nil
 	switch {
 	case hasProfile && input.Status != nil:
@@ -154,11 +203,21 @@ func (s *UserService) Update(ctx context.Context, id string, input *UpdateUserIn
 
 // UpdateForTenant updates a user only if it belongs to the tenant.
 func (s *UserService) UpdateForTenant(ctx context.Context, tenantID, id string, input *UpdateUserInput) (*entity.User, error) {
-	user, err := s.GetByTenantAndID(ctx, tenantID, id)
+	user, err := s.GetManageableTenantUser(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
 	}
-	return s.Update(ctx, user.ID, input)
+	if input.Role != nil && !tenantRoleAllowed(*input.Role) {
+		return nil, errors.Validation("Invalid role")
+	}
+	if input.Status != nil {
+		switch *input.Status {
+		case entity.UserStatusActive, entity.UserStatusInactive, entity.UserStatusSuspended:
+		default:
+			return nil, errors.Validation("Invalid status")
+		}
+	}
+	return s.applyUserUpdate(ctx, user, input)
 }
 
 // Delete deletes a user (tenant-scoped at the repo layer, INV-001)
@@ -168,6 +227,11 @@ func (s *UserService) Delete(ctx context.Context, id, tenantID string) error {
 		return errors.New(errors.ErrCodeUserNotFound, "User not found")
 	}
 
+	return s.deleteUser(ctx, id, tenantID)
+}
+
+// deleteUser performs the repo delete shared by Delete and DeleteForTenant.
+func (s *UserService) deleteUser(ctx context.Context, id, tenantID string) error {
 	if err := s.userRepo.Delete(ctx, id, tenantID); err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "Failed to delete user")
 	}
@@ -178,12 +242,13 @@ func (s *UserService) Delete(ctx context.Context, id, tenantID string) error {
 // DeleteForTenant deletes a user only if it belongs to the tenant. The repo
 // Delete is scoped by the REQUEST tenantID (not the loaded row's own tenant):
 // feeding back user.TenantID would make the SQL guard tautological, defeating
-// the defense-in-depth — if GetByTenantAndID ever returned a wrong-tenant row,
-// the guard must still refuse. Consistent with BotService.DeleteForTenant.
+// the defense-in-depth — if GetManageableTenantUser ever returned a
+// wrong-tenant row, the guard must still refuse. Consistent with
+// BotService.DeleteForTenant.
 func (s *UserService) DeleteForTenant(ctx context.Context, tenantID, id string) error {
-	user, err := s.GetByTenantAndID(ctx, tenantID, id)
+	user, err := s.GetManageableTenantUser(ctx, tenantID, id)
 	if err != nil {
 		return err
 	}
-	return s.Delete(ctx, user.ID, tenantID)
+	return s.deleteUser(ctx, user.ID, tenantID)
 }
