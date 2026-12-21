@@ -12,7 +12,7 @@
 
 - Fonte: [spec 04](spec-04-tenant-role-guards.md), R1–R3. [Orquestrador](plano-issue-13-orchestrator.md), Tasks 5, 11, 23 e 26. Worktree `../linktor-13-role-guards`, branch `feat/issue-13-tenant-role-guards`, base inspecionada `4808541`.
 - Antes de executar: controlador confirma Tasks 11 e 16, rebaseia sobre `main` corrente e revalida contra A; qualquer mudança no plano exige novo `APROVADO` da Task 11.
-- `admin` e `owner` delegam apenas `admin`, `supervisor`, `agent`; status `active|inactive|suspended`. Tenant vem da sessão. Não mudar RBAC, `/me`, senha, tokens, plataforma, rotas, UI ou e-mail por PUT.
+- `admin` e `owner` delegam apenas `admin`, `supervisor`, `agent`; status `active|inactive|suspended`. Tenant vem da sessão. Em `PUT /users/:id`, `role` e `status` ausentes não alteram; `null` explícito é 400 `VALIDATION_ERROR` na fronteira HTTP antes do serviço, sem escrita. Não mudar RBAC, `/me`, senha, tokens, plataforma, rotas, UI ou e-mail por PUT.
 - Sem migration, índice novo ou alteração de dados legados. Sem dependências novas.
 - `400 VALIDATION_ERROR`; `403 FORBIDDEN "Owner account is managed by platform"`; `409 CONFLICT "Email already in use"`; outro tenant ou plataforma como alvo → 404 antes de verificar owner.
 - Uma tarefa escreve um arquivo. Rodar `gofmt -w` só nele, registrar comando, subtestes, resultado e motivo do RED ou GREEN. Falha de compilação, ambiente, SKIP ou nenhum teste selecionado não contam. Deixar sem commit; só o controlador atualiza o grafo conforme `AGENTS.md`, commita o arquivo isolado e encaminha à revisão. RED intencional é o entregável das tarefas de teste.
@@ -427,7 +427,7 @@ func (s *UserService) DeleteForTenant(ctx context.Context, tenantID, id string) 
 - [ ] **1.** Importar `bytes`, `net/http/httptest`, `github.com/msgfy/linktor/internal/api/middleware` e `github.com/gin-gonic/gin/binding`. Acrescentar o executor com uma fixture nova por chamada, incluindo alvo não owner e ator owner real no caso de autoexclusão:
 
 ```go
-func checkTenantHTTP(t *testing.T, actor, method, path string, body map[string]string, want int, code string) {
+func checkTenantHTTP(t *testing.T, actor, method, path string, body any, want int, code string) {
     t.Helper()
     h, repo, tenants := setupUserTest(t)
     tenants.Tenants["a"] = &entity.Tenant{ID:"a"}
@@ -481,21 +481,24 @@ func checkTenantHTTP(t *testing.T, actor, method, path string, body map[string]s
     require.True(t, resp.Success)
     switch method {
     case "POST":
+        fields := body.(map[string]string)
         data := resp.Data.(map[string]any)
         u := repo.Users[data["id"].(string)]
         require.NotNil(t, u)
         require.Equal(t, "a", u.TenantID)
         require.Equal(t, "a", data["tenant_id"])
-        require.Equal(t, body["role"], string(u.Role))
+        require.Equal(t, fields["role"], string(u.Role))
         require.Equal(t, "new@test.org", u.Email)
     case "GET":
         list := resp.Data.([]any)
         require.Len(t, list, 3)
         for _, item := range list { require.Equal(t, "a", item.(map[string]any)["tenant_id"]) }
     case "PUT":
+        fields := body.(map[string]string)
         u := repo.Users["member"]
-        require.Equal(t, body["role"], string(u.Role))
-        require.Equal(t, body["status"], string(u.Status))
+        if v, ok := fields["role"]; ok { require.Equal(t, v, string(u.Role)) }
+        if v, ok := fields["status"]; ok { require.Equal(t, v, string(u.Status)) }
+        if v, ok := fields["name"]; ok { require.Equal(t, v, u.Name) }
         require.Equal(t, "member@Test.Org", u.Email)
     }
 }
@@ -533,6 +536,16 @@ func TestTenantUsersHTTP(t *testing.T) {
                     checkTenantHTTP(t,actor,"PUT","/users/member",map[string]string{"role":role},400,"VALIDATION_ERROR")
                 })
             }
+            for _, field := range []string{"role","status"} {
+                t.Run("null-put/"+field, func(t *testing.T) {
+                    checkTenantHTTP(t,actor,"PUT","/users/member",map[string]any{field:nil},400,"VALIDATION_ERROR")
+                })
+            }
+            t.Run("partial", func(t *testing.T) {
+                checkTenantHTTP(t,actor,"PUT","/users/member",map[string]string{"name":"Renamed"},200,"")
+                checkTenantHTTP(t,actor,"PUT","/users/member",map[string]string{"role":"supervisor"},200,"")
+                checkTenantHTTP(t,actor,"PUT","/users/member",map[string]string{"status":"inactive"},200,"")
+            })
             for field, value := range map[string]string{"name":"Edit","role":"agent","status":"inactive","avatar_url":"https://example.org/a"} {
                 t.Run("protect/"+field, func(t *testing.T) {
                     checkTenantHTTP(t,actor,"PUT","/users/owner",map[string]string{field:value},403,"FORBIDDEN")
@@ -567,7 +580,7 @@ func TestTenantUsersHTTP(t *testing.T) {
 }
 ```
 
-- [ ] **3.** Executar Verify. RED em `binding`, e-mails com espaços (400 antes do serviço) e `owner/protect/delete` (400 de autoexclusão antes do guard). Demais cenários de serviço já devem passar, incluindo PUT válido contra owner, 404 e 409 sem espaços.
+- [ ] **3.** Executar Verify. RED em `binding`, `null-put/role` e `null-put/status` (hoje `null` vira ponteiro nil e retorna 200), e-mails com espaços (400 antes do serviço) e `owner/protect/delete` (400 de autoexclusão antes do guard). Demais cenários de serviço já devem passar, incluindo PUT válido contra owner, `partial`, 404 e 409 sem espaços.
 
 ## Phase 5: Fronteira Gin
 
@@ -586,8 +599,8 @@ func TestTenantUsersHTTP(t *testing.T) {
 
 **Interfaces:** consome `TestTenantUsersHTTP` e `GetManageableTenantUser(ctx context.Context, tenantID, id string) (*entity.User, error)` da Task 5 via 6. Mantém contratos HTTP e assinaturas dos handlers.
 
-- [ ] **1.** Confirmar RED de Verify. `ShouldBindJSON` verifica `required,email` antes de entrar no serviço.
-- [ ] **2.** Importar `encoding/json` e `strings`. Manter tags de POST (`required,email`, senha mínima 8, nome obrigatório e `required,oneof=agent supervisor admin`), sem `tenant_id`. Normalizar espaços no DTO antes de Gin validar; usar tipo local distinto para não recursar. Minúsculas continuam responsabilidade do helper.
+- [ ] **1.** Confirmar RED de Verify: `ShouldBindJSON` verifica `required,email` antes do serviço, `UpdateUserRequest` sem `oneof` deixa passar papel/status inválidos, `null-put/*` retorna 200 (ausente e `null` chegam como ponteiro nil) e `owner/protect/delete` cai na autoexclusão.
+- [ ] **2.** Importar `encoding/json`, `fmt` e `strings`. Manter tags de POST (`required,email`, senha mínima 8, nome obrigatório e `required,oneof=agent supervisor admin`), sem `tenant_id`. Normalizar espaços no DTO antes de Gin validar; usar tipo local distinto para não recursar. Minúsculas continuam responsabilidade do helper.
 
 ```go
 func (req *CreateUserRequest) UnmarshalJSON(data []byte) error {
@@ -598,11 +611,45 @@ func (req *CreateUserRequest) UnmarshalJSON(data []byte) error {
 }
 ```
 
-- [ ] **3.** Substituir somente os dois campos de `UpdateUserRequest` mantendo ponteiros (ausente não altera; string vazia é inválida), nome/avatar e mapeamento para `UpdateUserInput`:
+- [ ] **3.** Substituir somente os dois campos de `UpdateUserRequest` mantendo ponteiros (ausente não altera; string vazia é inválida), nome/avatar e mapeamento para `UpdateUserInput`. `binding:"omitempty,oneof=..."` sozinho não distingue ausência de `null` explícito: `encoding/json` converte ambos em ponteiro nil e o `omitempty` pula a validação. Um `UnmarshalJSON` próprio com `json.RawMessage` não ponteiro distingue os casos (ausente fica `nil`; `null` explícito chega como `"null"`) e retorna erro no `ShouldBindJSON`, antes do serviço, resultando em 400 `VALIDATION_ERROR` sem escrita; os campos seguem `*string` com as tags de binding e o `omitempty` JSON impede que marshaling de struct em teste emita `null` para campo ausente:
 
 ```go
-Role   *string `json:"role" binding:"omitempty,oneof=agent supervisor admin"`
-Status *string `json:"status" binding:"omitempty,oneof=active inactive suspended"`
+Role   *string `json:"role,omitempty" binding:"omitempty,oneof=agent supervisor admin"`
+Status *string `json:"status,omitempty" binding:"omitempty,oneof=active inactive suspended"`
+
+func (req *UpdateUserRequest) UnmarshalJSON(data []byte) error {
+    var raw struct {
+        Name      *string         `json:"name"`
+        Role      json.RawMessage `json:"role"`
+        AvatarURL *string         `json:"avatar_url"`
+        Status    json.RawMessage `json:"status"`
+    }
+    if err := json.Unmarshal(data, &raw); err != nil {
+        return err
+    }
+    req.Name = raw.Name
+    req.AvatarURL = raw.AvatarURL
+    var err error
+    if req.Role, err = decodeOptionalString(raw.Role, "role"); err != nil {
+        return err
+    }
+    req.Status, err = decodeOptionalString(raw.Status, "status")
+    return err
+}
+
+func decodeOptionalString(raw json.RawMessage, field string) (*string, error) {
+    if raw == nil {
+        return nil, nil
+    }
+    if strings.TrimSpace(string(raw)) == "null" {
+        return nil, fmt.Errorf("%s cannot be null", field)
+    }
+    var value string
+    if err := json.Unmarshal(raw, &value); err != nil {
+        return nil, err
+    }
+    return &value, nil
+}
 ```
 
 - [ ] **4.** Em `Delete` substituir só o bloco `if id == currentUserID`. Consultar o papel persistido em vez de confiar em claims possivelmente antigas. Não remover a proteção de autoexclusão nem executar DELETE nesse ramo. Para os demais IDs manter `DeleteForTenant`:
@@ -618,11 +665,11 @@ if id == currentUserID {
 }
 ```
 
-- [ ] **5.** Executar Verify. GREEN: owner contra si → 403, admin contra si → 400, exclusão permitida → 204, binding inválido → 400 e espaços válidos → 201/409.
+- [ ] **5.** Executar Verify. GREEN: `null` explícito em `role`/`status` → 400 `VALIDATION_ERROR` sem escrita, `partial` → 200, owner contra si → 403, admin contra si → 400, exclusão permitida → 204, binding inválido → 400 e espaços válidos → 201/409.
 
 ## Gate de saída — controlador, Task 23 do orquestrador
 
-- [ ] Todas as tarefas D aprovadas e commitadas. Anexar logs RED→GREEN (1→3, 2→4/5, 6→7), inclusive execução da integração da Task 3 sem SKIP. Não tratar falha de infraestrutura como sucesso.
+- [ ] Todas as tarefas D aprovadas e commitadas. Anexar logs RED→GREEN (1→3, 2→4/5, 6→7, incluindo `null-put/*` RED em 6 → GREEN em 7), inclusive execução da integração da Task 3 sem SKIP. Não tratar falha de infraestrutura como sucesso.
 - [ ] Rodar os quatro comandos abaixo na raiz e exigir todos verdes. `make test` gera `coverage.out`; não versionar nem sobrescrever evidência preexistente.
 
 ```sh
@@ -635,6 +682,6 @@ go test ./internal/api/handlers/... ./internal/application/service/...
 - [ ] Anexar a saída verbose das Tasks 5 e 7 com as quatro evidências da Task 23:
   - (a) `owner` cria `admin`, `supervisor` e `agent` do seu tenant;
   - (b) para atores `admin` e `owner`, `PUT` ou `DELETE` válido em `/users/:id` contra um `owner` existente do mesmo tenant retorna 403 `FORBIDDEN`;
-  - (c) para esses atores, `POST /users` ou `PUT /users/:id` em alvo não owner solicitando `role=owner` ou `role=super_admin` retorna 400 `VALIDATION_ERROR`;
+  - (c) para esses atores, `POST /users` ou `PUT /users/:id` em alvo não owner solicitando `role=owner` ou `role=super_admin`, ou `PUT /users/:id` com `role` ou `status` explicitamente `null`, retorna 400 `VALIDATION_ERROR` sem escrita;
   - (d) e-mail já usado em qualquer tenant retorna 409 na criação.
 - [ ] Entregar ao controlador para Task 24; na Task 26 revalidar E contra o helper e os guardas efetivamente mergeados.
