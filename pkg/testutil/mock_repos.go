@@ -39,6 +39,18 @@ func (m *MockTenantRepository) List(ctx context.Context, p *repository.ListParam
 	return xs[start:min(start+p.Limit(), len(xs))], int64(len(xs)), nil
 }
 
+func (m *MockUserRepository) FindOwnerByTenant(ctx context.Context, tenantID string) (*entity.User, error) {
+	if m.ReturnError != nil {
+		return nil, m.ReturnError
+	}
+	for _, u := range m.Users {
+		if u.TenantID == tenantID && u.Role == entity.UserRoleOwner {
+			return cloneUser(u), nil
+		}
+	}
+	return nil, errors.New(errors.ErrCodeUserNotFound, "Owner not found")
+}
+
 // ============================================================================
 // MockContactRepository
 // ============================================================================

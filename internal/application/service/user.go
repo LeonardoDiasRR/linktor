@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -68,15 +69,17 @@ func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*enti
 		return nil, errors.Validation("Invalid role")
 	}
 
-	// Check if tenant exists
 	tenant, err := s.tenantRepo.FindByID(ctx, input.TenantID)
 	if err != nil {
 		return nil, errors.New(errors.ErrCodeTenantNotFound, "Tenant not found")
 	}
 
-	// Check tenant limits
+	return s.createForTenant(ctx, tenant, input)
+}
+
+func (s *UserService) createForTenant(ctx context.Context, tenant *entity.Tenant, input *CreateUserInput) (*entity.User, error) {
 	if tenant.Limits != nil && tenant.Limits.MaxUsers > 0 {
-		count, err := s.userRepo.CountByTenant(ctx, input.TenantID)
+		count, err := s.userRepo.CountByTenant(ctx, tenant.ID)
 		if err != nil {
 			return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to count users")
 		}
@@ -85,20 +88,17 @@ func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*enti
 		}
 	}
 
-	// Check global email uniqueness (any tenant or the platform)
 	email, err := s.ensureEmailAvailable(ctx, input.Email)
 	if err != nil {
 		return nil, err
 	}
 
-	// Hash password
 	passwordHash, err := HashPassword(input.Password)
 	if err != nil {
 		return nil, errors.Wrap(err, errors.ErrCodeInternal, "Failed to hash password")
 	}
 
-	// Create user
-	user := entity.NewUser(input.TenantID, email, passwordHash, input.Name, input.Role)
+	user := entity.NewUser(tenant.ID, email, passwordHash, input.Name, input.Role)
 	user.ID = uuid.New().String()
 
 	if err := s.userRepo.Create(ctx, user); err != nil {
@@ -109,6 +109,96 @@ func (s *UserService) Create(ctx context.Context, input *CreateUserInput) (*enti
 	}
 
 	return user, nil
+}
+
+func (s *UserService) ownerTenant(ctx context.Context, id string) (*entity.Tenant, error) {
+	if len(id) != 36 || uuid.Validate(id) != nil {
+		return nil, errors.New(errors.ErrCodeTenantNotFound, "Tenant not found")
+	}
+	tenant, err := s.tenantRepo.FindByID(ctx, id)
+	if err != nil {
+		if errors.IsAppError(err) {
+			return nil, err
+		}
+		return nil, errors.New(errors.ErrCodeTenantNotFound, "Tenant not found")
+	}
+	return tenant, nil
+}
+
+// GetOwnerForTenant returns the tenant owner, including inactive owners.
+func (s *UserService) GetOwnerForTenant(ctx context.Context, id string) (*entity.User, error) {
+	tenant, err := s.ownerTenant(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.userRepo.FindOwnerByTenant(ctx, tenant.ID)
+}
+
+func validateOwnerPassword(pass string) error {
+	if utf8.RuneCountInString(pass) < 8 || len(pass) > 72 {
+		return errors.Validation("Invalid password")
+	}
+	return nil
+}
+
+// CreateOwnerForTenant creates the platform-managed owner for a tenant.
+func (s *UserService) CreateOwnerForTenant(ctx context.Context, id, name, email, pass string) (*entity.User, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.Validation("Name is required")
+	}
+	if err := validateOwnerPassword(pass); err != nil {
+		return nil, err
+	}
+	tenant, err := s.ownerTenant(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.userRepo.FindOwnerByTenant(ctx, tenant.ID)
+	if err == nil {
+		return nil, errors.New(errors.ErrCodeConflict, "Tenant already has an owner")
+	}
+	if e := errors.GetAppError(err); e == nil || e.Code != errors.ErrCodeUserNotFound {
+		return nil, err
+	}
+	return s.createForTenant(ctx, tenant, &CreateUserInput{
+		TenantID: tenant.ID,
+		Name:     name,
+		Email:    email,
+		Password: pass,
+		Role:     entity.UserRoleOwner,
+	})
+}
+
+// ResetOwnerPassword updates only the owner password hash.
+func (s *UserService) ResetOwnerPassword(ctx context.Context, id, pass string) error {
+	if err := validateOwnerPassword(pass); err != nil {
+		return err
+	}
+	u, err := s.GetOwnerForTenant(ctx, id)
+	if err != nil {
+		return err
+	}
+	hash, err := HashPassword(pass)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "Failed to hash password")
+	}
+	return s.userRepo.UpdatePassword(ctx, u.ID, u.TenantID, hash)
+}
+
+// SetOwnerStatus activates or deactivates the tenant owner.
+func (s *UserService) SetOwnerStatus(ctx context.Context, id string, status entity.UserStatus) (*entity.User, error) {
+	if status != entity.UserStatusActive && status != entity.UserStatusInactive {
+		return nil, errors.Validation("Invalid status")
+	}
+	u, err := s.GetOwnerForTenant(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.userRepo.UpdateStatus(ctx, u.ID, u.TenantID, status); err != nil {
+		return nil, err
+	}
+	return s.userRepo.FindOwnerByTenant(ctx, u.TenantID)
 }
 
 // GetByID returns a user by ID

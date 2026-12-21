@@ -1295,6 +1295,7 @@ func main() {
 		// Platform routes (specs 02/05, e.g. /admin/tenants) mount on
 		// groups.platform, which inherits auth + role + platform-scope guards.
 		groups := registerAccessGroups(api, authMiddleware, rateLimiter, authHandler, observabilityHandler, handlers.NewAdminTenantHandler(tenantService))
+		registerOwnerRoutes(groups.platform, handlers.NewPlatformOwnerHandler(userService))
 		registerTenantRoutes(groups.protected, tenantRouteDeps{
 			aiHandler:                   aiHandler,
 			aiProviderCredentialHandler: aiProviderCredentialHandler,
@@ -1457,6 +1458,13 @@ func registerAccessGroups(api *gin.RouterGroup, auth *middleware.AuthMiddleware,
 
 	protected := authenticated.Group("", middleware.RequireTenantUser())
 	return accessGroups{platform: platform, protected: protected}
+}
+
+// registerOwnerRoutes mounts the platform owner provisioning routes (spec 05)
+// on the single platform group, so they inherit its auth, role and platform-
+// scope guards instead of a parallel group.
+func registerOwnerRoutes(platform *gin.RouterGroup, h *handlers.PlatformOwnerHandler) {
+	h.Register(platform)
 }
 
 // tenantRouteDeps carries every collaborator the tenant route block needs.
