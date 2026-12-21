@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -83,7 +84,7 @@ func TestPlatformHTTP(t *testing.T) {
 	auditMw := middleware.NewAuditMiddleware(service.NewAuditService(database.NewAuditLogRepository(db)))
 	hub := handlers.NewAgentHub()
 	go hub.Run()
-	auth := service.NewAuthService(users, &config.JWTConfig{Secret: uuid.NewString(), Issuer: "track-a", AccessTokenTTL: 15, RefreshTokenTTL: 168})
+	auth := service.NewAuthService(users, &config.JWTConfig{Secret: uuid.NewString(), Issuer: "track-a", AccessTokenTTL: 15, RefreshTokenTTL: 168}, tenantRepo)
 	keys := service.NewAPIKeyService(database.NewAPIKeyRepository(db))
 	profile := handlers.NewAuthHandler(auth, service.NewUserService(users, tenantRepo), handlers.AuthCookieConfig{})
 	obsService := service.NewObservabilityService(database.NewObservabilityRepository(db), nil)
@@ -110,6 +111,7 @@ func TestPlatformHTTP(t *testing.T) {
 	groups.platform.GET("/admin/platform-probe", func(c *gin.Context) { mountCalled = true; c.Status(204) })
 	registerTenantRoutes(groups.protected, tenantRouteDeps{
 		tenantHandler:  handlers.NewTenantHandler(tenantService),
+		tenantRepo:     tenantRepo,
 		userHandler:    handlers.NewUserHandler(service.NewUserService(users, tenantRepo)),
 		auditMw:        auditMw,
 		authMiddleware: authMw,
@@ -243,6 +245,46 @@ func TestPlatformHTTP(t *testing.T) {
 		call("GET", "/tenant", credential, nil, wantTenant)
 	}
 	adminLogin := login("admin@test.org")
+	// Prova-E: status transitions must leave the tenant's collections unchanged.
+	// Named beforeRows because the platform block below declares `before` here.
+	snapshot := func() []string {
+		t.Helper()
+		var values []string
+		for _, source := range []string{
+			"users x WHERE x.tenant_id=$1",
+			"channels x WHERE x.tenant_id=$1",
+			"messages x JOIN conversations v ON v.id=x.conversation_id WHERE v.tenant_id=$1",
+			"message_logs x WHERE x.tenant_id=$1",
+		} {
+			var rows string
+			q := fmt.Sprintf(`SELECT jsonb_agg(jsonb_build_array(x.xmin::text,x.ctid::text,to_jsonb(x)) ORDER BY x.id)::text FROM %s`, source)
+			require.NoError(t, db.Pool.QueryRow(ctx, q, ids[0]).Scan(&rows))
+			require.NotEmpty(t, rows)
+			values = append(values, rows)
+		}
+		return values
+	}
+	beforeRows := snapshot()
+	target, e := tenantRepo.FindByID(ctx, ids[0])
+	require.NoError(t, e)
+	for _, status := range []entity.TenantStatus{"suspended", "active"} {
+		target.Status = status
+		require.NoError(t, tenantRepo.Update(ctx, target))
+		current, e := tenantRepo.FindByID(ctx, ids[0])
+		require.NoError(t, e)
+		require.Equal(t, status, current.Status)
+		if status == "suspended" {
+			call("POST", "/auth/login", "", gin.H{"email": "admin@test.org", "password": pass}, 403)
+			call("POST", "/auth/refresh", "", gin.H{"refresh_token": adminLogin.RefreshToken}, 403)
+			call("GET", "/tenant", adminLogin.AccessToken, nil, 200)
+			call("GET", "/admin/platform-probe", token, nil, 204)
+		}
+		for i, rows := range snapshot() {
+			require.True(t, beforeRows[i] == rows, "status=%s coleção=%d", status, i)
+		}
+		t.Logf("status=%s: quatro conjuntos preservados", status)
+	}
+	call("POST", "/auth/refresh", "", gin.H{"refresh_token": adminLogin.RefreshToken}, 200)
 	conflict := call("POST", "/users", adminLogin.AccessToken, gin.H{"email": "root@test.org", "password": pass, "name": "Dup", "role": "agent"}, 409)
 	require.Contains(t, string(conflict), `"code":"CONFLICT"`)
 	require.NoError(t, db.Pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE email='root@test.org'`).Scan(&n))

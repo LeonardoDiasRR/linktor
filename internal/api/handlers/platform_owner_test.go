@@ -30,7 +30,7 @@ func TestPlatformOwner(t *testing.T) {
 		x.ID = id
 		require.NoError(t, tenants.Create(ctx, x))
 	}
-	auth := service.NewAuthService(users, &config.JWTConfig{Secret: uuid.NewString(), Issuer: "test", AccessTokenTTL: 15, RefreshTokenTTL: 168})
+	auth := service.NewAuthService(users, &config.JWTConfig{Secret: uuid.NewString(), Issuer: "test", AccessTokenTTL: 15, RefreshTokenTTL: 168}, tenants)
 	hash, err := service.HashPassword("12345678")
 	require.NoError(t, err)
 	token := func(id, email string, role entity.UserRole) string {

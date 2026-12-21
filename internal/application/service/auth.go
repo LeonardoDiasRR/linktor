@@ -52,14 +52,55 @@ type RefreshResult struct {
 type AuthService struct {
 	userRepo repository.UserRepository
 	config   *config.JWTConfig
+	access   TenantAccess
 }
 
 // NewAuthService creates a new auth service
-func NewAuthService(userRepo repository.UserRepository, config *config.JWTConfig) *AuthService {
+func NewAuthService(userRepo repository.UserRepository, config *config.JWTConfig, tenants repository.TenantRepository) *AuthService {
 	return &AuthService{
 		userRepo: userRepo,
 		config:   config,
+		access:   TenantAccess{Repo: tenants},
 	}
+}
+
+// TenantAccess checks tenant activity through the tenant repository, without
+// any HTTP or outbound dependency.
+type TenantAccess struct {
+	Repo repository.TenantRepository
+}
+
+// IsTenantActive reports whether the tenant exists and is active. A missing
+// tenant is reported as inactive (not an error); only unexpected repository
+// failures surface as errors.
+func (a TenantAccess) IsTenantActive(ctx context.Context, id string) (bool, error) {
+	if a.Repo == nil {
+		return false, errors.Internal("Tenant lookup unavailable")
+	}
+	if id == "" {
+		return false, nil
+	}
+	tenant, err := a.Repo.FindByID(ctx, id)
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return tenant != nil && tenant.IsActive(), nil
+}
+
+// Require returns nil when the tenant is active, or a 403 FORBIDDEN error
+// when it is missing or not active.
+func (a TenantAccess) Require(ctx context.Context, id string) error {
+	ok, err := a.IsTenantActive(ctx, id)
+	if err != nil {
+		return errors.Wrap(err, errors.ErrCodeInternal, "Tenant lookup failed")
+	}
+	if !ok {
+		return errors.Forbidden("Tenant is inactive")
+	}
+	return nil
 }
 
 // Login authenticates a user and returns tokens
@@ -78,6 +119,13 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*Login
 	// Verify password
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
 		return nil, errors.New(errors.ErrCodeInvalidCredentials, "Invalid email or password")
+	}
+
+	// Tenant must be active before any token is issued (super_admin has no tenant)
+	if user.TenantID != "" {
+		if err := s.access.Require(ctx, user.TenantID); err != nil {
+			return nil, err
+		}
 	}
 
 	// Generate tokens
@@ -123,6 +171,13 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshToken string) (*R
 	// Check if user is still active
 	if user.Status != entity.UserStatusActive {
 		return nil, errors.New(errors.ErrCodeTokenInvalid, "Account is not active")
+	}
+
+	// Tenant must be active before new tokens are issued (super_admin has no tenant)
+	if user.TenantID != "" {
+		if err := s.access.Require(ctx, user.TenantID); err != nil {
+			return nil, err
+		}
 	}
 
 	// Generate new tokens

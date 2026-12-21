@@ -23,7 +23,16 @@ func newTestAuthService() (*AuthService, *testutil.MockUserRepository) {
 		RefreshTokenTTL: 168, // 7 days in hours
 		Issuer:          "linktor-test",
 	}
-	return NewAuthService(userRepo, cfg), userRepo
+	return NewAuthService(userRepo, cfg, activeTenants("tenant-1")), userRepo
+}
+
+// activeTenants returns a tenant mock pre-populated with active tenants.
+func activeTenants(ids ...string) *testutil.MockTenantRepository {
+	r := testutil.NewMockTenantRepository()
+	for _, id := range ids {
+		r.Tenants[id] = &entity.Tenant{ID: id, Status: entity.TenantStatusActive}
+	}
+	return r
 }
 
 func createTestUser(t *testing.T, tenantID, email, password string) *entity.User {
@@ -42,6 +51,62 @@ func createTestUser(t *testing.T, tenantID, email, password string) *entity.User
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
+}
+
+func TestTenantAuth(t *testing.T) {
+	ctx := t.Context()
+	users := testutil.NewMockUserRepository()
+	u := createTestUser(t, "tenant-1", "a@test.org", "password123")
+	users.Users[u.ID] = u
+	tenants := activeTenants(u.TenantID)
+	svc := NewAuthService(users, &config.JWTConfig{Secret: "test-secret", Issuer: "track-c", AccessTokenTTL: 15, RefreshTokenTTL: 24}, tenants)
+	login := func() (*LoginResult, error) { return svc.Login(ctx, u.Email, "password123") }
+	first, err := login()
+	require.NoError(t, err)
+	before := *u
+	for _, status := range []entity.TenantStatus{"suspended", "cancelled"} {
+		tenants.Tenants[u.TenantID].Status = status
+		got, e := login()
+		require.Nil(t, got)
+		require.Error(t, e)
+		require.Equal(t, errors.ErrCodeForbidden, errors.GetAppError(e).Code)
+		require.Equal(t, 403, errors.GetAppError(e).StatusCode)
+		require.Equal(t, "Tenant is inactive", errors.GetAppError(e).Message)
+		tok, e := svc.RefreshToken(ctx, first.RefreshToken)
+		require.Nil(t, tok)
+		require.Error(t, e)
+		require.Equal(t, 403, errors.GetAppError(e).StatusCode)
+		require.Equal(t, errors.ErrCodeForbidden, errors.GetAppError(e).Code)
+		require.Equal(t, before, *users.Users[u.ID])
+		_, e = svc.ValidateAccessToken(first.AccessToken)
+		require.NoError(t, e)
+	}
+	tenants.ReturnError = errors.Internal("db")
+	_, err = svc.Login(ctx, u.Email, "wrong")
+	require.Equal(t, errors.ErrCodeInvalidCredentials, errors.GetAppError(err).Code)
+	_, err = svc.RefreshToken(ctx, "bad")
+	require.Equal(t, errors.ErrCodeTokenInvalid, errors.GetAppError(err).Code)
+	_, err = login()
+	require.Equal(t, 500, errors.GetAppError(err).StatusCode)
+	tenants.ReturnError = errors.New(errors.ErrCodeTenantNotFound, "missing")
+	_, err = login()
+	require.Equal(t, 403, errors.GetAppError(err).StatusCode)
+	_, err = svc.RefreshToken(ctx, first.RefreshToken)
+	require.Equal(t, 403, errors.GetAppError(err).StatusCode)
+	tenants.ReturnError = nil
+	tenants.Tenants[u.TenantID].Status = "active"
+	_, err = svc.RefreshToken(ctx, first.RefreshToken)
+	require.NoError(t, err)
+	_, err = login()
+	require.NoError(t, err)
+	tenants.ReturnError = errors.Internal("must not consult")
+	root := createTestUser(t, "", "root@test.org", "password123")
+	root.ID, root.Role = "root", entity.UserRoleSuperAdmin
+	users.Users[root.ID] = root
+	result, err := svc.Login(ctx, root.Email, "password123")
+	require.NoError(t, err)
+	_, err = svc.RefreshToken(ctx, result.RefreshToken)
+	require.NoError(t, err)
 }
 
 func TestAuthService_Login(t *testing.T) {
@@ -208,7 +273,7 @@ func TestAuthService_ValidateAccessToken(t *testing.T) {
 			AccessTokenTTL:  15,
 			RefreshTokenTTL: 168,
 			Issuer:          "linktor-test",
-		})
+		}, activeTenants("tenant-1"))
 
 		claims, err := svc2.ValidateAccessToken(loginResult.AccessToken)
 
@@ -363,7 +428,7 @@ func TestAuthService_FieldSpecificWrites(t *testing.T) {
 		repo := &writeRecordingUserRepo{MockUserRepository: base}
 		user := createTestUser(t, "tenant-1", "admin@test.com", "password123")
 		base.Users[user.ID] = user
-		svc := NewAuthService(repo, cfg)
+		svc := NewAuthService(repo, cfg, activeTenants("tenant-1"))
 
 		_, err := svc.Login(context.Background(), "admin@test.com", "password123")
 		require.NoError(t, err)
@@ -386,7 +451,7 @@ func TestAuthService_FieldSpecificWrites(t *testing.T) {
 		repo := &writeRecordingUserRepo{MockUserRepository: base}
 		user := createTestUser(t, "tenant-1", "admin@test.com", "password123")
 		base.Users[user.ID] = user
-		svc := NewAuthService(repo, cfg)
+		svc := NewAuthService(repo, cfg, activeTenants("tenant-1"))
 
 		require.NoError(t, svc.ChangePassword(context.Background(), "user-1", "password123", "newpassword456"))
 
