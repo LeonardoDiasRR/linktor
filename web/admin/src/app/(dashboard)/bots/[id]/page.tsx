@@ -1,7 +1,7 @@
 'use client'
 
 import { EmptyArt } from '@/components/ui/empty-art'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -201,6 +201,11 @@ const normalizeBaseUrl = (value: string): string => {
   return schemeName + '://' + authority + escapedPath.replace(/\/+$/, '')
 }
 
+// The backend treats the reserved redaction marker as "keep the stored token";
+// never probe, gate or save it as a literal credential (any provider).
+const effectiveToken = (value: string): string =>
+  value.trim() === '__redacted__' ? '' : value.trim()
+
 function getEscalationRuleTypes(t: ReturnType<typeof useTranslations<'bots.detail'>>): { value: EscalationRuleType; label: string; description: string }[] {
   return [
     { value: 'low_confidence', label: t('escalationTypes.low_confidence'), description: t('escalationTypes.low_confidenceDesc') },
@@ -321,15 +326,15 @@ export default function BotDetailPage() {
     normalizeBaseUrl(currentCustomBaseUrlRaw) || currentCustomBaseUrlRaw
   const savedCustomBaseUrlKey = savedCustomBaseUrl || savedCustomBaseUrlRaw.trim()
   const customDestinationChanged = currentCustomBaseUrlKey !== savedCustomBaseUrlKey
-  // The backend PUT treats the reserved redaction marker as "keep the stored
-  // token"; never probe or save it as a literal credential.
-  const customToken = token.trim() === '__redacted__' ? '' : token.trim()
+  // Typed credential with the redaction marker normalized to empty; a marker
+  // never counts as a credential (custom or non-custom).
+  const typedToken = effectiveToken(token)
   // Custom empty token: the stored token is preserved only for the same
   // destination. A new destination or "Remove bot token" runs tokenless; a
   // typed token always wins and cancels the tokenless mode.
   const customTokenless =
     activeProvider === 'custom' &&
-    !customToken &&
+    !typedToken &&
     (clearCustomToken || customDestinationChanged)
   // An unprobed draft may keep the persisted model and credential, but not
   // silently move them to a different destination. In keep-stored mode the
@@ -341,10 +346,10 @@ export default function BotDetailPage() {
   ])
   const currentProbeKey = JSON.stringify([
     currentCustomBaseUrlKey,
-    customToken,
+    typedToken,
     customTokenless,
     activeCustomApiStyle,
-    customToken === '' && !customTokenless ? savedCustomApiKeyRevision : 0,
+    typedToken === '' && !customTokenless ? savedCustomApiKeyRevision : 0,
   ])
   const styleNeedsValidation =
     activeProvider === 'custom' &&
@@ -378,6 +383,20 @@ export default function BotDetailPage() {
       setProbeSnapshots(null)
     },
   })
+
+  // A background refetch that moves the persisted custom destination must not
+  // carry a token typed for the old endpoint to the new one; an explicit URL
+  // edit keeps the typed token bound to the destination the user sees.
+  const lastSavedCustomBaseUrlKey = useRef<string | null>(null)
+  useEffect(() => {
+    if (!bot) return
+    const previous = lastSavedCustomBaseUrlKey.current
+    lastSavedCustomBaseUrlKey.current = savedCustomBaseUrlKey
+    if (previous === null || previous === savedCustomBaseUrlKey) return
+    if (activeProvider !== 'custom' || config.custom_base_url !== undefined) return
+    setToken('')
+    discovery.clearDiscovery()
+  }, [bot, savedCustomBaseUrlKey, activeProvider, config.custom_base_url])
 
   // The saved model stays selectable even when the listing fails: it is
   // offered as an option while it is the model saved for this provider.
@@ -415,7 +434,7 @@ export default function BotDetailPage() {
   const missingCredential =
     selectedProviderInfo?.credential_policy === 'required' &&
     !selectedProviderInfo?.configured &&
-    !token.trim() &&
+    !typedToken &&
     !hasOwnToken
   const canSaveModel = validModel && !missingCredential
   // Validation gating blocks saving only; Test Bot tests the persisted bot.
@@ -571,14 +590,14 @@ export default function BotDetailPage() {
       // where the draft matches its settings — so a concurrent URL/style
       // change is rejected with 409 instead of pairing the write with unprobed
       // settings.
-      if (urlEdited || styleEdited || customToken || customTokenless || probeSnapshots) {
+      if (urlEdited || styleEdited || typedToken || customTokenless || probeSnapshots) {
         botPayload.original_custom_base_url = saveBaseline.baseUrlRaw
         botPayload.original_custom_api_style = saveBaseline.apiStyleRaw
       }
       if (customTokenless) {
         botPayload.tokenless = true
-      } else if (customToken) {
-        botPayload.custom_api_key = customToken
+      } else if (typedToken) {
+        botPayload.custom_api_key = typedToken
       } else {
         // Preserve mode: echo the loaded credential revision so the backend
         // 409s if another session replaced the token since this page's read
@@ -589,8 +608,8 @@ export default function BotDetailPage() {
       // Pending clear wins over a stale typed token: the two are mutually
       // exclusive on the backend (typing a token cancels the pending clear).
       botPayload.clear_provider_api_key = true
-    } else if (token.trim()) {
-      botPayload.provider_api_key = token.trim()
+    } else if (typedToken) {
+      botPayload.provider_api_key = typedToken
     }
     const draft = { ...generalConfig, escalation_rules: draftRules ?? undefined }
     const configPayload: Partial<BotConfig> = Object.fromEntries(
@@ -606,10 +625,14 @@ export default function BotDetailPage() {
   // builds the request, guards stale responses and shows the error toast.
   const handleViewModels = () => {
     if (!bot) return
+    // A pending non-custom removal has no effective typed token: omit bot_id
+    // so validation uses the global/env credential the save will leave active
+    // instead of the stored override that is about to be cleared.
+    const omitBotId = activeProvider !== 'custom' && clearProviderToken && !typedToken
     void discovery.discoverModels({
       provider: activeProvider,
-      token: activeProvider === 'custom' ? customToken : token,
-      botId,
+      token: typedToken,
+      botId: omitBotId ? undefined : botId,
       baseUrl: currentCustomBaseUrlRaw,
       apiStyle: activeCustomApiStyle,
       tokenless: customTokenless,
@@ -662,11 +685,8 @@ export default function BotDetailPage() {
   const handleTokenChange = (value: string) => {
     setToken(value)
     // Only an effective credential replaces a pending clear/tokenless mode:
-    // whitespace (trim empty) and the custom redaction marker keep the clear.
-    const typed = activeProvider === 'custom'
-      ? (value.trim() === '__redacted__' ? '' : value.trim())
-      : value.trim()
-    if (typed) {
+    // whitespace and the redaction marker (any provider) keep the clear.
+    if (effectiveToken(value)) {
       setClearProviderToken(false)
       setClearCustomToken(false)
     }

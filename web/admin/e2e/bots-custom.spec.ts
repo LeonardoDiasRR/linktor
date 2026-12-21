@@ -664,6 +664,81 @@ test.describe('Bots — custom provider', () => {
       expect(caps.configPuts).toHaveLength(0)
     })
 
+    test('non-custom View models omits bot_id while clearing the bot token to validate the global credential', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      // The stored override is about to be removed: validate without bot_id so
+      // the global/env credential the save leaves active is the one tested.
+      expect(discovery[0]).toEqual({})
+      await expect(saveChangesButton(page)).toBeEnabled()
+    })
+
+    test('non-custom redaction marker does not cancel a pending clear or act as a typed credential', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+      await detailTokenInput(page).fill('__redacted__')
+      await expect(page.getByRole('button', { name: 'Remove bot token' })).toHaveCount(0)
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({})
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{ clear_provider_api_key: true }])
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('non-custom redaction marker is preservation on View models and save, never an api_key', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      await mockBotDetail(page, openaiBotWithToken, caps)
+      await mockValidate(page, discovery)
+      await openBotDetail(page)
+
+      await detailTokenInput(page).fill('__redacted__')
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({ bot_id: 'bot-1' })
+      expect(discovery[0]).not.toHaveProperty('api_key')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect(saveChangesButton(page)).toBeDisabled()
+      expect(caps.botPuts).toHaveLength(0)
+      expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('non-custom redaction marker does not satisfy the required-credential gating', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      await mockBotDetail(page, openaiBot, caps)
+      await page.route('**/api/v1/ai/providers', (route) =>
+        fulfillJson(route, {
+          success: true,
+          data: {
+            providers: PROVIDERS.map((provider) =>
+              provider.name === 'openai' ? { ...provider, configured: false, source: 'none' } : provider,
+            ),
+          },
+        }),
+      )
+      await openBotDetail(page)
+
+      await detailTokenInput(page).fill('__redacted__')
+      await expect(saveChangesButton(page)).toBeDisabled()
+      await expect(page.getByRole('button', { name: 'Test Bot' })).toBeDisabled()
+    })
+
     test('changed API style stays unsavable after a failing View models and unlocks after a successful one', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
@@ -1161,6 +1236,49 @@ test.describe('Bots — custom provider', () => {
         custom_api_key_revision: 1,
       }])
       expect(caps.configPuts).toHaveLength(0)
+    })
+
+    test('a refetch changing the stored custom URL clears a typed token before View models', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const discovery: Body[] = []
+      const initial = customBot('https://api.exemplo.com/v1')
+      const concurrent = customBot('https://outro.exemplo.com/v1')
+      concurrent.config.custom_api_key_revision = 1
+      let refetched = false
+      let reads = 0
+      await mockBotDetail(page, initial, caps)
+      await mockValidate(page, discovery)
+      await page.route('**/api/v1/bots/bot-1', async (route) => {
+        if (route.request().method() === 'GET') {
+          reads += 1
+          await fulfillJson(route, { success: true, data: refetched ? concurrent : initial })
+          return
+        }
+        await route.fallback()
+      })
+      await page.clock.install()
+      await openBotDetail(page)
+
+      await detailTokenInput(page).fill('nk-token-9')
+      refetched = true
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('visibilitychange'))
+      })
+      await expect.poll(() => reads, { timeout: 5000 }).toBeGreaterThan(1)
+
+      // The persisted destination moved while the user did not edit the URL:
+      // the typed token is dropped instead of traveling to the new endpoint.
+      await expect(detailUrlInput(page)).toHaveValue('https://outro.exemplo.com/v1')
+      await expect(detailTokenInput(page)).toHaveValue('')
+      await viewModelsButton(page).click()
+      await expect.poll(() => discovery.length).toBe(1)
+      expect(discovery[0]).toEqual({
+        base_url: 'https://outro.exemplo.com/v1',
+        bot_id: 'bot-1',
+        api_style: 'chat_completions',
+      })
+      expect(discovery[0]).not.toHaveProperty('api_key')
     })
 
     test('reconverts an existing custom bot after switching provider away and back, requiring validation', async ({ page }) => {
