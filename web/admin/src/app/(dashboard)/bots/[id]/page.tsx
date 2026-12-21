@@ -79,11 +79,12 @@ type SaveBotInput = UpdateBotInput & {
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 64000
 
-// Runtime treats zero/absent saved max_tokens as the shared default. Apply
-// the fallback only to the saved value: a draft NaN from clearing the field
-// must stay editable instead of jumping to 64000.
+// Runtime treats zero/absent saved max_tokens as the shared default and sends
+// every other value as stored (including negatives). Apply the fallback only
+// to the saved value: a draft NaN from clearing the field must stay editable
+// instead of jumping to 64000.
 function effectiveSavedMaxTokens(saved: number | undefined): number {
-  return saved && saved > 0 ? saved : DEFAULT_MAX_OUTPUT_TOKENS
+  return saved === undefined || saved === 0 ? DEFAULT_MAX_OUTPUT_TOKENS : saved
 }
 
 // Raw stored custom endpoint settings captured when a probe succeeds; Save

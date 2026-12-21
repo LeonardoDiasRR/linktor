@@ -557,6 +557,7 @@ test.describe('Bots — custom provider', () => {
       { name: 'zero', maxTokens: 0, expected: '64000' },
       { name: 'absent', expected: '64000' },
       { name: 'positive', maxTokens: 512, expected: '512' },
+      { name: 'negative', maxTokens: -1, expected: '-1' },
     ]
     for (const tc of maxTokensCases) {
       test(`displays ${tc.expected} for ${tc.name} max_tokens`, async ({ page }) => {
