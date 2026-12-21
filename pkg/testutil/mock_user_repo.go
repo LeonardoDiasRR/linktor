@@ -3,6 +3,7 @@ package testutil
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -63,12 +64,21 @@ func (m *MockUserRepository) FindByEmail(ctx context.Context, email string) (*en
 	if m.ReturnError != nil {
 		return nil, m.ReturnError
 	}
+	email = strings.TrimSpace(email)
+	var found *entity.User
 	for _, u := range m.Users {
-		if u.Email == email {
-			return cloneUser(u), nil
+		if !strings.EqualFold(u.Email, email) {
+			continue
+		}
+		if found == nil || u.TenantID < found.TenantID ||
+			(u.TenantID == found.TenantID && u.CreatedAt.Before(found.CreatedAt)) {
+			found = u
 		}
 	}
-	return nil, fmt.Errorf("user not found by email: %s", email)
+	if found == nil {
+		return nil, errors.New(errors.ErrCodeUserNotFound, "user not found")
+	}
+	return cloneUser(found), nil
 }
 
 func (m *MockUserRepository) FindByTenantAndEmail(ctx context.Context, tenantID, email string) (*entity.User, error) {

@@ -419,19 +419,109 @@ func TestUserService_Update_StatusOnlyFailure(t *testing.T) {
 	assert.Equal(t, entity.UserStatusActive, repo.Users["user-1"].Status)
 }
 
+type tenantCreateRepo struct {
+	*testutil.MockUserRepository
+	lookup string
+	writes int
+}
+
+func (r *tenantCreateRepo) FindByEmail(ctx context.Context, email string) (*entity.User, error) {
+	r.lookup = email
+	return r.MockUserRepository.FindByEmail(ctx, email)
+}
+
+func (r *tenantCreateRepo) Create(context.Context, *entity.User) error {
+	r.writes++
+	return errors.New(errors.ErrCodeConflict, "Email already in use")
+}
+
 func TestUserService_Create_RepoConflictPropagates(t *testing.T) {
-	svc, userRepo, _ := setupUserService()
-	userRepo.ReturnError = errors.New(errors.ErrCodeConflict, "Email already in use")
+	_, base, tenants := setupUserService()
+	repo := &tenantCreateRepo{MockUserRepository: base}
+	svc := NewUserService(repo, tenants)
+	in := &CreateUserInput{TenantID: "tenant-1", Email: " Taken@Test.Org ", Password: "password123", Name: "User", Role: "agent"}
+	_, err := svc.Create(t.Context(), in)
+	require.Equal(t, 1, repo.writes)
+	require.Equal(t, "taken@test.org", repo.lookup)
+	requireTenantError(t, err, errors.ErrCodeConflict, 409)
+	repo.ReturnError = errors.New(errors.ErrCodeInternal, "lookup failed")
+	_, err = svc.Create(t.Context(), in)
+	requireTenantError(t, err, errors.ErrCodeInternal, 500)
+	require.Equal(t, 1, repo.writes)
+}
 
-	_, err := svc.Create(context.Background(), &CreateUserInput{
-		TenantID: "tenant-1",
-		Email:    "taken@test.org",
-		Password: "password123",
-		Name:     "User",
-		Role:     entity.UserRoleAgent,
-	})
-
+func requireTenantError(t *testing.T, err error, code errors.ErrorCode, status int) {
+	t.Helper()
 	var app *errors.AppError
 	require.ErrorAs(t, err, &app)
-	assert.Equal(t, errors.ErrCodeConflict, app.Code)
+	require.Equal(t, code, app.Code)
+	require.Equal(t, status, app.StatusCode)
+}
+
+func TestTenantLookup(t *testing.T) {
+	svc, repo := newTestAuthService()
+	u := createTestUser(t, "tenant-1", "Legacy@Test.Org", "password123")
+	repo.Users[u.ID] = u
+	_, err := repo.FindByEmail(t.Context(), "missing@test.org")
+	requireTenantError(t, err, errors.ErrCodeUserNotFound, 404)
+	result, err := svc.Login(t.Context(), " LEGACY@test.org ", "password123")
+	require.NoError(t, err)
+	require.Equal(t, u.ID, result.User.ID)
+	require.Equal(t, "Legacy@Test.Org", repo.Users[u.ID].Email)
+}
+
+func TestTenantUserCreate(t *testing.T) {
+	in := CreateUserInput{TenantID: "tenant-1", Email: " Person@Test.Org ", Password: "password123", Name: "Person", Role: "agent"}
+	for _, role := range []entity.UserRole{"owner", "super_admin", "", "unknown"} {
+		t.Run("deny-"+string(role), func(t *testing.T) {
+			svc, repo, _ := setupUserService()
+			bad := in
+			bad.Role = role
+			_, err := svc.Create(t.Context(), &bad)
+			requireTenantError(t, err, errors.ErrCodeValidation, 400)
+			require.Empty(t, repo.Users)
+		})
+	}
+	for _, tenant := range []string{"tenant-1", "tenant-2", ""} {
+		t.Run("taken-"+tenant, func(t *testing.T) {
+			svc, repo, _ := setupUserService()
+			role := entity.UserRoleAgent
+			if tenant == "" {
+				role = entity.UserRoleSuperAdmin
+			}
+			repo.Users["old"] = &entity.User{ID: "old", TenantID: tenant, Email: "PERSON@test.org", Role: role}
+			_, err := svc.Create(t.Context(), &in)
+			requireTenantError(t, err, errors.ErrCodeConflict, 409)
+			require.Equal(t, "Email already in use", errors.GetAppError(err).Message)
+			require.Len(t, repo.Users, 1)
+			require.Equal(t, "PERSON@test.org", repo.Users["old"].Email)
+		})
+	}
+	svc, repo, _ := setupUserService()
+	u, err := svc.Create(t.Context(), &in)
+	require.NoError(t, err)
+	require.Equal(t, "person@test.org", repo.Users[u.ID].Email)
+}
+
+func TestTenantUserWrites(t *testing.T) {
+	svc, repo, _ := newTrackedUserService()
+	repo.Users["o"] = &entity.User{ID: "o", TenantID: "a", Role: "owner", Status: "active"}
+	repo.Users["u"] = &entity.User{ID: "u", TenantID: "a", Role: "agent", Status: "active"}
+	name, role, status := "Edited", entity.UserRoleAdmin, entity.UserStatusInactive
+	for _, in := range []UpdateUserInput{{Name: &name}, {Role: &role}, {Status: &status}, {Name: &name, Status: &status}} {
+		_, err := svc.UpdateForTenant(t.Context(), "a", "o", &in)
+		requireTenantError(t, err, errors.ErrCodeForbidden, 403)
+		require.Equal(t, "Owner account is managed by platform", errors.GetAppError(err).Message)
+	}
+	requireTenantError(t, svc.DeleteForTenant(t.Context(), "a", "o"), errors.ErrCodeForbidden, 403)
+	require.Contains(t, repo.Users, "o")
+	for _, bad := range []entity.UserRole{"owner", "super_admin", "", "unknown"} {
+		_, err := svc.UpdateForTenant(t.Context(), "a", "u", &UpdateUserInput{Role: &bad})
+		requireTenantError(t, err, errors.ErrCodeValidation, 400)
+	}
+	for _, bad := range []entity.UserStatus{"", "deleted"} {
+		_, err := svc.UpdateForTenant(t.Context(), "a", "u", &UpdateUserInput{Status: &bad})
+		requireTenantError(t, err, errors.ErrCodeValidation, 400)
+	}
+	require.Zero(t, repo.updates+repo.profileUpdates+repo.combinedUpdates+len(repo.statusCalls))
 }
