@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"html"
 	"io"
 	"net/http"
 	"strconv"
@@ -1039,8 +1040,12 @@ func customEndpointErrorDetail(resp *http.Response, apiKey string) string {
 	if detail == "" {
 		return ""
 	}
-	sanitized := upstreamerr.New(resp.StatusCode, detail, apiKey).Body
-	if sanitized == "" || containsTokenVariant(sanitized, apiKey) {
+	redacted := upstreamerr.Redact(detail, apiKey)
+	if redacted == "" || containsTokenVariant(redacted, apiKey) {
+		return ""
+	}
+	sanitized := upstreamerr.New(resp.StatusCode, redacted, apiKey).Body
+	if sanitized == "" {
 		return ""
 	}
 	return sanitized
@@ -1113,9 +1118,9 @@ func decodeJSONEscapes(text string) string {
 	return b.String()
 }
 
-// lenientPercentDecode decodes every valid %XX sequence and keeps an invalid
-// percent sign literal, so one malformed escape cannot hide another encoded
-// key fragment.
+// lenientPercentDecode decodes every valid %XX and %uXXXX sequence (including
+// UTF-16 surrogate pairs) and keeps an invalid percent sign literal, so one
+// malformed escape cannot hide another encoded key fragment.
 func lenientPercentDecode(text string) string {
 	if !strings.Contains(text, "%") {
 		return text
@@ -1123,11 +1128,34 @@ func lenientPercentDecode(text string) string {
 	var b strings.Builder
 	b.Grow(len(text))
 	for i := 0; i < len(text); i++ {
-		if text[i] == '%' && i+2 < len(text) {
-			if hi, ok := hexNibble(text[i+1]); ok {
-				if lo, ok := hexNibble(text[i+2]); ok {
-					b.WriteByte(hi<<4 | lo)
-					i += 2
+		if text[i] == '%' {
+			if i+2 < len(text) {
+				if hi, ok := hexNibble(text[i+1]); ok {
+					if lo, ok := hexNibble(text[i+2]); ok {
+						b.WriteByte(hi<<4 | lo)
+						i += 2
+						continue
+					}
+				}
+			}
+			if code, ok := parsePercentUnicode(text[i:]); ok {
+				switch {
+				case code >= 0xD800 && code <= 0xDBFF:
+					if low, ok := parsePercentUnicode(text[i+6:]); ok && low >= 0xDC00 && low <= 0xDFFF {
+						b.WriteRune(utf16.DecodeRune(rune(code), rune(low)))
+						i += 11
+						continue
+					}
+					b.WriteString(text[i : i+6])
+					i += 5
+					continue
+				case code >= 0xDC00 && code <= 0xDFFF:
+					b.WriteString(text[i : i+6])
+					i += 5
+					continue
+				default:
+					b.WriteRune(rune(code))
+					i += 5
 					continue
 				}
 			}
@@ -1135,6 +1163,19 @@ func lenientPercentDecode(text string) string {
 		b.WriteByte(text[i])
 	}
 	return b.String()
+}
+
+// parsePercentUnicode parses a %uXXXX escape (4 hex digits, %u or %U) at the
+// start of text and returns its 16-bit value.
+func parsePercentUnicode(text string) (uint64, bool) {
+	if len(text) < 6 || text[0] != '%' || (text[1] != 'u' && text[1] != 'U') {
+		return 0, false
+	}
+	code, err := strconv.ParseUint(text[2:6], 16, 16)
+	if err != nil {
+		return 0, false
+	}
+	return code, true
 }
 
 func hexNibble(c byte) (byte, bool) {
@@ -1150,8 +1191,8 @@ func hexNibble(c byte) (byte, bool) {
 }
 
 // containsTokenVariant reports whether text or a bounded composition of
-// lenient percent decoding and JSON escape decoding still contains the
-// effective key (fail-closed).
+// lenient percent decoding, HTML entity decoding and JSON escape decoding
+// still contains the effective key (fail-closed).
 func containsTokenVariant(text, apiKey string) bool {
 	if apiKey == "" {
 		return false
@@ -1164,7 +1205,7 @@ func containsTokenVariant(text, apiKey string) bool {
 		if upstreamerr.ContainsKey(current, apiKey) {
 			return true
 		}
-		next := []string{decodeJSONEscapes(current), lenientPercentDecode(current)}
+		next := []string{decodeJSONEscapes(current), lenientPercentDecode(current), html.UnescapeString(current)}
 		for _, candidate := range next {
 			if _, ok := seen[candidate]; ok {
 				continue

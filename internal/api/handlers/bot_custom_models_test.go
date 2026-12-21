@@ -194,6 +194,27 @@ func TestBotHandler_CustomModels_ErrorDetail(t *testing.T) {
 			notContains: []string{secret, "%73k-secret-token"},
 		},
 		{
+			name:        "URL-encoded token after truncation point omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"` + strings.Repeat("x", 496) + `%73k-secret-token"}}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%73k-secret-toke"},
+		},
+		{
+			name:        "percent-u encoded token omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"bad %u0073k-secret-token"}}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "%u0073k-secret-token"},
+		},
+		{
+			name:        "HTML entity encoded token omits detail",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"bad &#115;k-secret-token"}}`,
+			wantMessage: "custom endpoint returned HTTP 401",
+			notContains: []string{secret, "&#115;k-secret-token"},
+		},
+		{
 			name:        "URL-encoded JSON unicode escape omits detail",
 			status:      http.StatusUnauthorized,
 			body:        `{"reason":"%5Cu0073k-secret-token"}`,
@@ -286,6 +307,20 @@ func TestBotHandler_CustomModels_ErrorDetail(t *testing.T) {
 				assert.NotContains(t, w.Body.String(), forbidden)
 			}
 		})
+	}
+}
+
+func TestLenientPercentDecode_UnicodeEscapes(t *testing.T) {
+	cases := map[string]string{
+		"%73k":             "sk",
+		"%u0073k":          "sk",
+		"%U0073k":          "sk",
+		"sk-%uD83D%uDE00x": "sk-😀x",
+		"bad %u00zz %73":   "bad %u00zz s",
+		"lone %uD83D %73":  "lone %uD83D s",
+	}
+	for input, want := range cases {
+		assert.Equal(t, want, lenientPercentDecode(input), input)
 	}
 }
 
