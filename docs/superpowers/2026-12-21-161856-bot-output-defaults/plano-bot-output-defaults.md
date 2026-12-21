@@ -284,34 +284,70 @@ Expected: FAIL nos casos default com diferença `1024` vs `64000`; o caso `syste
 
 - [ ] **Step 1: Add request assertions to the two existing tests**
 
-Em `TestProvider_Complete`, no handler do `httptest.NewServer`, decodificar e verificar o override:
+Em `TestProvider_Complete`, capturar o request em um canal e validar na goroutine do teste (nunca chamar `require` dentro do handler HTTP):
 
 ```go
+	captured := make(chan ChatCompletionRequest, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "POST", r.Method)
 		assert.Equal(t, "/chat/completions", r.URL.Path)
 
 		var req ChatCompletionRequest
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-		assert.Equal(t, 100, req.MaxTokens, "explicit max_tokens must be preserved")
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			assert.NoError(t, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		captured <- req
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(mockResp)
 	}))
+	defer server.Close()
 ```
 
-Em `TestProvider_Complete_WithSystemPrompt`, adicionar a asserção de default no handler existente:
+Após `require.NotNil(t, resp)` (e demais asserções existentes), adicionar na goroutine principal:
 
 ```go
-		var req ChatCompletionRequest
-		json.NewDecoder(r.Body).Decode(&req)
-
-		// Should have system message prepended
-		require.NotEmpty(t, req.Messages)
-		assert.Equal(t, "system", req.Messages[0].Role)
-		assert.Equal(t, "You are helpful.", req.Messages[0].Content)
-		assert.Equal(t, 64000, req.MaxTokens, "zero max_tokens must use the shared default")
+	assert.Equal(t, 100, (<-captured).MaxTokens, "explicit max_tokens must be preserved")
 ```
+
+Em `TestProvider_Complete_WithSystemPrompt`, usar o mesmo padrão de canal; substituir o handler existente por:
+
+```go
+	captured := make(chan ChatCompletionRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ChatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			assert.NoError(t, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		captured <- req
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID:      "chatcmpl-sys",
+			Object:  "chat.completion",
+			Model:   "gpt-4-turbo-preview",
+			Choices: []Choice{{Index: 0, Message: ChatMessage{Role: "assistant", Content: "Sure!"}, FinishReason: "stop"}},
+			Usage:   Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
+		})
+	}))
+	defer server.Close()
+```
+
+Após `assert.Equal(t, "Sure!", resp.Content)`, validar o request capturado na goroutine do teste:
+
+```go
+	got := <-captured
+	require.NotEmpty(t, got.Messages)
+	assert.Equal(t, "system", got.Messages[0].Role)
+	assert.Equal(t, "You are helpful.", got.Messages[0].Content)
+	assert.Equal(t, 64000, got.MaxTokens, "zero max_tokens must use the shared default")
+```
+
+Nenhum `require.*` deve ficar dentro de handlers `httptest`.
 
 - [ ] **Step 2: Run and record the failing baseline**
 
@@ -579,13 +615,13 @@ Expected: `MapsResponseAndDefaults/Go` e `MapsResponseAndDefaults/Zen` FAIL (`ex
 **Files:**
 - Modify: `web/admin/e2e/bots-custom.spec.ts`
 
-**Verify:** `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "create dialog|max_tokens" --reporter=list` — expected FAIL nos testes de criação (default ainda `Responses`) e nos casos `zero`/`absent` de exibição (valores `0`/`1024` em vez de `64000`); o caso `positive` passa.
+**Verify:** `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "create dialog|max_tokens" --reporter=list` — expected FAIL nos testes de criação (default ainda `Responses`) e nos casos `zero`/`absent` de exibição (valores `0`/`1024` em vez de `64000`); o caso `positive` e o novo teste de edição (`clearing and typing...`) passam como baseline.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
 - Consumes: helpers `customBot`, `baseConfig`, `openCreateDialog`, `pickProvider`, `apiStyleGroup`, `mockBotDetail`, `openBotDetail` existentes.
-- Produces: expectativas E2E do novo default de criação e do fallback de exibição zero/ausente/positivo.
+- Produces: expectativas E2E do novo default de criação, do fallback de exibição zero/ausente/positivo e da edição transitória do campo `max_tokens` com PUT `512`.
 
 - [ ] **Step 1: Update the create-dialog default expectations**
 
@@ -718,10 +754,32 @@ Dentro de `test.describe('edit detail', () => { ... })`, antes de `test('legacy 
     }
 ```
 
-- [ ] **Step 3: Run and record the failing baseline**
+- [ ] **Step 3: Add the clear/type/save max_tokens E2E test**
+
+Ainda em `test.describe('edit detail', () => { ... })`, antes de `test('legacy custom bot loads Chat Completions...')`, inserir:
+
+```ts
+    test('clearing and typing a new max_tokens keeps editing and saves the override', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), caps)
+      await openBotDetail(page)
+
+      const maxTokens = page.locator('input[type="number"]').first()
+      await expect(maxTokens).toHaveValue('1024')
+      await maxTokens.fill('')
+      await expect(maxTokens).toHaveValue('')
+      await maxTokens.pressSequentially('512')
+      await expect(maxTokens).toHaveValue('512')
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.configPuts).toEqual([{ max_tokens: 512 }])
+    })
+```
+
+- [ ] **Step 4: Run and record the failing baseline**
 
 Run: `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "create dialog|max_tokens" --reporter=list`
-Expected: FAIL nos fluxos de criação (o rádio selecionado ainda é `Responses` e os payloads enviam `responses`) e nos casos `displays 64000 for zero max_tokens` (valor `0`) e `displays 64000 for absent max_tokens` (valor `1024`); `displays 512 for positive max_tokens` PASS.
+Expected: FAIL nos fluxos de criação (o rádio selecionado ainda é `Responses` e os payloads enviam `responses`) e nos casos `displays 64000 for zero max_tokens` (valor `0`) e `displays 64000 for absent max_tokens` (valor `1024`); `displays 512 for positive max_tokens` e `clearing and typing a new max_tokens...` PASS (este último trava o estado transitório para não ser sobrescrito pelo fallback).
 
 ### Task 11: API docs default max_tokens
 
@@ -783,9 +841,9 @@ Expected: linha 65 com `Tamanho máximo de cada resposta. Padrão 64000`.
 
 ---
 
-## Phase 2: Constante compartilhada e UI
+## Phase 2: Constante compartilhada e criação custom na UI
 
-> **Execution:** non-blocking — level 2 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 3 tasks, one subagent each, dispatched as they become available.
+> **Execution:** non-blocking — level 2 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 2 tasks, one subagent each, dispatched as they become available.
 
 ### Task 13: Shared entity default constant
 
@@ -843,6 +901,8 @@ Expected: PASS; `TestBotCreate_Success` (override 512) continua passando se roda
 - Consumes: expectativas E2E de criação atualizadas na Task 10.
 - Produces: constante local `DEFAULT_CUSTOM_API_STYLE: CustomAPIStyle = 'chat_completions'` usada nos quatro pontos de criação.
 
+**Serialização Playwright:** a Task 15 declara `Depends on: [10, 14]`, então a verificação E2E desta task termina antes de qualquer execução da Task 15; ambas usam o mesmo servidor Next.js na porta 3000 (`web/admin/playwright.config.ts:20-24`).
+
 - [ ] **Step 1: Run the targeted E2E and record the failing baseline**
 
 Run: `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "create dialog" --reporter=list`
@@ -881,59 +941,59 @@ Substituir os quatro pontos:
 Run: `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "create dialog" --reporter=list`
 Expected: PASS (todos os testes de criação custom, incluindo teclado, payload e invalidação de modelos).
 
+---
+
+## Phase 3: Fallbacks Go, exibição de tokens e contrato do request
+
+> **Execution:** non-blocking — level 3 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 8 tasks, one subagent each, dispatched as they become available.
+
 ### Task 15: Admin detail max_tokens display fallback
 
-**Depends on:** [10]
+**Depends on:** [10, 14]
 
 **Files:**
 - Modify: `web/admin/src/app/(dashboard)/bots/[id]/page.tsx`
 
-**Verify:** `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "max_tokens" --reporter=list` — expected PASS nos três casos (`zero`, `absent`, `positive`).
+**Verify:** `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "max_tokens" --reporter=list` — expected PASS nos três casos de exibição (`zero`, `absent`, `positive`) e no teste de edição `clearing and typing a new max_tokens...` (PUT `{ max_tokens: 512 }`).
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
 **Interfaces:**
-- Consumes: expectativas E2E de exibição adicionadas na Task 10.
-- Produces: exibição do valor efetivo (`draft > 0`, senão `saved > 0`, senão `64000`).
+- Consumes: expectativas E2E de exibição/edição adicionadas na Task 10; Task 14 concluída para serializar o uso do servidor Next.js na porta 3000 (`web/admin/playwright.config.ts:20-24`).
+- Produces: fallback aplicado somente ao valor salvo (`saved > 0`, senão `64000`); rascunho de edição (incluindo vazio/`NaN`) permanece intacto para digitação.
 
 - [ ] **Step 1: Run the targeted E2E and record the failing baseline**
 
 Run: `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "max_tokens" --reporter=list`
-Expected: FAIL em `displays 64000 for zero max_tokens` (valor `0`) e `displays 64000 for absent max_tokens` (valor `1024`); `positive` PASS.
+Expected: FAIL em `displays 64000 for zero max_tokens` (valor `0`) e `displays 64000 for absent max_tokens` (valor `1024`); `positive` e `clearing and typing a new max_tokens...` PASS.
 
-- [ ] **Step 2: Add the effective value helper and use it in the input**
+- [ ] **Step 2: Add the saved-value fallback helper and use it in the input**
 
 Adicionar junto a `SaveBotInput`/tipos de topo do arquivo:
 
 ```ts
 const DEFAULT_MAX_OUTPUT_TOKENS = 64000
 
-// Runtime treats zero/absent max_tokens as the shared default; show that
-// effective value instead of letting ?? keep a stored zero.
-function effectiveMaxTokens(draft: number | undefined, saved: number | undefined): number {
-  const value = draft ?? saved
-  return value && value > 0 ? value : DEFAULT_MAX_OUTPUT_TOKENS
+// Runtime treats zero/absent saved max_tokens as the shared default. Apply
+// the fallback only to the saved value: a draft NaN from clearing the field
+// must stay editable instead of jumping to 64000.
+function effectiveSavedMaxTokens(saved: number | undefined): number {
+  return saved && saved > 0 ? saved : DEFAULT_MAX_OUTPUT_TOKENS
 }
 ```
 
 Na linha 1008, substituir:
 
 ```tsx
-                      value={effectiveMaxTokens(config.max_tokens, bot.config?.max_tokens)}
+                      value={config.max_tokens ?? effectiveSavedMaxTokens(bot.config?.max_tokens)}
 ```
 
-Manter o `onChange` existente (`parseInt(e.target.value)`), que continua enviando o valor digitado (inclusive override positivo).
+Manter o `onChange` existente (`parseInt(e.target.value)`); o payload continua usando `generalConfig` (linhas 617-624), portanto o rascunho digitado (ex.: `512`) é enviado sem passar pelo fallback de exibição.
 
-- [ ] **Step 3: Run the display E2E and watch it pass**
+- [ ] **Step 3: Run the display/edit E2E and watch it pass**
 
 Run: `cd web/admin; npx playwright test e2e/bots-custom.spec.ts -g "max_tokens" --reporter=list`
-Expected: PASS nos três casos.
-
----
-
-## Phase 3: Fallbacks Go e contrato do request
-
-> **Execution:** non-blocking — level 3 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 7 tasks, one subagent each, dispatched as they become available.
+Expected: PASS nos três casos de exibição e no teste de edição com PUT `512`.
 
 ### Task 16: GenerateAIResponse fallback to shared constant
 
