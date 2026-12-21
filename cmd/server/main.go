@@ -582,6 +582,13 @@ func main() {
 	// consumers can fetch them. Optional: nil falls back to the provider URL.
 	// Também guarda os anexos enviados pelo widget do WebChat.
 	mediaStore := buildMediaStore()
+	// Wire multimodal inference before serving requests or consuming NATS.
+	// SetMultimodalDeps requires the message link lookup; any failure aborts
+	// the boot. The legacy bot path receives the same signer/base.
+	if err := generateAIResponseUC.SetMultimodalDeps(messageRepo, mediaStore, mediaSigner, aiEgressPolicy, mediaPublicBaseURL()); err != nil {
+		logger.Fatal("Failed to configure multimodal AI response: " + err.Error())
+	}
+	botService.SetMediaSigner(mediaSigner, mediaPublicBaseURL())
 
 	// Create WebChat handler
 	webchatHandler := webchat.NewHandler(
