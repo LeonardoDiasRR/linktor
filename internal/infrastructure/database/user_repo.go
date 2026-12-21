@@ -22,8 +22,7 @@ func NewUserRepository(db *PostgresDB) *UserRepository {
 	return &UserRepository{db: db}
 }
 
-// Create serializes platform email collisions with bootstrap. Ordinary
-// tenants may reuse an email across tenants.
+// Create serializes global email collisions with bootstrap and other creates.
 func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 	query := `
 		INSERT INTO users (
@@ -45,8 +44,8 @@ func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 
 	var taken bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM users WHERE LOWER(email) = $1 AND (tenant_id IS NULL OR $2::text = '')
-	)`, key, user.TenantID).Scan(&taken); err != nil {
+		SELECT 1 FROM users WHERE LOWER(email) = $1
+	)`, key).Scan(&taken); err != nil {
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
 	}
 	if taken {
@@ -99,12 +98,12 @@ func (r *UserRepository) FindByEmail(ctx context.Context, email string) (*entity
 		SELECT id, COALESCE(tenant_id::text, ''), email, password_hash, name, role, avatar_url,
 		       status, last_login_at, created_at, updated_at
 		FROM users
-		WHERE email = $1
+		WHERE LOWER(email) = LOWER($1)
 		ORDER BY users.tenant_id NULLS FIRST, users.created_at ASC
 		LIMIT 1
 	`
 
-	user, err := r.scanUser(r.db.Pool.QueryRow(ctx, query, email))
+	user, err := r.scanUser(r.db.Pool.QueryRow(ctx, query, strings.TrimSpace(email)))
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, errors.New(errors.ErrCodeUserNotFound, "user not found")
