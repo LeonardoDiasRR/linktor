@@ -2677,6 +2677,16 @@ definitions:
     - TransitionConditionContains
     - TransitionConditionRegex
     - TransitionConditionEntity
+  entity.UserStatus:
+    enum:
+    - active
+    - inactive
+    - suspended
+    type: string
+    x-enum-varnames:
+    - UserStatusActive
+    - UserStatusInactive
+    - UserStatusSuspended
   entity.VRENodeConfig:
     properties:
       caption:
@@ -3006,6 +3016,21 @@ definitions:
     - name
     - type
     type: object
+  handlers.CreatePlatformOwnerRequest:
+    properties:
+      email:
+        format: email
+        type: string
+      name:
+        type: string
+      password:
+        minLength: 8
+        type: string
+    required:
+    - email
+    - name
+    - password
+    type: object
   handlers.CreateTemplateRequest:
     properties:
       allow_category_change:
@@ -3218,6 +3243,30 @@ definitions:
         type: integer
       total_pages:
         type: integer
+    type: object
+  handlers.OwnerPasswordRequest:
+    properties:
+      password:
+        minLength: 8
+        type: string
+    required:
+    - password
+    type: object
+  handlers.OwnerPasswordResponse:
+    properties:
+      message:
+        type: string
+    type: object
+  handlers.OwnerStatusRequest:
+    properties:
+      status:
+        allOf:
+        - $ref: '#/definitions/entity.UserStatus'
+        enum:
+        - active
+        - inactive
+    required:
+    - status
     type: object
   handlers.PaginatedPagination:
     properties:
@@ -3608,8 +3657,16 @@ definitions:
       name:
         type: string
       role:
+        enum:
+        - agent
+        - supervisor
+        - admin
         type: string
       status:
+        enum:
+        - active
+        - inactive
+        - suspended
         type: string
     type: object
   handlers.UploadAttachmentResponse:
@@ -4274,6 +4331,218 @@ paths:
       summary: Update, suspend or reactivate a tenant as platform super_admin
       tags:
       - admin-tenants
+  /admin/tenants/{id}/owner:
+    get:
+      description: Returns the owner of a tenant, including inactive owners
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.UserResponse'
+              type: object
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Get tenant owner
+      tags:
+      - platform
+    post:
+      consumes:
+      - application/json
+      description: Creates the initial owner for a tenant; tenant_id and role in the
+        body are ignored
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Initial owner
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.CreatePlatformOwnerRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.UserResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "402":
+          description: Payment Required
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Create tenant owner
+      tags:
+      - platform
+  /admin/tenants/{id}/owner/password:
+    put:
+      consumes:
+      - application/json
+      description: Sets a new owner password without the current one
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: New password
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.OwnerPasswordRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.OwnerPasswordResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Reset tenant owner password
+      tags:
+      - platform
+  /admin/tenants/{id}/owner/status:
+    put:
+      consumes:
+      - application/json
+      description: Toggles the owner login status; role in the body is ignored
+      parameters:
+      - description: Tenant UUID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Owner status
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.OwnerStatusRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handlers.Response'
+            - properties:
+                data:
+                  $ref: '#/definitions/handlers.UserResponse'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/handlers.Response'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/handlers.Response'
+      security:
+      - BearerAuth: []
+      summary: Activate or deactivate tenant owner
+      tags:
+      - platform
   /ai/custom-models:
     post:
       consumes:
