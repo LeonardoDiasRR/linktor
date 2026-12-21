@@ -50,7 +50,7 @@ func TestOwnerService(t *testing.T) {
 	require.EqualValues(t, 1, n)
 	initial := u.PasswordHash
 	require.NoError(t, bcrypt.CompareHashAndPassword([]byte(initial), []byte("12345678")))
-	auth := NewAuthService(users, &config.JWTConfig{Secret: uuid.NewString(), Issuer: "test", AccessTokenTTL: 15, RefreshTokenTTL: 168})
+	auth := NewAuthService(users, &config.JWTConfig{Secret: uuid.NewString(), Issuer: "test", AccessTokenTTL: 15, RefreshTokenTTL: 168}, tenants)
 	login := func(pass string, ok bool) {
 		t.Helper()
 		result, err := auth.Login(ctx, "MARIA@test.org", pass)
