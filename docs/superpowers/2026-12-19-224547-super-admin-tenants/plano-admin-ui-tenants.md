@@ -33,14 +33,14 @@ O único item da spec 06 dispensado é o **lint** citado em "Verificações: `np
 
 | Critério de aceite / requisito da spec 06 | Tarefas | Verificação |
 |---|---|---|
-| **AC1 / R1** — Menu e rotas de plataforma (`/tenants`, `/observability`) acessíveis somente por `super_admin`; usuários de tenant veem acesso negado/sem menu; `super_admin` não vê navegação de tenant e rota de tenant redireciona/bloqueia sem chamada de API de tenant | 1 (`helpers.ts`), 2 (`types`), 4–6 (i18n `nav.tenants`/`nav.groups.platform`/`tenants.*`), 8 (`observability.spec.ts` super_admin), 11 (`tenants-gating.spec.ts`, red), 12 (`rbac.ts`), 15 (`sidebar.tsx`), 16 (`role-guard.tsx`), 17 (`layout.tsx` sem WebSocket para `super_admin`), 18 (`channel-logs-viewer.tsx` sem `/channels` para `super_admin`), 19 (`nav-config.ts`), 20 (`tenants/page.tsx`) | Task 12: `npx tsc --noEmit` + probe Node do RBAC (`RBAC_PROBE_OK`); Task 20: `npx playwright test e2e/observability.spec.ts e2e/tenants.spec.ts e2e/tenants-owner.spec.ts e2e/tenants-gating.spec.ts` verde (testes de menu, redirect de `/conversations` para `/tenants` com espião de rotas zerado, login do `super_admin` caindo em `/tenants`, negação de `/tenants` e `/observability` para admin/agent/supervisor com espião de `/api/v1/admin/tenants*` e `/api/v1/observability*` zerado, `/observability` do `super_admin` sem `/channels`); Gate: suíte completa `npx playwright test` verde |
-| **AC1 / R1 (header/avatar)** — nome/e-mail do `super_admin` logado exibidos (reaproveita `auth-store`/`header`/`sidebar`) | 1 (`helpers.ts` modela `super_admin` com `tenant_id: ''`), 15 (`sidebar.tsx` mantém o rodapé de usuário para plataforma), 11/20 (e2e usa `Super Admin`/`superadmin@platform.local`) | Gate: `helpers.ts` contém `super_admin` e `tenant_id: ''`; `npx playwright test` verde |
+| **AC1 / R1** — Menu e rotas de plataforma (`/tenants`, `/observability`) acessíveis somente por `super_admin`; usuários de tenant veem acesso negado/sem menu; `super_admin` não vê navegação de tenant e rota de tenant redireciona/bloqueia sem chamada de API de tenant | 1 (`helpers.ts`), 2 (`types`), 4–6 (i18n `nav.tenants`/`nav.groups.platform`/`tenants.*`), 8 (`observability.spec.ts` super_admin), 11 (`tenants-gating.spec.ts`, red), 12 (`rbac.ts`), 15 (`sidebar.tsx`), 16 (`role-guard.tsx`), 17 (`layout.tsx` sem WebSocket para `super_admin`), 18 (`channel-logs-viewer.tsx` sem `/channels` para `super_admin`), 19 (`nav-config.ts`), 20 (`tenants/page.tsx`) | Task 12: `npx tsc --noEmit` + probe Node do RBAC (`RBAC_PROBE_OK`); Task 20: `npx playwright test e2e/observability.spec.ts e2e/tenants.spec.ts e2e/tenants-owner.spec.ts e2e/tenants-gating.spec.ts` verde (testes de menu, redirect de `/conversations` para `/tenants` com espião de rotas zerado, login do `super_admin` caindo em `/tenants`, negação de `/tenants` e `/observability` para admin/owner/agent/supervisor com espião de `/api/v1/admin/tenants*` e `/api/v1/observability*` zerado, `/observability` do `super_admin` sem `/channels`); Gate: suíte completa `npx playwright test` verde |
+| **AC1 / R1 (header/avatar)** — nome/e-mail do `super_admin` logado exibidos (reaproveita `auth-store`/`header`/`sidebar`) | 1 (`helpers.ts` modela `super_admin` com `tenant_id: ''`), 15 (`sidebar.tsx` mantém o rodapé de usuário para plataforma), 11/20 (e2e usa `Super Admin`/`superadmin@platform.local`) | Gate: `helpers.ts` contém `super_admin` e `tenant_id: ''`; Task 11 (`tenants-gating.spec.ts`) assevera `Super Admin`/`superadmin@platform.local` no rodapé da sidebar; `npx playwright test` verde |
 | **AC2 / R2** — `/tenants` lista com colunas nome/slug/plano/status/criado em/ações, paginação via `meta`, filtro de status (todos/ativo/inativo→`suspended`/cancelado), busca por nome/slug preservando filtro e resetando página, botão "Novo tenant", ações Editar/Inativar (confirmação, `PUT {status:"suspended"}`)/Reativar (confirmação, `PUT {status:"active"}`), estados carregando/vazio/erro/403 | 2 (`types`: `TenantStatus`, inputs), 3 (`queryKeys.tenants`), 4–6 (i18n), 7 (`tenantsApi`), 9 (`tenants.spec.ts`, red), 13 (`owner-section`), 14 (`tenant-form-dialog`), 15/16/17/18/19 (gating), 20 (`tenants/page.tsx`) | Task 9: spec criado e roda vermelho contra a rota `/tenants` inexistente; Task 20: `npx playwright test e2e/tenants.spec.ts` verde (paginação/filtro/busca verificados por `URL.searchParams` capturados no mock; criar; 409 de slug; 400; editar só campos alterados sem `slug`; inativar/reativar com confirmação e corpo do `PUT`); Gate: `npx playwright test` completo verde |
 | **AC2 / R3** — Criar tenant: nome/slug (hint "minúsculas, números e hífen"), settings opcional em pares chave/valor, `POST {name, slug, settings?}`, 400 por mensagem, 409 de slug destacado no campo slug, sucesso toast/fecha/recarrega. Editar: nome, status (active/suspended/cancelled), settings (mapa completo só se alterado), slug somente leitura e não enviado, `PUT` só com campos alterados, 400/404 exibidos, sucesso recarrega | 2, 4–6, 7, 9 (`tenants.spec.ts`), 14 (`tenant-form-dialog.tsx`), 20 (`tenants/page.tsx`) | Task 20: `tenants.spec.ts` verde (`POST` body exato com `settings`, erro 409 "This slug is already in use" no dialog, erro 400 do backend exibido, `PUT` exato `{ name }` quando só o nome muda e `{ name, status, settings }` quando mudam, `#tenant-slug` desabilitado e ausente do body); Gate: suíte completa verde |
 | **AC3 / R4** — Gestão do owner na tela de editar tenant: `GET /admin/tenants/:id/owner` (404 = "Tenant sem owner" + formulário), criar owner (nome/e-mail/senha mín. 8, sem autofill, `POST`), 409/400/404 exibidos, sucesso atualiza; owner existente mostra nome/e-mail/status; "Redefinir senha" (diálogo, mín. 8, `PUT .../owner/password`) e "Desativar"/"Reativar" (confirmação, `PUT .../owner/status` com `active`/`inactive`); sem senha em texto plano após envio nem em log | 2 (`TenantOwner`, `CreateTenantOwnerInput`), 3 (`queryKeys.tenants.owner`), 4–6 (i18n `tenants.owner.*`), 7 (`tenantsApi.getOwner/createOwner/resetOwnerPassword/setOwnerStatus`), 10 (`tenants-owner.spec.ts`, red), 13 (`owner-section.tsx`), 14 (`tenant-form-dialog.tsx`), 20 (`tenants/page.tsx`) | Task 10: spec criado e roda vermelho (rota `/tenants` inexistente); Task 20: `npx playwright test e2e/tenants-owner.spec.ts` verde (404→formulário, validação de senha mín. 8 sem request, `POST` body exato, campo de senha some e texto não aparece, 409 e-mail em uso e 409 owner existente, `PUT` de senha com body exato, desativar/reativar com confirmação e `PUT {status}`); Gate: suíte completa verde |
 | **AC4 / R5** — `types/index.ts` com `UserRole`/`Role` contendo `super_admin`, `Tenant`, `TenantStatus`, `CreateTenantInput`, `UpdateTenantInput`, `TenantOwner`; `api.ts` com list/get/create/update/getOwner/createOwner/resetOwnerPassword/setOwnerStatus; i18n nos três locales sem string hardcoded | 2 (`types/index.ts`), 3 (`query.tsx`), 4 (`pt-BR.json`), 5 (`en.json`), 6 (`es.json`), 7 (`api.ts`), 12 (`rbac.ts` com `Role` incluindo `super_admin`) | Tasks 2, 3, 7, 12: `npx tsc --noEmit` exit 0 (e probe Node do RBAC na Task 12); Tasks 4, 5: probe Node com a lista completa de chaves em cada arquivo; Task 6: probe Node de paridade das chaves `tenants.*` + `nav.tenants` + `nav.groups.platform` entre os três locales; Gate: `npx tsc --noEmit`, `npm run build`, suíte Playwright e probe de i18n verdes |
 | **AC4 / R6** — `/observability` continua funcional para `super_admin` sem mudar o layout; gating passa a ser `super_admin` (e tenant não chama `/channels` na página de plataforma) | 8 (`observability.spec.ts` para `super_admin`), 12 (`rbac.ts` remove `/observability` de `ADMIN_ONLY_ROUTES` e o põe em `PLATFORM_ONLY_ROUTES`), 16 (`role-guard.tsx`), 18 (`channel-logs-viewer.tsx` desabilita `/channels` para `super_admin`), 19 (`nav-config.ts` move Observability para o grupo `platform`) | Task 8: baseline vermelho do spec atualizado; Task 20: `npx playwright test e2e/observability.spec.ts e2e/tenants-gating.spec.ts` verde, incluindo `/observability` do `super_admin` sem chamadas a `/api/v1/channels` e tenant negado sem chamar `/observability`; Gate: suíte completa verde |
-| **Spec 06 — Testes** (Playwright `super_admin`, `admin`/`owner` de tenant, `agent`/`supervisor`; `npx tsc --noEmit`; build; chaves i18n nos três locales) | 1, 8, 9, 10, 11, 20 e gate | Gate de saída (seção ao final): Node 24/npm 11, `npx tsc --noEmit`, `npm run build` com envs, `npx playwright test` (suíte completa), probe de paridade i18n, conferência de `helpers.ts`; lint dispensado conforme waiver acima |
+| **Spec 06 — Testes** (Playwright `super_admin`, `admin`/`owner` de tenant, `agent`/`supervisor`; `npx tsc --noEmit`; build; chaves i18n nos três locales) | 1 (`UserRole` inclui `owner`), 8, 9, 10, 11 (gating parametrizado para `admin`/`owner`, `agent` e `supervisor`), 20 e gate | Gate de saída (seção ao final): Node 24/npm 11, `npx tsc --noEmit`, `npm run build` com envs, `npx playwright test` (suíte completa), probe de paridade i18n, conferência de `helpers.ts`; lint dispensado conforme waiver acima |
 | **Spec 06 — Waiver de lint** | — | Seção "Dispensa explícita (waiver) — lint da spec 06" e Gate de saída; nenhum comando de lint é exigido |
 
 ---
@@ -62,7 +62,7 @@ O único item da spec 06 dispensado é o **lint** citado em "Verificações: `np
 
 **Interfaces:**
 - Consumes: nada.
-- Produces: `UserRole` (inclui `'super_admin'`), `setupAuth(page, role)` (para `super_admin` usa `tenant_id: ''`, e-mail `superadmin@platform.local`, nome `Super Admin`), `setupSuperAdminAuth(page)`, `mockTenantsBackend(page, initial?)` devolvendo `TenantsBackendState` mutável (`tenants`, `owners`, `requests`, `listError`), `makeTenant(overrides)`, `makeOwner(overrides)`, tipos `MockTenant`, `MockTenantOwner`, `TenantsBackendRequest`, `TenantsBackendState`.
+- Produces: `UserRole` (inclui `'owner'` e `'super_admin'`), `setupAuth(page, role)` (para `super_admin` usa `tenant_id: ''`, e-mail `superadmin@platform.local`, nome `Super Admin`; para `owner` mantém o usuário de tenant com `role: 'owner'`), `setupSuperAdminAuth(page)`, `mockTenantsBackend(page, initial?)` devolvendo `TenantsBackendState` mutável (`tenants`, `owners`, `requests`, `listError`), `makeTenant(overrides)`, `makeOwner(overrides)`, tipos `MockTenant`, `MockTenantOwner`, `TenantsBackendRequest`, `TenantsBackendState`.
 
 - [ ] **Step 1: Registrar baseline**
 
@@ -74,7 +74,7 @@ Expected: exit 0 (baseline verde antes da edição).
 Substitua a união `UserRole` e a assinatura/construção do usuário em `setupAuth`:
 
 ```ts
-export type UserRole = 'admin' | 'supervisor' | 'agent' | 'viewer' | 'super_admin'
+export type UserRole = 'admin' | 'owner' | 'supervisor' | 'agent' | 'viewer' | 'super_admin'
 ```
 
 ```ts
@@ -513,7 +513,7 @@ Expected: exit 0, sem saída.
 **Files:**
 - Modify: `web/admin/src/i18n/locales/pt-BR.json`
 
-**Verify:** em `web/admin`, `node -e "const j=require('./src/i18n/locales/pt-BR.json'); const need=[['nav','tenants','Tenants'],['nav','groups','platform','Plataforma'],['tenants','title','Tenants'],['tenants','newTenant','Novo tenant'],['tenants','filter','inactive','Inativo'],['tenants','status','suspended','Suspenso'],['tenants','actions','deactivate','Inativar'],['tenants','form','slugTaken'],['tenants','owner','createOwner','Criar owner'],['tenants','owner','deactivate','Desativar']]; for (const path of need) { let v=j; for (const k of path.slice(0,-1)) v=v && v[k]; const val=v && v[path[path.length-1]]; if (typeof val !== 'string' || (path.length===3 && val!==path[2])) { console.error('missing', path); process.exit(1) } } const req=['title','subtitle','newTenant','editTenant','searchPlaceholder','filterByStatus','deactivateTitle','deactivateConfirm','reactivateTitle','reactivateConfirm','empty','emptyHint','loadError','retry','accessDenied','accessDeniedDescription']; for (const k of req) if (typeof j.tenants?.[k] !== 'string') { console.error('missing tenants.'+k); process.exit(1) } console.log('PTBR_I18N_OK')"` — esperado `PTBR_I18N_OK`.
+**Verify:** em `web/admin`, `node -e "const j=require('./src/i18n/locales/pt-BR.json'); const need=[['nav','tenants','Tenants'],['nav','groups','platform','Plataforma'],['tenants','title','Tenants'],['tenants','newTenant','Novo tenant'],['tenants','filter','inactive','Inativo'],['tenants','status','suspended','Suspenso'],['tenants','actions','deactivate','Inativar'],['tenants','form','errors','slugTaken','Este slug já está em uso'],['tenants','owner','createOwner','Criar owner'],['tenants','owner','deactivate','Desativar']]; for (const path of need) { let v=j; for (const k of path.slice(0,-1)) v=v && v[k]; const val=v; if (typeof val !== 'string' || val!==path[path.length-1]) { console.error('missing', path); process.exit(1) } } const req=['title','subtitle','newTenant','editTenant','searchPlaceholder','filterByStatus','deactivateTitle','deactivateConfirm','reactivateTitle','reactivateConfirm','empty','emptyHint','loadError','retry','accessDenied','accessDeniedDescription']; for (const k of req) if (typeof j.tenants?.[k] !== 'string') { console.error('missing tenants.'+k); process.exit(1) } console.log('PTBR_I18N_OK')"` — esperado `PTBR_I18N_OK`.
 
 **Commit (controller only):** O implementador deixa as mudanças sem commit; o controlador commita somente `web/admin/src/i18n/locales/pt-BR.json`.
 
@@ -1491,7 +1491,7 @@ Expected: **FAIL** — rota `/tenants` inexistente (404). Registrar a saída com
 
 **Interfaces:**
 - Consumes: `setupAuth`, `setupAgentAuth`, `setupSuperAdminAuth`, `mockEmptyEndpoints`, `mockTenantsBackend` (Task 1); textos `en.json` (Tasks 5); rotas `/tenants`, `/observability`, `/contacts` e `/login` (Tasks 12, 15–20).
-- Produces: cobertura e2e dos dois lados do gating de menu e rota, incluindo "nenhuma chamada de API de plataforma quando negado" e "nenhuma chamada de API de tenant para o `super_admin`" via espião de requisições.
+- Produces: cobertura e2e dos dois lados do gating de menu e rota para `super_admin`, `admin`/`owner` de tenant, `agent` e `supervisor`, incluindo "nenhuma chamada de API de plataforma quando negado" e "nenhuma chamada de API de tenant para o `super_admin`" via espião de requisições.
 
 - [ ] **Step 1: Escrever o arquivo completo**
 
@@ -1535,6 +1535,8 @@ test.describe('Platform gating (super_admin vs tenant roles)', () => {
 
     await page.goto('/tenants')
     await expect(page.getByRole('heading', { name: 'Tenants' })).toBeVisible({ timeout: 15000 })
+    await expect(page.getByText('Super Admin', { exact: true })).toBeVisible()
+    await expect(page.getByText('superadmin@platform.local', { exact: true })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Tenants' })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Observability' })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Conversations' })).toHaveCount(0)
@@ -1595,24 +1597,26 @@ test.describe('Platform gating (super_admin vs tenant roles)', () => {
     await expect(page.getByRole('heading', { name: 'Tenants' })).toBeVisible({ timeout: 15000 })
   })
 
-  test('tenant admin has no platform navigation and is denied platform routes without API calls', async ({ page }) => {
-    await setupAuth(page, 'admin')
-    await mockEmptyEndpoints(page)
-    const platformCalls = spyRequests(page, PLATFORM_API_RE)
+  for (const role of ['admin', 'owner'] as const) {
+    test(`tenant ${role} has no platform navigation and is denied platform routes without API calls`, async ({ page }) => {
+      await setupAuth(page, role)
+      await mockEmptyEndpoints(page)
+      const platformCalls = spyRequests(page, PLATFORM_API_RE)
 
-    await page.goto('/contacts')
-    await expect(page.getByRole('link', { name: 'Conversations' })).toBeVisible({ timeout: 15000 })
-    await expect(page.getByRole('link', { name: 'Channels' })).toBeVisible()
-    await expect(page.getByRole('link', { name: 'Team' })).toBeVisible()
-    await expect(page.getByRole('link', { name: 'Tenants' })).toHaveCount(0)
-    await expect(page.getByRole('link', { name: 'Observability' })).toHaveCount(0)
+      await page.goto('/contacts')
+      await expect(page.getByRole('link', { name: 'Conversations' })).toBeVisible({ timeout: 15000 })
+      await expect(page.getByRole('link', { name: 'Channels' })).toBeVisible()
+      await expect(page.getByRole('link', { name: 'Team' })).toBeVisible()
+      await expect(page.getByRole('link', { name: 'Tenants' })).toHaveCount(0)
+      await expect(page.getByRole('link', { name: 'Observability' })).toHaveCount(0)
 
-    await page.goto('/tenants')
-    await expect(page.getByText('Access denied', { exact: true })).toBeVisible({ timeout: 15000 })
-    await page.goto('/observability')
-    await expect(page.getByText('Access denied', { exact: true })).toBeVisible({ timeout: 15000 })
-    expect(platformCalls).toEqual([])
-  })
+      await page.goto('/tenants')
+      await expect(page.getByText('Access denied', { exact: true })).toBeVisible({ timeout: 15000 })
+      await page.goto('/observability')
+      await expect(page.getByText('Access denied', { exact: true })).toBeVisible({ timeout: 15000 })
+      expect(platformCalls).toEqual([])
+    })
+  }
 
   test('agent remains denied platform routes without platform API calls', async ({ page }) => {
     await setupAgentAuth(page)
@@ -3226,7 +3230,7 @@ Run: `cd web/admin; npx tsc --noEmit`
 Expected: exit 0, sem saída.
 
 Run: `cd web/admin; npx playwright test e2e/observability.spec.ts e2e/tenants.spec.ts e2e/tenants-owner.spec.ts e2e/tenants-gating.spec.ts`
-Expected: todos os testes PASSAM (verde): `observability.spec.ts` (3 testes), `tenants.spec.ts` (6 testes), `tenants-owner.spec.ts` (5 testes), `tenants-gating.spec.ts` (7 testes).
+Expected: todos os testes PASSAM (verde): `observability.spec.ts` (3 testes), `tenants.spec.ts` (6 testes), `tenants-owner.spec.ts` (5 testes), `tenants-gating.spec.ts` (8 testes).
 
 ---
 
@@ -3245,9 +3249,9 @@ Executar após todas as tarefas aprovadas e commitadas, em `web/admin` (com `npm
   → exit 0 (build de produção do Next sem lint; ver waiver acima).
 - [ ] **Lint:** dispensado conforme a seção "Dispensa explícita (waiver) — lint da spec 06"; nenhum comando de lint deve ser procurado/exigido, e nem `tsc` nem `npm run build` executam lint.
 - [ ] **Suíte Playwright completa:** `npx playwright test` → toda a suíte verde no `web/admin` (todos os specs existentes + `e2e/observability.spec.ts` atualizado para `super_admin` + `e2e/tenants.spec.ts`, `e2e/tenants-owner.spec.ts` e `e2e/tenants-gating.spec.ts`). Se houver um dev server antigo na porta 3000, encerrá-lo antes (o `playwright.config.ts` usa `reuseExistingServer: !CI`).
-- [ ] **`helpers.ts` atualizado:** conferir em `web/admin/e2e/helpers.ts` que `UserRole` inclui `super_admin`, `setupSuperAdminAuth` existe e o usuário mockado de `super_admin` tem `tenant_id: ''`; e que `setupAuth` continua default `admin` para os specs existentes.
+- [ ] **`helpers.ts` atualizado:** conferir em `web/admin/e2e/helpers.ts` que `UserRole` inclui `owner` e `super_admin`, `setupSuperAdminAuth` existe e o usuário mockado de `super_admin` tem `tenant_id: ''`; e que `setupAuth` continua default `admin` para os specs existentes.
 - [ ] **i18n nos três locales:** rodar o probe de paridade da Task 6 (chaves `tenants.*`, `nav.tenants`, `nav.groups.platform` idênticas em `pt-BR`, `en`, `es`) e o de chaves obrigatórias da Task 4/5; todos devem imprimir `*_I18N_OK`.
-- [ ] **Evidência (a) — gating dos dois lados:** `npx playwright test e2e/tenants-gating.spec.ts e2e/observability.spec.ts` verde, comprovando: `super_admin` vê menu e acessa `/tenants` e `/observability`; não vê navegação de tenant (conversas, canais, bots, contatos, settings, equipe); ao abrir `/conversations` diretamente é redirecionado para `/tenants` com espião de API de tenant vazio; login do `super_admin` cai em `/tenants`; usuários de tenant (admin/agent/supervisor) não veem o menu de plataforma e recebem acesso negado em `/tenants` e `/observability` com espião de `/api/v1/admin/tenants*` e `/api/v1/observability*` vazio (nenhuma chamada de API de plataforma); `/observability` do `super_admin` não chama `/api/v1/channels`.
+- [ ] **Evidência (a) — gating dos dois lados:** `npx playwright test e2e/tenants-gating.spec.ts e2e/observability.spec.ts` verde, comprovando: `super_admin` vê menu e acessa `/tenants` e `/observability`; não vê navegação de tenant (conversas, canais, bots, contatos, settings, equipe); ao abrir `/conversations` diretamente é redirecionado para `/tenants` com espião de API de tenant vazio; login do `super_admin` cai em `/tenants`; usuários de tenant (admin/owner/agent/supervisor) não veem o menu de plataforma e recebem acesso negado em `/tenants` e `/observability` com espião de `/api/v1/admin/tenants*` e `/api/v1/observability*` vazio (nenhuma chamada de API de plataforma); `/observability` do `super_admin` não chama `/api/v1/channels`.
 - [ ] **Evidência (b) — tenants:** `npx playwright test e2e/tenants.spec.ts` verde: listar com paginação (`page=2`), filtro de status (`Inactive`→`status=suspended`, página 1), busca nome/slug (`q` preservando status e página 1), criar (POST com settings), 409 de slug no campo, 400 exibido, editar só campos alterados sem `slug` (`PUT` exato), inativar (`{status:"suspended"}`) e reativar (`{status:"active"}`) com confirmação.
 - [ ] **Evidência (c) — owner:** `npx playwright test e2e/tenants-owner.spec.ts` verde: criar owner (validação mín. 8, POST exato, senha some da tela), 409 de e-mail em uso e de owner existente, redefinir senha (validação mín. 8, PUT exato, sem texto plano), desativar/reativar owner com confirmação (PUT `{status:"inactive"}`/`{status:"active"}`).
 - [ ] **Evidência (d) — i18n:** textos presentes nos três locales (`pt-BR`, `en`, `es`) via probes Node das Tasks 4, 5 e 6 (`PTBR_I18N_OK`, `EN_I18N_OK`, `ES_I18N_OK`).
