@@ -59,6 +59,7 @@ type MessageService struct {
 	// idempotency backs metadata.idempotency_key on the direct-send route.
 	// Optional (nil persists the key without collapsing repeats).
 	idempotency repository.MessageIdempotencyRepository
+	access      TenantAccess
 }
 
 // SetSandboxAllowlist wires the allowlist used for the synchronous sandbox
@@ -98,6 +99,7 @@ func NewMessageService(
 	channelRepo repository.ChannelRepository,
 	contactRepo repository.ContactRepository,
 	producer nats.Publisher,
+	tenants repository.TenantRepository,
 ) *MessageService {
 	return &MessageService{
 		messageRepo:      messageRepo,
@@ -105,6 +107,7 @@ func NewMessageService(
 		channelRepo:      channelRepo,
 		contactRepo:      contactRepo,
 		producer:         producer,
+		access:           TenantAccess{Repo: tenants},
 	}
 }
 
@@ -230,6 +233,12 @@ func (s *MessageService) Send(ctx context.Context, input *SendMessageInput) (*en
 	}
 	if channel.TenantID != conversation.TenantID {
 		return nil, errors.New(errors.ErrCodeChannelNotFound, "channel not found")
+	}
+
+	// Block inactive tenants before any side effect: attachment validation,
+	// contact load, persistence, publish and first-reply tracking.
+	if err := s.access.Require(ctx, conversation.TenantID); err != nil {
+		return nil, err
 	}
 
 	if err := validateOutboundAttachments(string(channel.Type), input.Attachments, input.Content, input.Metadata["html_body"]); err != nil {
