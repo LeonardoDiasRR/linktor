@@ -252,8 +252,8 @@ export default function BotDetailPage() {
   const [token, setToken] = useState('')
   // Pending "remove bot token": non-custom sends clear_provider_api_key;
   // custom switches the endpoint to tokenless on validation and save.
-  const [clearProviderToken, setClearProviderToken] = useState(false)
-  const [clearCustomToken, setClearCustomToken] = useState(false)
+  const [pendingProviderClear, setClearProviderToken] = useState(false)
+  const [pendingCustomClear, setClearCustomToken] = useState(false)
   // null = untouched (the bot's saved model is selected); '' = user cleared
   // it; anything else = a model picked from the list.
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
@@ -339,6 +339,8 @@ export default function BotDetailPage() {
       lastDestination.baseUrlKey !== savedCustomBaseUrlKey)
   )
   const typedToken = destinationRefetched ? '' : effectiveToken(token)
+  const clearProviderToken = !destinationRefetched && pendingProviderClear
+  const clearCustomToken = !destinationRefetched && pendingCustomClear
   // Custom empty token: the stored token is preserved only for the same
   // destination. A new destination or "Remove bot token" runs tokenless; a
   // typed token always wins and cancels the tokenless mode.
@@ -401,6 +403,8 @@ export default function BotDetailPage() {
     setLastDestination({ provider: activeProvider, baseUrlKey: savedCustomBaseUrlKey })
     if (!destinationRefetched) return
     setToken('')
+    setClearProviderToken(false)
+    setClearCustomToken(false)
     discovery.clearDiscovery()
   }, [bot, lastDestination, activeProvider, savedCustomBaseUrlKey, destinationRefetched])
 

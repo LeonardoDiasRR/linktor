@@ -1314,6 +1314,26 @@ test.describe('Bots — custom provider', () => {
       await expect(page.getByRole('button', { name: 'modelo-1' })).toBeVisible()
     })
 
+    test('a provider refetch cancels the pending removal of the previous bot token', async ({ page }) => {
+      const caps: DetailCaptures = { botPuts: [], configPuts: [] }
+      const bot = { ...openaiBotWithToken }
+      await mockBotDetail(page, bot, caps)
+      await mockValidate(page, [])
+      await page.clock.install()
+      await openBotDetail(page)
+      await page.getByRole('button', { name: 'Remove bot token' }).click()
+
+      bot.provider = 'anthropic'
+      bot.model = 'claude-3'
+      await page.clock.fastForward('01:30')
+      await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+      await expect(page.getByRole('combobox').filter({ hasText: 'Anthropic' })).toBeVisible()
+      await viewModelsButton(page).click()
+      await selectModel(page, page.getByRole('button', { name: 'claude-3' }))
+      await saveChangesButton(page).click()
+      await expect.poll(() => caps.botPuts).toEqual([{ model: 'modelo-1' }])
+    })
+
     test('a custom to openai refetch never sends or saves the previous token', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
