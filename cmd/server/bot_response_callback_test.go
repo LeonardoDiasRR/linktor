@@ -283,3 +283,67 @@ func TestBotResponseCallback_DoesNotSendEscalatedOrEmpty(t *testing.T) {
 		})
 	}
 }
+
+type v7cbBlockingCredentialStore struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (s *v7cbBlockingCredentialStore) GetGlobalCredential(ctx context.Context, _ entity.AIProviderType) (service.GlobalCredential, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		close(s.canceled)
+		return service.GlobalCredential{}, ctx.Err()
+	case <-time.After(2 * time.Second):
+		return service.GlobalCredential{}, context.DeadlineExceeded
+	}
+}
+
+func (s *v7cbBlockingCredentialStore) SetGlobalCredential(context.Context, entity.AIProviderType, string, string) error {
+	return nil
+}
+
+func (s *v7cbBlockingCredentialStore) DeleteGlobalCredential(context.Context, entity.AIProviderType) error {
+	return nil
+}
+
+func TestBotResponseCallback_CancelsCredentialResolution(t *testing.T) {
+	store := &v7cbBlockingCredentialStore{started: make(chan struct{}, 1), canceled: make(chan struct{})}
+	factory := service.NewAIProviderFactory()
+	factory.SetCredentialStore(store)
+	factory.RegisterBuilder(entity.AIProviderOpenAI, func(service.ProviderBuildInput) service.AIProvider {
+		return &v7cbFixedProvider{resp: &service.CompletionResponse{Content: "não deve gerar", Model: "m"}}
+	})
+
+	ch, conv, _, bot := v7cbFixture()
+	bot.Provider = entity.AIProviderOpenAI
+	bot.Config.ProviderAPIKey = "sk-bot"
+	uc := usecase.NewGenerateAIResponseUseCase(
+		factory, v7cbBotRepo{bot: bot}, &v7cbResponseRepo{},
+		service.NewConversationContextService(v7cbContextRepo{}, nil), nil, testutil.NewMockProducer(),
+		v7cbChannelRepo{ch: ch}, v7cbConversationRepo{conv: conv},
+	)
+	require.NoError(t, uc.SetMultimodalDeps(&v7cbMessageRepo{}, nil, nil, egress.Policy{AllowLocal: true}, "https://api.test"))
+
+	callback := botResponseCallbackWithTimeout(uc, nil, 80*time.Millisecond)
+	start := time.Now()
+	err := callback(context.Background(), &nats.BotResponseRequest{
+		MessageID: "msg-1", ConversationID: "conv-1", TenantID: "tenant-1", ChannelID: "ch-1", BotID: "bot-1", Content: "x",
+	})
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), time.Second)
+	select {
+	case <-store.started:
+	default:
+		t.Fatal("credential query was not reached")
+	}
+	select {
+	case <-store.canceled:
+	default:
+		t.Fatal("credential query did not observe the callback timeout")
+	}
+}

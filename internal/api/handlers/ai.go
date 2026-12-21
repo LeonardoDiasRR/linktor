@@ -361,6 +361,10 @@ func (h *AIHandler) GenerateResponse(c *gin.Context) {
 	}()
 	respond := func(res generated) {
 		if res.err != nil {
+			if stderrors.Is(res.err, context.DeadlineExceeded) || stderrors.Is(res.err, context.Canceled) {
+				respondTimeout()
+				return
+			}
 			RespondError(c, res.err)
 			return
 		}
@@ -370,10 +374,7 @@ func (h *AIHandler) GenerateResponse(c *gin.Context) {
 	case res := <-done:
 		respond(res)
 	case <-ctx.Done():
-		// Native provider credential resolution uses context.Background()
-		// (ai_provider.go), so an in-flight Execute may outlive the HTTP cap:
-		// answer within the WriteTimeout margin and let the canceled call
-		// finish in the background (buffered channel, result discarded).
+		// Prefer a completed result; never wait for a dependency that ignores cancellation.
 		select {
 		case res := <-done:
 			respond(res)

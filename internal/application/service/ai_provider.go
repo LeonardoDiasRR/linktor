@@ -238,14 +238,14 @@ func (f *AIProviderFactory) InvalidateProvider(provider entity.AIProviderType) {
 // RegisterBuilder resolved with the deployment credential (global store, then
 // env), with built instances cached per credential fingerprint.
 func (f *AIProviderFactory) Get(providerType entity.AIProviderType) (AIProvider, error) {
-	return f.get(providerType, "")
+	return f.get(context.Background(), providerType, "")
 }
 
 // get resolves a provider in the order legacy registration → builder →
 // credential, caching built instances by (provider, credential fingerprint).
 // The maps are snapshotted under RLock and released before the store query,
 // the builder call and the cache write: RWMutex is not reentrant.
-func (f *AIProviderFactory) get(providerType entity.AIProviderType, botToken string) (AIProvider, error) {
+func (f *AIProviderFactory) get(ctx context.Context, providerType entity.AIProviderType, botToken string) (AIProvider, error) {
 	f.mu.RLock()
 	legacy, hasLegacy := f.providers[providerType]
 	builder, hasBuilder := f.builders[providerType]
@@ -262,7 +262,7 @@ func (f *AIProviderFactory) get(providerType entity.AIProviderType, botToken str
 		return nil, fmt.Errorf("AI provider not found: %s", providerType)
 	}
 
-	token, _, err := f.ResolveCredential(context.Background(), providerType, botToken)
+	token, _, err := f.ResolveCredential(ctx, providerType, botToken)
 	if err != nil {
 		return nil, err
 	}
@@ -304,8 +304,9 @@ func SetCustomProviderBuilder(builder func(bot *entity.Bot) AIProvider) {
 // their own OpenAI-compatible endpoint (base URL + optional token from the bot
 // config); every other provider keeps the type lookup, with an optional
 // per-bot credential override (BotConfig.ProviderAPIKey) taking precedence
-// over the deployment credential.
-func (f *AIProviderFactory) GetForBot(bot *entity.Bot) (AIProvider, error) {
+// over the deployment credential. ctx bounds the credential lookup of native
+// providers, so a canceled callback cannot block on the credential store.
+func (f *AIProviderFactory) GetForBot(ctx context.Context, bot *entity.Bot) (AIProvider, error) {
 	if bot.Provider == entity.AIProviderCustom {
 		if bot.Config.CustomAPIKeyUnavailable {
 			return nil, fmt.Errorf("custom AI provider credential is unavailable; re-enter the API key")
@@ -321,7 +322,7 @@ func (f *AIProviderFactory) GetForBot(bot *entity.Bot) (AIProvider, error) {
 	if bot.Config.ProviderAPIKeyUnavailable {
 		return nil, fmt.Errorf("AI provider %s credential is unavailable; re-enter the API key", bot.Provider)
 	}
-	return f.get(bot.Provider, bot.Config.ProviderAPIKey)
+	return f.get(ctx, bot.Provider, bot.Config.ProviderAPIKey)
 }
 
 // credentialState is the raw outcome of loading the stored credential and the
@@ -513,7 +514,7 @@ func (f *AIProviderFactory) ListProviders() []ProviderInfo {
 
 		instance, ok := legacy[meta.Name]
 		if !ok {
-			instance, _ = f.get(meta.Name, "")
+			instance, _ = f.get(context.Background(), meta.Name, "")
 		}
 		if instance != nil {
 			info.Available = instance.IsAvailable()
