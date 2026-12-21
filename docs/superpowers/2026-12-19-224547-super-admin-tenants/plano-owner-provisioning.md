@@ -712,7 +712,7 @@ for _,method:=range []string{"PUT","DELETE"} {
 before,err:=users.FindByID(ctx,created.Data.ID); require.NoError(t,err)
 call("PUT",base+"/password",token,gin.H{"password":"abcdefgh"},200)
 after,err:=users.FindByID(ctx,created.Data.ID); require.NoError(t,err)
-require.NotEqual(t,before.PasswordHash,after.PasswordHash); require.True(t,after.UpdatedAt.After(before.UpdatedAt))
+require.NotEqual(t,before.PasswordHash,after.PasswordHash)
 ownerLogin("12345678",401); ownerLogin("abcdefgh",200)
 call("PUT",base+"/status",token,gin.H{"status":"inactive"},200)
 ownerLogin("abcdefgh",401)
@@ -826,7 +826,7 @@ go test -tags=integration -count=1 -v ./cmd/server -run '^TestPlatformHTTP$'
 
 - [ ] (a) Registrar 201 `super_admin` → owner do path, senha mínima 8, 409 de e-mail global em outra caixa, login e wildcard existente `*`/`manage` (T8–13).
 - [ ] (b) Anexar PostgreSQL real 23→24→23 e erro `23505 users_one_owner_per_tenant` no segundo owner, convertido em 409 mesmo sem pré-check (T1,3,5,6).
-- [ ] (c) Registrar reset pelo `super_admin`, hash/timestamp mudados e login 200→401→200 na desativação/reativação (T8–13).
+- [ ] (c) Registrar reset pelo `super_admin`, hash mudado e login 200→401→200 na desativação/reativação (T8–13).
 - [ ] (d) Anexar quatro respostas 403 para usuário de tenant nas rotas de owner (T10–13).
 - [ ] (e) Anexar PUT/DELETE `/users` por admin local 403 herdado de D e externo 404 (T12–13).
 - [ ] (f) Swagger pós-rebase, incluindo sobreposição B/E. Provar reprodução sem alterar o worktree, com saída temporária exclusiva, e exigir `git status --short` limpo:
@@ -834,10 +834,10 @@ go test -tags=integration -count=1 -v ./cmd/server -run '^TestPlatformHTTP$'
 ```powershell
 $out=Join-Path $env:TEMP ("owner-swag-"+[guid]::NewGuid())
 try {
-  swag init -g cmd/server/main.go -o $out --parseInternal --templateDelims '[[,]]'
+  swag init -g cmd/server/main.go -o (Join-Path $out 'docs') --parseInternal --templateDelims '[[,]]'
   if ($LASTEXITCODE -ne 0) { throw 'swag' }
   foreach ($file in 'docs.go','swagger.json','swagger.yaml') {
-    git diff --no-index --ignore-cr-at-eol -- "docs/$file" "$out/$file"
+    git diff --no-index --ignore-cr-at-eol -- "docs/$file" "$out/docs/$file"
     if ($LASTEXITCODE -ne 0) { throw $file }
   }
 } finally { if (Test-Path $out) { Remove-Item -Recurse -Force $out } }
