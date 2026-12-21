@@ -102,7 +102,7 @@ func TestPlatformHTTP(t *testing.T) {
 	api.POST("/auth/login", profile.Login)
 	api.POST("/auth/refresh", profile.RefreshToken)
 	authMw := middleware.NewAuthMiddleware(auth, keys)
-	groups := registerAccessGroups(api, authMw, nil, profile, obs)
+	groups := registerAccessGroups(api, authMw, nil, profile, obs, handlers.NewAdminTenantHandler(tenantService))
 	require.NotNil(t, groups.platform)
 	require.NotNil(t, groups.protected)
 	mountCalled := false
@@ -232,6 +232,9 @@ func TestPlatformHTTP(t *testing.T) {
 			call("POST", "/observability"+path, credential, nil, 403)
 		}
 		call("GET", "/admin/platform-probe", credential, nil, 403)
+		for _, op := range [][2]string{{"POST", ""}, {"GET", ""}, {"GET", "/" + ids[0]}, {"PUT", "/" + ids[0]}} {
+			call(op[0], "/admin/tenants"+op[1], credential, gin.H{}, 403)
+		}
 		wantTenant := 200
 		if role == "super_admin" {
 			wantTenant = 403
@@ -290,4 +293,60 @@ func TestPlatformHTTP(t *testing.T) {
 	call("PUT", "/me/password", token, gin.H{"current_password": pass, "new_password": next}, 200)
 	pass = next
 	require.Equal(t, root.User.ID, login("root@test.org").User.ID)
+	rootToken := login("root@test.org").AccessToken
+	const base = "/admin/tenants"
+	for _, op := range [][2]string{{"POST", ""}, {"GET", ""}, {"GET", "/" + ids[0]}, {"PUT", "/" + ids[0]}} {
+		call(op[0], base+op[1], "", gin.H{}, 401)
+	}
+	for _, route := range r.Routes() {
+		if strings.HasPrefix(route.Path, "/api/v1"+base) {
+			require.NotEqual(t, "DELETE", route.Method)
+		}
+	}
+	foreign := entity.NewUser(ids[1], "foreign@test.org", string(hash), "Foreign", entity.UserRoleAgent)
+	foreign.ID = uuid.NewString()
+	require.NoError(t, users.Create(ctx, foreign))
+	call("GET", "/users/"+foreign.ID, adminLogin.AccessToken, nil, 404)
+	call("PUT", "/tenant", adminLogin.AccessToken, gin.H{"status": "suspended", "plan": "enterprise", "tenant_id": ids[1]}, 200)
+	own, err := tenantRepo.FindByID(ctx, ids[0])
+	require.NoError(t, err)
+	require.Equal(t, entity.TenantStatusActive, own.Status)
+	require.Equal(t, entity.PlanFree, own.Plan)
+	other, err := tenantRepo.FindByID(ctx, ids[1])
+	require.NoError(t, err)
+	one := func(method, path string, body any, want int) entity.Tenant {
+		var out struct{ Data entity.Tenant }
+		require.NoError(t, json.Unmarshal(call(method, path, rootToken, body, want), &out))
+		return out.Data
+	}
+	deltaPayload := gin.H{"name": "Delta", "slug": "track-b", "settings": gin.H{"key": "value"}}
+	created := one("POST", base, deltaPayload, 201)
+	require.Equal(t, entity.PlanFree, created.Plan)
+	require.Equal(t, entity.GetPlanLimits(entity.PlanFree), created.Limits)
+	require.Equal(t, entity.TenantStatusActive, created.Status)
+	call("POST", base, rootToken, deltaPayload, 409)
+	path := base + "/" + created.ID
+	edited := one("PUT", path, gin.H{"name": "Edited Delta"}, 200)
+	require.Equal(t, "Edited Delta", edited.Name)
+	before := one("GET", path, nil, 200)
+	for _, st := range []entity.TenantStatus{"suspended", "active"} {
+		got := one("PUT", path+"?tenant_id="+ids[1], gin.H{"status": st, "tenant_id": ids[1]}, 200)
+		require.Equal(t, st, got.Status)
+		saved := one("GET", path, nil, 200)
+		before.Status, before.UpdatedAt = st, saved.UpdatedAt
+		require.Equal(t, before, saved)
+		for _, q := range []string{"DELTA", "TRACK-B"} {
+			var out struct {
+				Data []entity.Tenant
+				Meta handlers.MetaResponse
+			}
+			require.NoError(t, json.Unmarshal(call("GET", base+"?page=1&page_size=1&status="+string(st)+"&q="+q, rootToken, nil, 200), &out))
+			require.Equal(t, []entity.Tenant{saved}, out.Data)
+			require.EqualValues(t, 1, out.Meta.TotalItems)
+			require.Equal(t, 1, out.Meta.PageSize)
+		}
+	}
+	again, err := tenantRepo.FindByID(ctx, ids[1])
+	require.NoError(t, err)
+	require.Equal(t, other, again)
 }

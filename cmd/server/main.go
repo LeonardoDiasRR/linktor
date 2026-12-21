@@ -1315,7 +1315,7 @@ func main() {
 		// Protected routes: shared authentication, rate limit and tenant guard.
 		// Platform routes (specs 02/05, e.g. /admin/tenants) mount on
 		// groups.platform, which inherits auth + role + platform-scope guards.
-		groups := registerAccessGroups(api, authMiddleware, rateLimiter, authHandler, observabilityHandler)
+		groups := registerAccessGroups(api, authMiddleware, rateLimiter, authHandler, observabilityHandler, handlers.NewAdminTenantHandler(tenantService))
 		registerTenantRoutes(groups.protected, tenantRouteDeps{
 			aiHandler:                   aiHandler,
 			aiProviderCredentialHandler: aiProviderCredentialHandler,
@@ -1452,7 +1452,7 @@ type accessGroups struct {
 // profile routes plus the platform group (super_admin + platform scope, the
 // single mount point for tracks B/E) and the tenant group (RequireTenantUser).
 func registerAccessGroups(api *gin.RouterGroup, auth *middleware.AuthMiddleware, limiter *middleware.RateLimiter,
-	profile *handlers.AuthHandler, obs *handlers.ObservabilityHandler) accessGroups {
+	profile *handlers.AuthHandler, obs *handlers.ObservabilityHandler, admin *handlers.AdminTenantHandler) accessGroups {
 	authenticated := api.Group("", auth.Authenticate())
 	if limiter != nil {
 		authenticated.Use(limiter.Limit())
@@ -1465,6 +1465,13 @@ func registerAccessGroups(api *gin.RouterGroup, auth *middleware.AuthMiddleware,
 	// for platform routes (specs 02/05), including /admin/tenants and
 	// /admin/tenants/:id/owner; it inherits these guards.
 	platform := authenticated.Group("", auth.RequireRole(string(entity.UserRoleSuperAdmin)), middleware.RequirePlatformScope())
+
+	tenants := platform.Group("/admin/tenants")
+	tenants.POST("", admin.Create)
+	tenants.GET("", admin.List)
+	tenants.GET("/:id", admin.Get)
+	tenants.PUT("/:id", admin.Update)
+
 	observability := platform.Group("/observability")
 	observability.GET("/logs", obs.GetLogs)
 	observability.POST("/logs/cleanup", obs.CleanupLogs)
