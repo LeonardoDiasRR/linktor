@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
@@ -137,6 +138,12 @@ func TestBotHandler_CustomModels_ErrorDetail(t *testing.T) {
 			status:      http.StatusUnauthorized,
 			body:        `{"error":{"message":"Invalid API key provided.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}`,
 			wantMessage: "custom endpoint returned HTTP 401: Invalid API key provided.",
+		},
+		{
+			name:        "trims trailing token prefix only once",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"message":"Access"}}`,
+			wantMessage: "custom endpoint returned HTTP 401: Acces",
 		},
 		{
 			name:        "error string",
@@ -308,6 +315,36 @@ func TestBotHandler_CustomModels_ErrorDetail(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBotHandler_CustomModels_ErrorDetailTokenAfterTruncation(t *testing.T) {
+	const apiKey = "sk-\uFFFD-token"
+	body := strings.Repeat("x", 12) + " sk-\x80-token " + strings.Repeat("y", 500)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	handler, _ := setupCustomModelsTest(t)
+	w, c := newTestContext(http.MethodPost, "/ai/custom-models", CustomModelsRequest{
+		BaseURL: srv.URL,
+		APIKey:  apiKey,
+	})
+	c.Set("tenant_id", "tenant-1")
+
+	handler.CustomModels(c)
+
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.True(t, utf8.Valid(w.Body.Bytes()))
+	assert.NotContains(t, w.Body.String(), apiKey)
+	var resp struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "custom endpoint returned HTTP 401", resp.Error.Message)
 }
 
 func TestLenientPercentDecode_UnicodeEscapes(t *testing.T) {

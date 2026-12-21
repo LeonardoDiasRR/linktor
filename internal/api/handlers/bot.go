@@ -1044,8 +1044,8 @@ func customEndpointErrorDetail(resp *http.Response, apiKey string) string {
 	if redacted == "" || containsTokenVariant(redacted, apiKey) {
 		return ""
 	}
-	sanitized := upstreamerr.New(resp.StatusCode, redacted, apiKey).Body
-	if sanitized == "" {
+	sanitized := upstreamerr.New(resp.StatusCode, detail, apiKey).Body
+	if sanitized == "" || containsTokenVariant(sanitized, apiKey) {
 		return ""
 	}
 	return sanitized
