@@ -37,6 +37,13 @@ type ChannelLogger interface {
 	Error(ctx context.Context, tenantID, channelID, message string, metadata map[string]string)
 }
 
+// TenantActiveChecker reports whether a tenant may still send outbound
+// messages. Optional dependency of Worker: a nil checker keeps legacy behavior
+// (every tenant may send).
+type TenantActiveChecker interface {
+	IsTenantActive(ctx context.Context, tenantID string) (bool, error)
+}
+
 // DeliveryTracker persists per-attachment delivery progress and returns the
 // full ordered progress so a redelivery can skip resolved items while keeping
 // the original caption owner and accumulated message outcome.
@@ -54,19 +61,24 @@ type DeliveryTracker interface {
 // redelivery; returning nil acks it. PermanentError results are recorded and
 // acked so they are not retried.
 type Worker struct {
-	subscriber   Subscriber
-	publisher    StatusPublisher
-	resolver     *Resolver
-	campaignRepo repository.CampaignRepository // optional; nil disables campaign tracking
-	limiter      *channelLimiter
-	logs         ChannelLogger       // optional; nil disables channel activity logging
-	signMediaURL func(string) string // optional; nil sends media URLs as stored
-	tracker      DeliveryTracker     // optional; nil disables durable per-unit progress
+	subscriber    Subscriber
+	publisher     StatusPublisher
+	resolver      *Resolver
+	campaignRepo  repository.CampaignRepository // optional; nil disables campaign tracking
+	limiter       *channelLimiter
+	logs          ChannelLogger       // optional; nil disables channel activity logging
+	signMediaURL  func(string) string // optional; nil sends media URLs as stored
+	tracker       DeliveryTracker     // optional; nil disables durable per-unit progress
+	tenantChecker TenantActiveChecker // optional; nil allows every tenant (legacy)
 }
 
 // SetChannelLogger attaches a ChannelLogger that records delivery activity to
 // the observability log store. Optional; if never set, channel logging is off.
 func (w *Worker) SetChannelLogger(l ChannelLogger) { w.logs = l }
+
+// SetTenantChecker attaches the tenant activity checker consulted before each
+// delivery. Optional; nil keeps legacy behavior (no tenant check).
+func (w *Worker) SetTenantChecker(c TenantActiveChecker) { w.tenantChecker = c }
 
 // SetMediaURLSigner signs our own media-proxy URLs before they are handed to a
 // provider, which fetches them without any session. Optional; the stored
@@ -166,6 +178,29 @@ func (w *Worker) handle(ctx context.Context, raw *nats.OutboundMessage) error {
 	}
 
 	msg := translate(raw)
+
+	// R3: a message queued while the tenant was active must not be delivered
+	// after suspension. Block before capabilities/progress/resolver/sender: a
+	// checker error NAKs for retry; an inactive tenant is a permanent block
+	// (ack) — campaigns update the recipient and still publish the failure.
+	if w.tenantChecker != nil {
+		ok, err := w.tenantChecker.IsTenantActive(ctx, raw.TenantID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			const reason = "tenant_inactive"
+			const detail = "Tenant is inactive"
+			w.logBlocked(ctx, raw, msg, reason, detail)
+			if msg.CampaignRecipientID != "" && w.campaignRepo != nil {
+				if err := w.campaignRepo.UpdateRecipientStatus(ctx, msg.CampaignRecipientID, entity.RecipientFailed, "", reason); err != nil {
+					return err
+				}
+			}
+			return w.publishStatus(ctx, raw, "failed", detail, "", reason)
+		}
+	}
+
 	caps := plugin.DeliveryCapabilitiesFor(raw.ChannelType)
 	if len(raw.Attachments) > 0 && caps == nil {
 		omitted := len(raw.Attachments) - 1
