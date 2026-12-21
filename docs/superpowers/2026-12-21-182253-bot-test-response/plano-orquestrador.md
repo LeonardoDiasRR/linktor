@@ -62,14 +62,21 @@ orquestrar. O plano de implementação (`plano-bot-test-response.md`) nasce na m
    aplicar o ciclo `dev-pleno` → `dev-senior` → reescrita de subtasks, como em `AGENTS.md`.
 3. Verificação (gates da spec):
    - `cd web/admin && npx playwright test e2e/bots-test-modal.spec.ts --reporter=list` — verde
-     (3 testes).
+     (4 testes: resposta da inferência, ausência de Confiança/Escalar, limpeza do card na
+     pendência e bloqueio de reenvio concorrente).
    - `cd web/admin && npx playwright test e2e/bots.spec.ts e2e/bots-custom.spec.ts --reporter=list`
      — verdes, sem regressão.
    - `cd web/admin && npm run build` — limpo.
-   - `grep -rn "shouldEscalate\|'confidence'" web/admin/src` — sem usos órfãos no namespace
-     `bots.detail`.
+   - Chaves i18n: `grep -rn "shouldEscalate" web/admin/src` vazio e, em
+     `web/admin/src/app/(dashboard)/bots/[id]/page.tsx`, sem `t('confidence')`/`t('intent')`
+     residuais; o token `intent` em outros namespaces (`flows/`, `escalationTypes`) permanece.
 4. Commits somente pelo controller, por task, com apenas os arquivos da task;
    `code-review-graph update` antes de cada commit.
+5. **Revisão consolidada do diff (AGENTS.md, stage 4):** com todas as tasks commitadas, dispatch
+   de `revisor-pleno` carregando a skill `requesting-code-review` para revisar o diff completo da
+   branch contra a base (`origin/main`). `APROVADO` é pré-requisito para abrir o PR (Etapa 4). Em
+   `REJEITADO`, aplicar o ciclo de correção (`dev-pleno` → `dev-senior` → reescrita de subtasks) e
+   reenviar ao mesmo revisor.
 
 ### Etapa 4 — Pull request (`github-cli`)
 
@@ -102,8 +109,10 @@ orquestrar. O plano de implementação (`plano-bot-test-response.md`) nasce na m
 - **Docs:** spec com self-review + revisão do dono; plano orquestrador `APROVADO` pelo
   `revisor-senior`.
 - **Plano de implementação:** `APROVADO` pelo `revisor-senior` antes de qualquer código.
-- **Código:** e2e do modal verde (3 testes); specs de bots verdes; build limpo; sem chaves i18n
-  órfãs.
+- **Código por task:** `revisor-pleno` aprova cada task; e2e do modal verde (4 testes); specs de
+  bots verdes; build limpo; sem chaves i18n órfãs.
+- **Código consolidado:** diff completo da branch aprovado pelo `revisor-pleno`
+  (`requesting-code-review`) antes do PR.
 - **PR:** `APROVADO` pelo `revisor-senior`; merge só após aprovação.
 
 ## Restrições globais
@@ -111,7 +120,12 @@ orquestrar. O plano de implementação (`plano-bot-test-response.md`) nasce na m
 - **Somente frontend:** nenhum arquivo Go, Swagger ou do MCP é tocado.
 - Specs não passam por subagente revisor (gate = self-review + dono); planos e PRs por
   `revisor-senior`; código por `revisor-pleno`.
-- Commits apenas pelo controller, com code graph atualizado antes de cada commit.
+- Fallbacks de disponibilidade do `AGENTS.md` (ciclo de desenvolvimento) valem para **todas** as
+  etapas: revisor de plano/PR `revisor-senior` (fallback `revisor-pleno`); código por
+  `revisor-pleno`; fixers `dev-pleno` → `dev-senior` → reescrita de subtasks por `dev-pleno`;
+  implementador `dev-junior` (fallback `dev-pleno`).
+- Commits apenas pelo controller. Code graph: `code-review-graph update` antes de cada commit; se o
+  índice tiver sido construído em outra branch, `code-review-graph build` (AGENTS.md).
 - Os arquivos não rastreados `.tmp-genhash/` e
   `docs/superpowers/2026-12-18-183546-bot-custom-api-style/achados-rejeicao-13.md` ficam fora de
   qualquer commit.

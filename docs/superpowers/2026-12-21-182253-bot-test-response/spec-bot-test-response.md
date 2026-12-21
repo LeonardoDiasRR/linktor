@@ -34,11 +34,16 @@ Testes e2e de regressão já confirmam o problema (vermelhos): `web/admin/e2e/bo
 - **R2** — O modal não exibe os campos **Confiança** nem **Escalar?** (nem o bloco de **Intenção**,
   que o endpoint de teste nunca preenche — código morto).
 - **R3** — Ao submeter um novo teste, o card da resposta anterior desaparece imediatamente
-  (durante a requisição pendente); após a resposta, apenas a nova resposta é exibida.
+  (durante a requisição pendente); após a resposta, apenas a nova resposta é exibida. O reenvio é
+  bloqueado enquanto há teste pendente: `handleTest` não dispara a mutação com
+  `testMutation.isPending`, fechando também a entrada por **Enter** no input — que, diferente do
+  botão Enviar (desabilitado na pendência), não tem esse bloqueio — e evitando que uma requisição
+  concorrente reverta o card com resposta obsoleta.
 - **R4** — `BotTestResult` alinhado ao contrato real do endpoint; consumidor único é a página de
   detalhe do bot.
-- **R5** — Regressão e2e: os 3 testes de `bots-test-modal.spec.ts` (vermelhos hoje) passam; as
-  demais specs de bots (`bots.spec.ts`, `bots-custom.spec.ts`) seguem verdes; build limpo.
+- **R5** — Regressão e2e: os testes de `bots-test-modal.spec.ts` (3 vermelhos hoje + o novo do
+  reenvio concorrente) passam; as demais specs de bots (`bots.spec.ts`, `bots-custom.spec.ts`)
+  seguem verdes; build limpo.
 
 ## Abordagem: alinhar o tipo ao contrato real (frontend-only)
 
@@ -60,6 +65,7 @@ tipo errado). YAGNI: o tipo carrega apenas o campo consumido (`content`); os dem
 | `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | 1285 | `{testResult.response}` → `{testResult.content}` |
 | `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | 1287-1302 | remover o bloco `flex gap-4` com os rótulos Confiança/Intenção/Escalar? |
 | `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | 573-578 | `testMutation` ganha `onMutate: () => setTestResult(null)` |
+| `web/admin/src/app/(dashboard)/bots/[id]/page.tsx` | 731-735 | `handleTest` vira no-op quando `testMutation.isPending` (bloqueia reenvio concorrente por Enter) |
 | `web/admin/src/i18n/locales/pt-BR.json` | 1346-1348 | remover as chaves órfãs `bots.detail.confidence`, `bots.detail.intent`, `bots.detail.shouldEscalate` |
 | `web/admin/src/i18n/locales/en.json` | 1341-1343 | remover as mesmas chaves órfãs |
 | `web/admin/src/i18n/locales/es.json` | 1341-1343 | remover as mesmas chaves órfãs |
@@ -80,6 +86,10 @@ documenta o contrato real da API (`content`, `confidence`, `should_escalate`), q
   reaparece com a nova resposta em `onSuccess`. Em erro da requisição, o card permanece limpo (não
   há resultado obsoleto); o erro segue o tratamento existente de mutations (não introduzir
   tratamento novo).
+- **Reenvio concorrente:** o botão Enviar já fica desabilitado na pendência; a outra entrada é o
+  Enter no input (`onKeyDown` chama `handleTest`). O guard em `handleTest` (`isPending` → no-op)
+  impede uma segunda mutação simultânea, de modo que o `onSuccess` de uma requisição antiga não
+  reverta o card com resposta obsoleta.
 - **Intenção:** `BotResponse.Intent` é `*entity.Intent` (objeto) com `omitempty`; `TestBot` nunca o
   preenche → o bloco de Intenção é código morto e sai junto (o tipo já não tem o campo).
 - **Contrato do request:** `BotTestInput.conversation_context` opcional continua existindo mas nunca
@@ -92,12 +102,13 @@ documenta o contrato real da API (`content`, `confidence`, `should_escalate`), q
   único).
 - **Remoção de chaves i18n:** risco mitigado pelo grep (consumidores únicos removidos); o build
   valida o uso das chaves restantes.
-- **E2E:** os mocks já usam o contrato real (`content`); nenhum ajuste esperado nos testes. Se a
-  implementação mexer nos seletores, revalidar os 3 testes.
+- **E2E:** os mocks já usam o contrato real (`content`); nenhum ajuste esperado nos testes
+  existentes. Se a implementação mexer nos seletores, revalidar os testes do modal.
 
 ## Testes
 
-**Regressão (já escritos, vermelhos → verdes):** `web/admin/e2e/bots-test-modal.spec.ts`:
+**Regressão e2e:** `web/admin/e2e/bots-test-modal.spec.ts` — os 3 testes atuais (vermelhos hoje,
+commit `2b5e5d6`) passam a verde, mais um novo teste cobrindo o reenvio concorrente (R3):
 
 1. `shows the inference response content returned by the test endpoint` — o texto de `content`
    aparece no modal.
@@ -105,13 +116,18 @@ documenta o contrato real da API (`content`, `confidence`, `should_escalate`), q
    "Escalate?" ausentes.
 3. `clears the previous response while a new test is pending` — card anterior ausente durante a
    pendência; nova resposta visível depois.
+4. `blocks a second submission while a test is pending` (novo) — com uma requisição pendente,
+   Enter no input não dispara nova requisição (contagem de requests permanece 1) e o card fica limpo.
 
 **Comandos de verificação:**
 
-- `cd web/admin && npx playwright test e2e/bots-test-modal.spec.ts --reporter=list` — verde (3 testes).
+- `cd web/admin && npx playwright test e2e/bots-test-modal.spec.ts --reporter=list` — verde (4 testes).
 - `cd web/admin && npx playwright test e2e/bots.spec.ts e2e/bots-custom.spec.ts --reporter=list` — verdes, sem regressão.
 - `cd web/admin && npm run build` — limpo.
-- `grep -rn "shouldEscalate\|'confidence'" web/admin/src` — sem usos órfãos no namespace `bots.detail`.
+- Chaves i18n removidas: `grep -rn "shouldEscalate" web/admin/src` vazio; em
+  `web/admin/src/app/(dashboard)/bots/[id]/page.tsx`, sem `t('confidence')` nem `t('intent')`
+  residuais. O token `intent` permanece apenas em outros namespaces (`flows/`, `escalationTypes`),
+  que não devem ser tocados.
 
 **Não há** teste Go a alterar: o backend não muda.
 
