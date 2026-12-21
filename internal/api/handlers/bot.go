@@ -988,7 +988,11 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(errors.ErrCodeBadGateway, "custom endpoint returned an unexpected response")
+		message := "custom endpoint returned HTTP " + strconv.Itoa(resp.StatusCode)
+		if detail := customEndpointErrorDetail(resp, apiKey); detail != "" {
+			message += ": " + detail
+		}
+		return nil, errors.New(errors.ErrCodeBadGateway, message)
 	}
 
 	body, err := egress.ReadLimited(resp.Body, egress.MaxResponseBytes)
