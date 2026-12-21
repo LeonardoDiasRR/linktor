@@ -18,8 +18,6 @@ import (
 // from logs and described generically in notes, so a hostile type/MIME/reason
 // can never leak (R9).
 const (
-	degradeUnsupportedType  = "unsupported_type"
-	degradeUnsupportedMIME  = "unsupported_mime"
 	degradeInvalidURL       = "invalid_url"
 	degradeTooLarge         = "too_large"
 	degradeEmptyDownload    = "empty_download"
@@ -98,10 +96,6 @@ func attachmentNote(att service.MediaAttachment, reason string) string {
 // inject text into the note.
 func degradeReasonDetail(reason string) string {
 	switch reason {
-	case degradeUnsupportedType:
-		return "tipo não suportado"
-	case degradeUnsupportedMIME:
-		return "MIME não suportado"
 	case degradeInvalidURL:
 		return "URL inválida"
 	case degradeTooLarge:
@@ -153,9 +147,8 @@ func logAttachmentDegraded(req *service.CompletionRequest, att service.MediaAtta
 // vocabulary. Only these values may reach the ai_attachment_degraded log.
 func isClosedDegradeReason(reason string) bool {
 	switch reason {
-	case degradeUnsupportedType, degradeUnsupportedMIME, degradeInvalidURL,
-		degradeTooLarge, degradeEmptyDownload, degradeFetchFailed,
-		degradeProviderRejected:
+	case degradeInvalidURL, degradeTooLarge, degradeEmptyDownload,
+		degradeFetchFailed, degradeProviderRejected:
 		return true
 	default:
 		return false
