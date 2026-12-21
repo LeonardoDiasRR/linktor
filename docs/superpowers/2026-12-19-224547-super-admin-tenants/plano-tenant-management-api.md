@@ -532,7 +532,7 @@ func (s *TenantService) UpdatePlatform(ctx context.Context,id string,in Platform
 
 **Interfaces:** Consome `service.NewTenantService`, `MockTenantRepository`, guards reais; exige `NewAdminTenantHandler(*service.TenantService)` e `Create/List/Get/Update(*gin.Context)`.
 
-- [ ] Em `package handlers`, construir fixture com papel e escopo injetados somente no teste. Login real fica na Task 12.
+- [ ] Em `package handlers`, construir fixture com papel e escopo injetados somente no teste. Login real fica na Task 12. Os 403 vêm de `middleware.RequireRole`/`RequirePlatformScope`, que gravam JSON plano `{"code":"FORBIDDEN",...}` sem o envelope `Response`; por isso o helper valida 403 pelo corpo (padrão de `platform_integration_test.go:131-133`) e só 400/404/409 pelo envelope.
 
 ```go
 func TestAdminTenantHTTP(t *testing.T){
@@ -556,12 +556,13 @@ func TestAdminTenantHTTP(t *testing.T){
         req.Header.Set("Content-Type","application/json")
         r.ServeHTTP(w,req)
         require.Equal(t,want,w.Code,"%s %s %s: %s",method,path,body,w.Body.String())
-        if code:=map[int]string{400:"VALIDATION_ERROR",403:"FORBIDDEN",404:"TENANT_NOT_FOUND",409:"CONFLICT"}[want];code!=""{
+        if code:=map[int]string{400:"VALIDATION_ERROR",404:"TENANT_NOT_FOUND",409:"CONFLICT"}[want];code!=""{
             var out Response
             require.NoError(t,json.Unmarshal(w.Body.Bytes(),&out))
             require.NotNil(t,out.Error)
             require.Equal(t,code,out.Error.Code)
         }
+        if want==403{require.Contains(t,w.Body.String(),`"code":"FORBIDDEN"`)}
         return w.Body.Bytes()
     }
     decode:=func(b []byte)entity.Tenant{
@@ -814,7 +815,7 @@ for _,op:=range [][2]string{{"POST",""},{"GET",""},{"GET","/"+ids[0]},{"PUT","/"
 }
 ```
 
-- [ ] **No final** de `TestPlatformHTTP`, depois das contagens globais de observabilidade (devem continuar vendo exatamente dois tenants) e da troca de senha, obter tokens novos. Os usuários do loop usam a senha antiga; reaproveitar `adminLogin.AccessToken` ainda válido. Manter o teste existente de 403 em `/tenant` e `/users`.
+- [ ] Anexar o bloco abaixo **após a linha 292**, antes do `}` que fecha `TestPlatformHTTP` (linha 293): depois das contagens globais de observabilidade (devem continuar vendo exatamente dois tenants) e da troca de senha, obter tokens novos. Os usuários do loop usam a senha antiga; reaproveitar `adminLogin.AccessToken` ainda válido. Manter o teste existente de 403 em `/tenant` e `/users`.
 
 ```go
 rootToken:=login("root@test.org").AccessToken
@@ -841,12 +842,12 @@ one:=func(method,path string,body any,want int)entity.Tenant{
     require.NoError(t,json.Unmarshal(call(method,path,rootToken,body,want),&out))
     return out.Data
 }
-payload:=gin.H{"name":"Delta","slug":"track-b","settings":gin.H{"key":"value"}}
-created:=one("POST",base,payload,201)
+deltaPayload:=gin.H{"name":"Delta","slug":"track-b","settings":gin.H{"key":"value"}}
+created:=one("POST",base,deltaPayload,201)
 require.Equal(t,entity.PlanFree,created.Plan)
 require.Equal(t,entity.GetPlanLimits(entity.PlanFree),created.Limits)
 require.Equal(t,entity.TenantStatusActive,created.Status)
-call("POST",base,rootToken,payload,409)
+call("POST",base,rootToken,deltaPayload,409)
 path:=base+"/"+created.ID
 edited:=one("PUT",path,gin.H{"name":"Edited Delta"},200)
 require.Equal(t,"Edited Delta",edited.Name)
@@ -870,7 +871,7 @@ require.NoError(t,err)
 require.Equal(t,other,again)
 ```
 
-- [ ] Rodar **Verify**; guardar o erro de aridade, não adicionar montagem manual. Verificar que o nome `before` fica local e os access tokens não são registrados.
+- [ ] Rodar **Verify**; guardar o erro de aridade, não adicionar montagem manual. Verificar que o nome `before` fica local, que `deltaPayload` não colide com `payload` da linha 258 e que os access tokens não são registrados.
 
 ## Phase 9: Montagem única
 
