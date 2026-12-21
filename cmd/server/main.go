@@ -1521,21 +1521,7 @@ func main() {
 			}
 
 			// AI
-			ai := protected.Group("/ai")
-			// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
-			ai.Use(authMiddleware.RequireScope(middleware.ScopeAiUse))
-			{
-				ai.GET("/providers", aiHandler.ListProviders)
-				ai.POST("/custom-models", botHandler.CustomModels)
-				ai.GET("/providers/:provider/models", aiHandler.GetModels)
-				ai.POST("/complete", aiHandler.Complete)
-				ai.POST("/providers/:provider/validate", aiHandler.ValidateProviderModels)
-				ai.POST("/classify-intent", aiHandler.ClassifyIntent)
-				ai.POST("/analyze-sentiment", aiHandler.AnalyzeSentiment)
-				ai.POST("/generate-response", aiHandler.GenerateResponse)
-				ai.POST("/analyze-message", aiHandler.AnalyzeMessage)
-				ai.POST("/escalate", aiHandler.Escalate)
-			}
+			registerAIRoutes(protected, authMiddleware, aiHandler, botHandler)
 
 			// Knowledge Bases
 			knowledge := protected.Group("/knowledge-bases")
@@ -1806,13 +1792,7 @@ func main() {
 	router.Static("/widget", "./web/embed")
 
 	// Create HTTP server
-	srv := &http.Server{
-		Addr:         fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
-		Handler:      router,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
+	srv := newHTTPServer(fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port), router)
 
 	// Start server in goroutine
 	go func() {
@@ -2279,6 +2259,43 @@ func statusEventPayload(messageID, channelID string, status *nats.StatusUpdate) 
 		}
 	}
 	return payload
+}
+
+// registerAIRoutes mounts the AI endpoints on the protected API group. The
+// production router and the server wiring test share this registration so the
+// published route and its ai:use scope gate are exercised through the real
+// middleware chain.
+func registerAIRoutes(protected *gin.RouterGroup, authMiddleware *middleware.AuthMiddleware, aiHandler *handlers.AIHandler, botHandler *handlers.BotHandler) {
+	ai := protected.Group("/ai")
+	// Gate de escopo para chamadas por API key (no-op para JWT/humanos).
+	ai.Use(authMiddleware.RequireScope(middleware.ScopeAiUse))
+	{
+		ai.GET("/providers", aiHandler.ListProviders)
+		ai.POST("/custom-models", botHandler.CustomModels)
+		ai.GET("/providers/:provider/models", aiHandler.GetModels)
+		ai.POST("/complete", aiHandler.Complete)
+		ai.POST("/providers/:provider/validate", aiHandler.ValidateProviderModels)
+		ai.POST("/classify-intent", aiHandler.ClassifyIntent)
+		ai.POST("/analyze-sentiment", aiHandler.AnalyzeSentiment)
+		ai.POST("/generate-response", aiHandler.GenerateResponse)
+		ai.POST("/analyze-message", aiHandler.AnalyzeMessage)
+		ai.POST("/escalate", aiHandler.Escalate)
+	}
+}
+
+// newHTTPServer builds the production HTTP server. WithAIGenerateWriteBudget
+// wraps the router outside Gin so the AI generate-response budget starts before
+// routing/auth/body binding and bounds the body read to the pre-margin window;
+// 15s WriteTimeout keeps a 3s reserve to write the response (15 - min(3, 15/5)
+// = 12s budget). The NATS callback budget is independent and unchanged.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:         addr,
+		Handler:      handlers.WithAIGenerateWriteBudget(handler),
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 15 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
 }
 
 // buildMediaStore constructs the optional inbound-media store from the
