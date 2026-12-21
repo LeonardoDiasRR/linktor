@@ -73,11 +73,13 @@ func TestGenerateAIResponse_OutputLogHostileDeclaredMetadata(t *testing.T) {
 			`"reason":"storage_unavailable"`,
 			`"type":"image"`, `"mime_type":"image/png"`,
 			`"type":"audio"`, `"mime_type":"audio/mpeg"`,
+			`"type":"document"`, `"mime_type":"application/pdf"`,
 		} {
 			assert.Contains(t, logs, field)
 		}
 		for _, hostile := range []string{
 			"//host/token",
+			"host/token",
 			"evil.example",
 			"application/" + strings.Repeat("a", 200),
 			"hostilemarker",
@@ -86,7 +88,8 @@ func TestGenerateAIResponse_OutputLogHostileDeclaredMetadata(t *testing.T) {
 		} {
 			assert.NotContains(t, logs, hostile)
 		}
-		assert.Equal(t, 2, strings.Count(logs, `"mime_type"`), "only valid MIME metadata may reach logs")
+		assert.Equal(t, 2, strings.Count(logs, `"mime_type":"audio/mpeg"`), "audio/mp3 must log as audio/mpeg")
+		assert.Equal(t, 4, strings.Count(logs, `"mime_type"`), "only known MIME metadata may reach logs")
 		return
 	}
 	require.NoError(t, logger.Init("warn", "json"))
@@ -94,6 +97,9 @@ func TestGenerateAIResponse_OutputLogHostileDeclaredMetadata(t *testing.T) {
 		Attachments: []service.MediaAttachment{
 			{Type: "image", MimeType: "image/png", Filename: "ok.png"},
 			{Type: "audio", MimeType: "audio/mpeg", Filename: "ok.mp3"},
+			{Type: "audio", MimeType: "audio/mp3", Filename: "alias.mp3"},
+			{Type: "document", MimeType: "application/pdf", Filename: "ok.pdf"},
+			{Type: "image", MimeType: "host/token", Filename: "g.bin"},
 			{Type: "image", MimeType: "//host/token", Filename: "a.bin"},
 			{Type: "image", MimeType: "https://evil.example/token", Filename: "b.bin"},
 			{Type: "document", MimeType: "application/" + strings.Repeat("a", 200), Filename: "c.bin"},

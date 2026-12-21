@@ -75,9 +75,7 @@ func validMediaOrigin(base string) bool {
 		origin.RawQuery == "" && origin.Fragment == ""
 }
 
-// outputLogMIME keeps only normalized, structurally valid MIME metadata for
-// logs; raw provider metadata with parameters, control characters, oversized
-// or URL-like values (e.g. //host/token) is omitted.
+// outputLogMIME logs only known, normalized MIME types.
 func outputLogMIME(raw string) string {
 	m := media.NormalizeMIME(raw)
 	if m == "" || len(m) > 128 {
@@ -92,6 +90,10 @@ func outputLogMIME(raw string) string {
 	}
 	slash := strings.IndexByte(m, '/')
 	if slash <= 0 || slash == len(m)-1 || strings.IndexByte(m[slash+1:], '/') >= 0 {
+		return ""
+	}
+	// Keep HTML visible in rejection logs even though it is not a supported attachment.
+	if m != "text/html" && media.ExtensionForMIME(m) == ".bin" {
 		return ""
 	}
 	return m
