@@ -1029,7 +1029,7 @@ func fetchCustomModels(ctx context.Context, policy egress.Policy, baseURL, apiKe
 // /models response and sanitizes it: the effective token is redacted and the
 // text is capped at upstreamerr.MaxDiagnosticRunes. An empty, blank,
 // unreadable body, a body reaching upstreamerr.MaxErrorBodyBytes (possibly
-// truncated), or a sanitized detail that still contains the key (including
+// truncated), or a sanitized detail with invalid UTF-8 or the key (including
 // URL/JSON-escape composed encodings in the raw fallback) yields "".
 func customEndpointErrorDetail(resp *http.Response, apiKey string) string {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, upstreamerr.MaxErrorBodyBytes))
@@ -1045,7 +1045,7 @@ func customEndpointErrorDetail(resp *http.Response, apiKey string) string {
 		return ""
 	}
 	sanitized := upstreamerr.New(resp.StatusCode, detail, apiKey).Body
-	if sanitized == "" || containsTokenVariant(sanitized, apiKey) {
+	if sanitized == "" || !utf8.ValidString(sanitized) || containsTokenVariant(sanitized, apiKey) {
 		return ""
 	}
 	return sanitized

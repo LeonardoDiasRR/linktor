@@ -318,9 +318,19 @@ func TestBotHandler_CustomModels_ErrorDetail(t *testing.T) {
 }
 
 func TestBotHandler_CustomModels_ErrorDetailTokenAfterTruncation(t *testing.T) {
-	const apiKey = "sk-\uFFFD-token"
 	body := strings.Repeat("x", 12) + " sk-\x80-token " + strings.Repeat("y", 500)
+	assertInvalidUTF8TokenWithheld(t, body)
+}
+
+func TestBotHandler_CustomModels_ErrorDetailInvalidUTF8WithoutTruncation(t *testing.T) {
+	assertInvalidUTF8TokenWithheld(t, "bad sk-\x80-token")
+}
+
+func assertInvalidUTF8TokenWithheld(t *testing.T, body string) {
+	t.Helper()
+	const apiKey = "sk-\uFFFD-token"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(body))
 	}))
@@ -338,6 +348,8 @@ func TestBotHandler_CustomModels_ErrorDetailTokenAfterTruncation(t *testing.T) {
 	require.Equal(t, http.StatusBadGateway, w.Code)
 	require.True(t, utf8.Valid(w.Body.Bytes()))
 	assert.NotContains(t, w.Body.String(), apiKey)
+	assert.NotContains(t, w.Body.String(), "sk-\x80-token")
+	assert.NotContains(t, w.Body.String(), `sk-\ufffd-token`)
 	var resp struct {
 		Error struct {
 			Message string `json:"message"`
