@@ -173,6 +173,8 @@ func SafeFilename(name string) string
 7. **Task 3 sem arquivo:** task de verificação sem diff (mesma exceção documentada no plano F0); o
    único commit além dos dois arquivos novos é o próprio plano aprovado
    (`plano-e0-fundacao.md`), commitado pelo controller na etapa de plano.
+8. **Nomes de caso:** `declarado_caixa_parameters`, `wav_caixa_parameters` e `sanitiza_controls`
+   (renomeados para inglês para passar no gate `misspell`, locale US — decisão do gate, 2026-12-21).
 
 ### Cobertura da spec (requisitos 1–5 e critérios de aceite)
 
@@ -239,7 +241,7 @@ func TestInlineMediaMIME(t *testing.T) {
 		data []byte
 		want string
 	}{
-		{"declarado_caixa_parametros", service.MediaAttachment{MimeType: " Image/PNG; charset=binary "}, pngBytes, "image/png"},
+		{"declarado_caixa_parameters", service.MediaAttachment{MimeType: " Image/PNG; charset=binary "}, pngBytes, "image/png"},
 		{"declarado_alias_mp3", service.MediaAttachment{MimeType: "AUDIO/MP3; charset=binary"}, nil, "audio/mpeg"},
 		{"declarado_alias_x_wav", service.MediaAttachment{MimeType: "audio/x-wav"}, nil, "audio/wav"},
 		{"declarado_alias_jpg", service.MediaAttachment{MimeType: "image/jpg"}, nil, "image/jpeg"},
@@ -301,7 +303,7 @@ func TestInlineMediaAudioFormat(t *testing.T) {
 		{"opus", "audio/opus", "opus"},
 		{"mp4", "audio/mp4", "mp4"},
 		{"webm", "audio/webm", "webm"},
-		{"wav_caixa_parametros", "Audio/Wav; codecs=PCM", "wav"},
+		{"wav_caixa_parameters", "Audio/Wav; codecs=PCM", "wav"},
 		{"vazio", "", "bin"},
 		{"octet_stream", "application/octet-stream", "bin"},
 		{"fora_audio", "image/png", "bin"},
@@ -323,7 +325,7 @@ func TestInlineMediaFilename(t *testing.T) {
 	}{
 		{"sanitiza_path", service.MediaAttachment{Filename: "a/b.pdf"}, "application/pdf", "a_b.pdf"},
 		{"sanitiza_aspas", service.MediaAttachment{Filename: `rel"atorio.pdf`}, "application/pdf", "rel_atorio.pdf"},
-		{"sanitiza_controles", service.MediaAttachment{Filename: "a\r\nb.pdf"}, "application/pdf", "a__b.pdf"},
+		{"sanitiza_controls", service.MediaAttachment{Filename: "a\r\nb.pdf"}, "application/pdf", "a__b.pdf"},
 		{"sanitiza_apostrofo", service.MediaAttachment{Filename: "O'Brien.pdf"}, "application/pdf", "O_Brien.pdf"},
 		{"nome_utilizavel", service.MediaAttachment{Filename: " foto.png "}, "image/png", "foto.png"},
 		{"fallback_pdf", service.MediaAttachment{}, "application/pdf", "document.pdf"},
