@@ -74,6 +74,10 @@ import type {
 } from '@/types'
 import { useRouter } from 'next/navigation'
 
+// Custom endpoints default to Chat Completions on creation (matches the
+// backend legacy default).
+const DEFAULT_CUSTOM_API_STYLE: CustomAPIStyle = 'chat_completions'
+
 /**
  * Bot type icons and colors
  */
@@ -274,7 +278,7 @@ function CreateBotDialog({
     setFormData((prev) => ({
       ...prev,
       provider: value,
-      ...(value === 'custom' ? { custom_api_style: 'responses' as CustomAPIStyle } : {}),
+      ...(value === 'custom' ? { custom_api_style: DEFAULT_CUSTOM_API_STYLE } : {}),
     }))
   }
 
@@ -298,7 +302,7 @@ function CreateBotDialog({
       provider: formData.provider,
       token,
       baseUrl: formData.custom_base_url,
-      apiStyle: formData.custom_api_style ?? 'responses',
+      apiStyle: formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE,
     })
   }
 
@@ -336,7 +340,7 @@ function CreateBotDialog({
         ...payload,
         custom_base_url: (formData.custom_base_url ?? '').trim(),
         custom_api_key: typedToken,
-        custom_api_style: formData.custom_api_style ?? 'responses',
+        custom_api_style: formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE,
       }
     }
     if (typedToken) payload.provider_api_key = typedToken
@@ -419,7 +423,7 @@ function CreateBotDialog({
               onProviderChange={handleProviderChange}
               customBaseUrl={formData.custom_base_url ?? ''}
               onCustomBaseUrlChange={handleCustomBaseUrlChange}
-              customApiStyle={formData.custom_api_style ?? 'responses'}
+              customApiStyle={formData.custom_api_style ?? DEFAULT_CUSTOM_API_STYLE}
               onCustomApiStyleChange={handleCustomApiStyleChange}
               token={token}
               onTokenChange={handleTokenChange}
