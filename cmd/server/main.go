@@ -890,7 +890,7 @@ func main() {
 	// Create VRE handler (if VRE service is available)
 	var vreHandler *handlers.VREHandler
 	if vreService != nil {
-		vreHandler = handlers.NewVREHandler(vreService, producer)
+		vreHandler = handlers.NewVREHandler(vreService, producer, channelRepo)
 	}
 
 	// Create OAuth handler
