@@ -1,7 +1,7 @@
 'use client'
 
 import { EmptyArt } from '@/components/ui/empty-art'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useLayoutEffect, useState, type ReactNode } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -326,9 +326,15 @@ export default function BotDetailPage() {
     normalizeBaseUrl(currentCustomBaseUrlRaw) || currentCustomBaseUrlRaw
   const savedCustomBaseUrlKey = savedCustomBaseUrl || savedCustomBaseUrlRaw.trim()
   const customDestinationChanged = currentCustomBaseUrlKey !== savedCustomBaseUrlKey
-  // Typed credential with the redaction marker normalized to empty; a marker
-  // never counts as a credential (custom or non-custom).
-  const typedToken = effectiveToken(token)
+  // Never expose a previous destination's token to this render's handlers.
+  // An explicit URL draft stays pinned across background refetches.
+  const [lastSavedCustomBaseUrlKey, setLastSavedCustomBaseUrlKey] = useState<string | null>(null)
+  const destinationRefetched =
+    activeProvider === 'custom' &&
+    !config.custom_base_url?.trim() &&
+    lastSavedCustomBaseUrlKey !== null &&
+    lastSavedCustomBaseUrlKey !== savedCustomBaseUrlKey
+  const typedToken = destinationRefetched ? '' : effectiveToken(token)
   // Custom empty token: the stored token is preserved only for the same
   // destination. A new destination or "Remove bot token" runs tokenless; a
   // typed token always wins and cancels the tokenless mode.
@@ -384,19 +390,14 @@ export default function BotDetailPage() {
     },
   })
 
-  // A background refetch that moves the persisted custom destination must not
-  // carry a token typed for the old endpoint to the new one; an explicit URL
-  // edit keeps the typed token bound to the destination the user sees.
-  const lastSavedCustomBaseUrlKey = useRef<string | null>(null)
-  useEffect(() => {
-    if (!bot) return
-    const previous = lastSavedCustomBaseUrlKey.current
-    lastSavedCustomBaseUrlKey.current = savedCustomBaseUrlKey
-    if (previous === null || previous === savedCustomBaseUrlKey) return
-    if (activeProvider !== 'custom' || config.custom_base_url !== undefined) return
+  // Clear the old discovery before a click can start a new one.
+  useLayoutEffect(() => {
+    if (!bot || lastSavedCustomBaseUrlKey === savedCustomBaseUrlKey) return
+    setLastSavedCustomBaseUrlKey(savedCustomBaseUrlKey)
+    if (!destinationRefetched) return
     setToken('')
     discovery.clearDiscovery()
-  }, [bot, savedCustomBaseUrlKey, activeProvider, config.custom_base_url])
+  }, [bot, lastSavedCustomBaseUrlKey, savedCustomBaseUrlKey, destinationRefetched])
 
   // The saved model stays selectable even when the listing fails: it is
   // offered as an option while it is the model saved for this provider.

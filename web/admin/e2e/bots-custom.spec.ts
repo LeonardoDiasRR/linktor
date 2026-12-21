@@ -1281,6 +1281,39 @@ test.describe('Bots — custom provider', () => {
       expect(discovery[0]).not.toHaveProperty('api_key')
     })
 
+    test('an immediate View models click on refetch drops the old token and discovery', async ({ page }) => {
+      const discovery: Body[] = []
+      await mockBotDetail(page, customBot('https://api.exemplo.com/v1'), { botPuts: [], configPuts: [] })
+      await mockValidate(page, discovery)
+      await page.clock.install()
+      await openBotDetail(page)
+      await detailTokenInput(page).fill('nk-token-9')
+      await viewModelsButton(page).click()
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await selectModel(page, page.getByRole('button', { name: 'modelo-1' }), 'modelo-2')
+
+      const nextUrl = 'https://outro.exemplo.com/v1'
+      await page.route('**/api/v1/bots/bot-1', (route) =>
+        fulfillJson(route, { success: true, data: customBot(nextUrl) }),
+      )
+      await page.clock.fastForward('01:30')
+      // Click at the first DOM update, without waiting for React's passive cleanup.
+      await detailUrlInput(page).evaluate((input, { button, nextUrl }) => {
+        const observer = new MutationObserver(() => {
+          if ((input as HTMLInputElement).value !== nextUrl) return
+          observer.disconnect()
+          if (button instanceof HTMLButtonElement) button.click()
+        })
+        observer.observe(input, { attributes: true })
+        window.dispatchEvent(new Event('visibilitychange'))
+      }, { button: await viewModelsButton(page).elementHandle(), nextUrl })
+      await expect.poll(() => discovery.length).toBe(2)
+      expect(discovery[1]).toEqual({ base_url: nextUrl, bot_id: 'bot-1', api_style: 'chat_completions' })
+      // Both lists contain modelo-2; only clearing the old discovery resets the pick.
+      await expect(saveChangesButton(page)).toBeEnabled()
+      await expect(page.getByRole('button', { name: 'modelo-1' })).toBeVisible()
+    })
+
     test('reconverts an existing custom bot after switching provider away and back, requiring validation', async ({ page }) => {
       const caps: DetailCaptures = { botPuts: [], configPuts: [] }
       const discovery: Body[] = []
