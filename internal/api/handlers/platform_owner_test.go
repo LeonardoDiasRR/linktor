@@ -20,8 +20,7 @@ import (
 // (GET/POST /admin/tenants/:id/owner, PUT /password, PUT /status) through the
 // real middleware chain (Authenticate + RequireRole("super_admin") +
 // RequirePlatformScope) with JWTs produced by real logins over mocks: the
-// authorization decision is exercised, never simulated. RED until the
-// handler lands: NewPlatformOwnerHandler does not exist yet.
+// authorization decision is exercised, never simulated.
 func TestPlatformOwner(t *testing.T) {
 	ctx := t.Context()
 	users, tenants := testutil.NewMockUserRepository(), testutil.NewMockTenantRepository()
