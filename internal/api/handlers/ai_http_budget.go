@@ -13,9 +13,9 @@ import (
 const httpGenerateResponseTimeout = 12 * time.Second
 
 // httpGeneratePendingLimit bounds Execute calls still running after the HTTP
-// handler returned (native provider credential resolution uses
-// context.Background() in internal/application/service/ai_provider.go). Slots
-// are held until Execute actually returns; excess requests get 429 sanitized.
+// handler returned. The request context reaches credential resolution and
+// provider calls, but dependencies that ignore cancellation still hold a slot
+// until Execute returns; excess requests get 429 sanitized.
 const httpGeneratePendingLimit = 8
 
 var httpGeneratePending = make(chan struct{}, httpGeneratePendingLimit)

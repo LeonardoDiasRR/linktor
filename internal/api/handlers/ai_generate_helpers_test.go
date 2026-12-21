@@ -206,9 +206,8 @@ func dlError(t *testing.T, resp *http.Response, status int, code, message string
 	return string(body)
 }
 
-// dlBlockingCredentialStore mimics the DB-backed credential store: it blocks
-// ignoring ctx, like the production resolution call that uses
-// context.Background() in internal/application/service/ai_provider.go.
+// dlBlockingCredentialStore mimics a dependency that ignores ctx, blocking
+// past request cancellation so pending-slot accounting can be exercised.
 type dlBlockingCredentialStore struct {
 	block   chan struct{}
 	entered chan struct{}

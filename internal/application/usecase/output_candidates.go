@@ -75,11 +75,12 @@ func validMediaOrigin(base string) bool {
 		origin.RawQuery == "" && origin.Fragment == ""
 }
 
-// outputLogMIME keeps only normalized, safe MIME metadata for logs; raw
-// provider metadata with parameters or control characters is omitted.
+// outputLogMIME keeps only normalized, structurally valid MIME metadata for
+// logs; raw provider metadata with parameters, control characters, oversized
+// or URL-like values (e.g. //host/token) is omitted.
 func outputLogMIME(raw string) string {
 	m := media.NormalizeMIME(raw)
-	if m == "" {
+	if m == "" || len(m) > 128 {
 		return ""
 	}
 	for _, r := range m {
@@ -87,6 +88,10 @@ func outputLogMIME(raw string) string {
 			r == '/' || r == '.' || r == '+' || r == '-' || r == '_' {
 			continue
 		}
+		return ""
+	}
+	slash := strings.IndexByte(m, '/')
+	if slash <= 0 || slash == len(m)-1 || strings.IndexByte(m[slash+1:], '/') >= 0 {
 		return ""
 	}
 	return m

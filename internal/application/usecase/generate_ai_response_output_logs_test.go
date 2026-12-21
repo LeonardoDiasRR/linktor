@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/msgfy/linktor/internal/application/service"
@@ -52,6 +53,59 @@ func TestGenerateAIResponse_OutputLogFields(t *testing.T) {
 	in := mmInput()
 	in.MessageID = mmValidMessageID
 	in.ConversationID = "raw-conversation"
+	in.Bot = mmBot(entity.AIProviderCustom)
+	_, err := uc.Execute(context.Background(), in)
+	require.NoError(t, err)
+}
+
+func TestGenerateAIResponse_OutputLogHostileDeclaredMetadata(t *testing.T) {
+	if os.Getenv("AI_USECASE_OUTPUT_LOG_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGenerateAIResponse_OutputLogHostileDeclaredMetadata$")
+		cmd.Env = append(os.Environ(), "AI_USECASE_OUTPUT_LOG_CHILD=1")
+		b, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", b)
+		logs := string(b)
+		for _, field := range []string{
+			`"msg":"ai_output_attachment_skipped"`,
+			`"message_id":"` + mmValidMessageID + `"`,
+			`"conversation_id":"conv-1"`,
+			`"channel_type":"webchat"`,
+			`"reason":"storage_unavailable"`,
+			`"type":"image"`, `"mime_type":"image/png"`,
+			`"type":"audio"`, `"mime_type":"audio/mpeg"`,
+		} {
+			assert.Contains(t, logs, field)
+		}
+		for _, hostile := range []string{
+			"//host/token",
+			"evil.example",
+			"application/" + strings.Repeat("a", 200),
+			"hostilemarker",
+			"applicationpdf",
+			"application//pdf",
+		} {
+			assert.NotContains(t, logs, hostile)
+		}
+		assert.Equal(t, 2, strings.Count(logs, `"mime_type"`), "only valid MIME metadata may reach logs")
+		return
+	}
+	require.NoError(t, logger.Init("warn", "json"))
+	p := &mmProvider{out: &service.CompletionResponse{Content: "veja", Model: "m",
+		Attachments: []service.MediaAttachment{
+			{Type: "image", MimeType: "image/png", Filename: "ok.png"},
+			{Type: "audio", MimeType: "audio/mpeg", Filename: "ok.mp3"},
+			{Type: "image", MimeType: "//host/token", Filename: "a.bin"},
+			{Type: "image", MimeType: "https://evil.example/token", Filename: "b.bin"},
+			{Type: "document", MimeType: "application/" + strings.Repeat("a", 200), Filename: "c.bin"},
+			{Type: "document", MimeType: "text/plain\x07hostilemarker", Filename: "d.bin"},
+			{Type: "document", MimeType: "applicationpdf", Filename: "e.bin"},
+			{Type: "document", MimeType: "application//pdf", Filename: "f.bin"},
+		}}}
+	// Nil media store fails with storage_unavailable before any MIME detection,
+	// so only the provider-declared metadata reaches the log fields.
+	uc, _ := mmSetup(t, "webchat", &mmMessageRepo{}, p, nil, nil)
+	in := mmInput()
+	in.MessageID = mmValidMessageID
 	in.Bot = mmBot(entity.AIProviderCustom)
 	_, err := uc.Execute(context.Background(), in)
 	require.NoError(t, err)
