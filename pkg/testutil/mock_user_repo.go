@@ -232,7 +232,7 @@ func (m *MockTenantRepository) FindByID(ctx context.Context, id string) (*entity
 	}
 	tenant, ok := m.Tenants[id]
 	if !ok {
-		return nil, fmt.Errorf("tenant not found: %s", id)
+		return nil, errors.New(errors.ErrCodeTenantNotFound, "tenant not found")
 	}
 	return tenant, nil
 }
@@ -246,7 +246,7 @@ func (m *MockTenantRepository) FindBySlug(ctx context.Context, slug string) (*en
 			return t, nil
 		}
 	}
-	return nil, fmt.Errorf("tenant not found by slug: %s", slug)
+	return nil, errors.New(errors.ErrCodeTenantNotFound, "tenant not found")
 }
 
 func (m *MockTenantRepository) Update(ctx context.Context, tenant *entity.Tenant) error {
