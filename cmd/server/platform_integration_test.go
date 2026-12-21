@@ -104,6 +104,7 @@ func TestPlatformHTTP(t *testing.T) {
 	authMw := middleware.NewAuthMiddleware(auth, keys)
 	groups := registerAccessGroups(api, authMw, nil, profile, obs, handlers.NewAdminTenantHandler(tenantService))
 	require.NotNil(t, groups.platform)
+	registerOwnerRoutes(groups.platform, handlers.NewPlatformOwnerHandler(service.NewUserService(users, tenantRepo)))
 	require.NotNil(t, groups.protected)
 	mountCalled := false
 	groups.platform.GET("/admin/platform-probe", func(c *gin.Context) { mountCalled = true; c.Status(204) })
@@ -247,6 +248,65 @@ func TestPlatformHTTP(t *testing.T) {
 	require.NoError(t, db.Pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE email='root@test.org'`).Scan(&n))
 	require.Equal(t, 1, n)
 	require.Equal(t, root.User.ID, login("root@test.org").User.ID)
+	ownerBase := "/admin/tenants/" + ids[1] + "/owner"
+	ownerA := login("owner@test.org")
+	for _, op := range []struct{ method, path string }{
+		{"GET", ownerBase}, {"POST", ownerBase},
+		{"PUT", ownerBase + "/password"}, {"PUT", ownerBase + "/status"},
+	} {
+		call(op.method, op.path, "", nil, 401)
+		for _, jwt := range []string{adminLogin.AccessToken, ownerA.AccessToken} {
+			call(op.method, op.path, jwt, nil, 403)
+		}
+	}
+	body := gin.H{"tenant_id": ids[0], "email": "OWNER@Test.org", "name": "B", "password": "12345678"}
+	call("POST", ownerBase, token, body, 409)
+	body["email"] = "ROOT@test.org"
+	call("POST", ownerBase, token, body, 409)
+	body["email"] = "B-owner@test.org"
+	var createdOwner struct {
+		Data handlers.UserResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(call("POST", ownerBase, token, body, 201), &createdOwner))
+	require.Equal(t, ids[1], createdOwner.Data.TenantID)
+	require.Equal(t, "owner", createdOwner.Data.Role)
+	require.Equal(t, "active", createdOwner.Data.Status)
+	require.NotEmpty(t, createdOwner.Data.ID)
+	body["email"] = "other@test.org"
+	call("POST", ownerBase, token, body, 409)
+	call("GET", ownerBase, token, nil, 200)
+	ownerLogin := func(p string, want int) string {
+		t.Helper()
+		raw := call("POST", "/auth/login", "", gin.H{"email": "B-OWNER@test.org", "password": p}, want)
+		if want != 200 {
+			return ""
+		}
+		var out struct {
+			Data handlers.LoginResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		require.Equal(t, createdOwner.Data.ID, out.Data.User.ID)
+		require.NotEmpty(t, out.Data.AccessToken)
+		return out.Data.AccessToken
+	}
+	call("GET", "/users", ownerLogin("12345678", 200), nil, 200)
+	for _, method := range []string{"PUT", "DELETE"} {
+		change := gin.H{"status": "inactive"}
+		call(method, "/users/"+ownerA.User.ID, adminLogin.AccessToken, change, 403)
+		call(method, "/users/"+createdOwner.Data.ID, adminLogin.AccessToken, change, 404)
+	}
+	hashBefore, err := users.FindByID(ctx, createdOwner.Data.ID)
+	require.NoError(t, err)
+	call("PUT", ownerBase+"/password", token, gin.H{"password": "abcdefgh"}, 200)
+	hashAfter, err := users.FindByID(ctx, createdOwner.Data.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, hashBefore.PasswordHash, hashAfter.PasswordHash)
+	ownerLogin("12345678", 401)
+	ownerLogin("abcdefgh", 200)
+	call("PUT", ownerBase+"/status", token, gin.H{"status": "inactive"}, 200)
+	ownerLogin("abcdefgh", 401)
+	call("PUT", ownerBase+"/status", token, gin.H{"status": "active"}, 200)
+	ownerLogin("abcdefgh", 200)
 	wsSrv := httptest.NewServer(r)
 	t.Cleanup(wsSrv.Close)
 	wsBase := "ws" + strings.TrimPrefix(wsSrv.URL, "http") + "/api/v1/ws"
