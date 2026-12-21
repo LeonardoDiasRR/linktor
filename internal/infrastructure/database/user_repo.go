@@ -2,11 +2,13 @@ package database
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/msgfy/linktor/internal/domain/entity"
 	"github.com/msgfy/linktor/internal/domain/repository"
 	"github.com/msgfy/linktor/pkg/errors"
@@ -65,6 +67,10 @@ func (r *UserRepository) Create(ctx context.Context, user *entity.User) error {
 		user.CreatedAt,
 		user.UpdatedAt,
 	); err != nil {
+		var pe *pgconn.PgError
+		if stderrors.As(err, &pe) && pe.Code == "23505" && pe.ConstraintName == "users_one_owner_per_tenant" {
+			return errors.New(errors.ErrCodeConflict, "Tenant already has an owner")
+		}
 		return errors.Wrap(err, errors.ErrCodeInternal, "failed to create user")
 	}
 
@@ -89,6 +95,28 @@ func (r *UserRepository) FindByID(ctx context.Context, id string) (*entity.User,
 	}
 
 	return user, nil
+}
+
+// FindOwnerByTenant finds the tenant's owner, inactive included: an inactive
+// owner still occupies the seat. No owner → typed not-found.
+func (r *UserRepository) FindOwnerByTenant(ctx context.Context, tenantID string) (*entity.User, error) {
+	query := `
+		SELECT id, tenant_id, email, password_hash, name, role, avatar_url,
+		       status, last_login_at, created_at, updated_at
+		FROM users
+		WHERE tenant_id = $1 AND role = 'owner'
+		LIMIT 1
+	`
+
+	u, err := r.scanUser(r.db.Pool.QueryRow(ctx, query, tenantID))
+	if err == pgx.ErrNoRows {
+		return nil, errors.New(errors.ErrCodeUserNotFound, "Owner not found")
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, errors.ErrCodeInternal, "failed to find owner")
+	}
+
+	return u, nil
 }
 
 // FindByEmail finds a user by email (across all tenants). Legacy duplicates
