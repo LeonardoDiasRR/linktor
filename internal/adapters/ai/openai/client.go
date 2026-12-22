@@ -134,6 +134,15 @@ type ChatMessage struct {
 	Name    string `json:"name,omitempty"`
 }
 
+// ChatResponseMessage is one assistant message of ChatCompletionResponse:
+// response content is always text. Decoded from responses once Choice.Message
+// switches to it (Task 30); the probe handler (Task 29) already consumes it.
+type ChatResponseMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	Name    string `json:"name,omitempty"`
+}
+
 // ResponseFormat specifies the format of the response
 type ResponseFormat struct {
 	Type string `json:"type"` // text, json_object
@@ -225,8 +234,9 @@ type APIError struct {
 	} `json:"error"`
 }
 
-// APIStatusError reports a custom endpoint failure by HTTP status only: the
-// response body is never read, so no upstream content can travel with it (R9).
+// APIStatusError reports an OpenAI failure by HTTP status only: the response
+// body is never read or included, so no upstream content can travel with it
+// (R9). Used by the custom endpoint path and the native Chat path.
 type APIStatusError struct {
 	StatusCode int
 }
@@ -235,6 +245,9 @@ type APIStatusError struct {
 func (e *APIStatusError) Error() string {
 	return fmt.Sprintf("API error (%d)", e.StatusCode)
 }
+
+// HTTPStatus implements mediamap.StatusError so RetryEligible classifies it.
+func (e *APIStatusError) HTTPStatus() int { return e.StatusCode }
 
 // CreateChatCompletion creates a chat completion
 func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRequest) (*ChatCompletionResponse, error) {
@@ -269,17 +282,21 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req *ChatCompletionRe
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		if c.errorBodyReadLimit > 0 {
+			// Dedicated gateways keep their bounded, sanitized read
+			// (upstreamerr.ReadHTTPError via readResponseBody).
+			_, err := c.readResponseBody(resp)
+			return nil, err
+		}
+		// Native path: status only; the body is never read, so a truncated or
+		// huge body can neither become a read error nor leak upstream content.
+		return nil, &APIStatusError{StatusCode: resp.StatusCode}
+	}
+
 	respBody, err := c.readResponseBody(resp)
 	if err != nil {
 		return nil, err
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		var apiErr APIError
-		if err := json.Unmarshal(respBody, &apiErr); err == nil && apiErr.Error.Message != "" {
-			return nil, fmt.Errorf("API error (%d): %s", resp.StatusCode, apiErr.Error.Message)
-		}
-		return nil, fmt.Errorf("API error (%d): %s", resp.StatusCode, string(respBody))
 	}
 
 	var result ChatCompletionResponse
