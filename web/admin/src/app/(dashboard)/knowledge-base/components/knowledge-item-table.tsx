@@ -13,6 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { SimpleTooltip } from '@/components/ui/tooltip'
 import { truncate } from '@/lib/utils'
 import type { KnowledgeItem } from '@/types'
 
@@ -130,18 +131,22 @@ export function KnowledgeItemTable({
                   </TableCell>
                   <TableCell>
                     <div className="flex justify-end gap-1">
-                      <Button variant="ghost" size="icon" onClick={() => onEdit(item)} aria-label="Edit">
-                        <Pencil className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => onDelete(item)}
-                        aria-label="Delete"
-                        className="text-destructive"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
+                      <SimpleTooltip content="Edit">
+                        <Button variant="ghost" size="icon" onClick={() => onEdit(item)} aria-label="Edit">
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                      </SimpleTooltip>
+                      <SimpleTooltip content="Delete">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => onDelete(item)}
+                          aria-label="Delete"
+                          className="text-destructive"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </SimpleTooltip>
                     </div>
                   </TableCell>
                 </TableRow>
