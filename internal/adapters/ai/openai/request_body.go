@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 
 	"github.com/msgfy/linktor/internal/adapters/ai/custombody"
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/application/service"
+	"github.com/msgfy/linktor/internal/egress"
 	"github.com/msgfy/linktor/internal/media"
 )
 
@@ -38,31 +39,41 @@ func (p *Provider) mapMessages(ctx context.Context, req *service.CompletionReque
 	}
 	count := 0
 	last := len(req.Messages) - 1
+	policy := egress.Policy{AllowLocal: p.client.allowLocal}
 	for i, msg := range req.Messages {
 		mapped := mappedMessage{role: msg.Role, text: msg.Content}
 		if i == last {
-			remaining := media.MaxMediaBytes
-			for _, att := range msg.Attachments {
-				var part any
-				var cost int
-				var reason string
-				if responses {
-					part, cost, reason = p.mapResponsesAttachment(ctx, req, att, remaining)
-				} else {
-					part, cost, reason = p.mapChatAttachment(ctx, req, att, remaining)
+			if responses {
+				remaining := media.MaxMediaBytes
+				for _, att := range msg.Attachments {
+					part, cost, reason := p.mapResponsesAttachment(ctx, req, att, remaining)
+					if err := ctx.Err(); err != nil {
+						return nil, 0, err
+					}
+					if reason != "" {
+						mapped.notes = append(mapped.notes, attachmentNote(att, reason))
+						logAttachmentDegraded(req, att, reason)
+						continue
+					}
+					mapped.parts = append(mapped.parts, part)
+					mapped.retryNotes = append(mapped.retryNotes, retryAttachmentNote(att))
+					count++
+					remaining -= cost
 				}
-				if err := ctx.Err(); err != nil {
+			} else {
+				prepared, err := mediamap.PrepareChatMessage(ctx, req, msg.Attachments,
+					mediamap.NewBudget(), policy, mediamap.SupportsAll)
+				if err != nil {
 					return nil, 0, err
 				}
-				if reason != "" {
-					mapped.notes = append(mapped.notes, attachmentNote(att, reason))
-					logAttachmentDegraded(req, att, reason)
-					continue
+				mapped.notes = prepared.Notes
+				for _, part := range prepared.Parts {
+					mapped.parts = append(mapped.parts, part)
 				}
-				mapped.parts = append(mapped.parts, part)
-				mapped.retryNotes = append(mapped.retryNotes, retryAttachmentNote(att))
-				count++
-				remaining -= cost
+				for _, att := range prepared.Sent {
+					mapped.retryNotes = append(mapped.retryNotes, retryAttachmentNote(att))
+				}
+				count += len(prepared.Sent)
 			}
 		}
 		msgs = append(msgs, mapped)
@@ -158,15 +169,7 @@ func messageContent(m mappedMessage, responses bool, retry bool) (customContent,
 // sanitized filename only — no URL, id or byte count (R9) — and is a single
 // line so the retry text keeps one note per line.
 func retryAttachmentNote(att service.MediaAttachment) string {
-	name := media.SafeFilename(att.Filename)
-	if name == "" {
-		name = "anexo"
-	}
-	kind := inputKind(att)
-	if kind == "" {
-		kind = "desconhecido"
-	}
-	return fmt.Sprintf("[Anexo %s %q retirado nesta tentativa somente texto.]", kind, name)
+	return mediamap.RetryAttachmentNote(att)
 }
 
 // completionBodies maps the request once and returns the two bodies of the
