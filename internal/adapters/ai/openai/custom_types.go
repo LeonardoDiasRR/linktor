@@ -55,15 +55,12 @@ func responsesPartsContent(parts []customResponsesPart) customContent {
 	return customContent{raw: raw}
 }
 
-// Chat Completions parts are owned by mediamap; the custom wire keeps the
-// historical names as aliases during the extraction so chatPartsContent, the
-// custom callbacks and their tests stay intact. The envelope (customContent,
-// chatPartsContent, responsesPartsContent, customResponsesPart and its
-// input_text marshaler) stays in this package.
+// Chat Completions parts are owned by mediamap; the custom wire keeps only
+// the customChatPart alias, used by chatPartsContent, request_body.go and
+// custom_types_test.go. The envelope (customContent, chatPartsContent,
+// responsesPartsContent, customResponsesPart and its input_text marshaler)
+// stays in this package.
 type customChatPart = mediamap.ChatPart
-type customImageURL = mediamap.ImageURL
-type customInputAudio = mediamap.InputAudio
-type customFile = mediamap.File
 
 // customResponsesPart is one part of a Responses input content array (R4).
 type customResponsesPart struct {
