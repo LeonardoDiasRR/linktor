@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -204,7 +205,7 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		defer release()
 	}
 
-	messages, _, _, err := p.chatMessages(ctx, req, mediamap.NewBudget())
+	messages, retryLast, sent, err := p.chatMessages(ctx, req, mediamap.NewBudget())
 	if err != nil {
 		return nil, fmt.Errorf("%s completion failed: %w", p.providerType, err)
 	}
@@ -231,7 +232,20 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		Temperature: temperature,
 	}
 
-	resp, err := p.client.chat(ctx, chatReq, p.sessionFor(req.ConversationID))
+	sessionID := p.sessionFor(req.ConversationID)
+	resp, err := p.client.chat(ctx, chatReq, sessionID)
+	var statusErr mediamap.StatusError
+	if retryLast != nil && errors.As(err, &statusErr) && mediamap.RetryEligible(err, sent) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("%s completion failed: %w", p.providerType, ctxErr)
+		}
+		mediamap.LogRetryTextOnly(req, statusErr.HTTPStatus(), sent)
+		retryMessages := append([]chatMessage(nil), messages...)
+		retryMessages[len(retryMessages)-1] = *retryLast
+		retryReq := *chatReq
+		retryReq.Messages = retryMessages
+		resp, err = p.client.chat(ctx, &retryReq, sessionID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s completion failed: %w", p.providerType, err)
 	}
