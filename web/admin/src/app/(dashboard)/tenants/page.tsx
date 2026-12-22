@@ -4,11 +4,14 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslations } from 'next-intl'
 import {
+  Ban,
   Building2,
   ChevronLeft,
   ChevronRight,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
 } from 'lucide-react'
 import { Header } from '@/components/layout/header'
@@ -232,32 +235,32 @@ export default function TenantsPage() {
                             <div className="flex justify-end gap-1">
                               <Button
                                 variant="ghost"
-                                size="sm"
+                                size="icon"
                                 aria-label={t('actions.edit')}
                                 onClick={() => {
                                   setEditing(tenant)
                                   setFormOpen(true)
                                 }}
                               >
-                                {t('actions.edit')}
+                                <Pencil className="h-4 w-4" />
                               </Button>
                               {tenant.status === 'active' ? (
                                 <Button
                                   variant="ghost"
-                                  size="sm"
+                                  size="icon"
                                   aria-label={t('actions.deactivate')}
                                   onClick={() => setStatusTarget(tenant)}
                                 >
-                                  {t('actions.deactivate')}
+                                  <Ban className="h-4 w-4" />
                                 </Button>
                               ) : (
                                 <Button
                                   variant="ghost"
-                                  size="sm"
+                                  size="icon"
                                   aria-label={t('actions.reactivate')}
                                   onClick={() => setStatusTarget(tenant)}
                                 >
-                                  {t('actions.reactivate')}
+                                  <RotateCcw className="h-4 w-4" />
                                 </Button>
                               )}
                             </div>
