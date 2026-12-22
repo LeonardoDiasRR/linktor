@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/adapters/ai/modelcatalog"
 	"github.com/msgfy/linktor/internal/adapters/ai/openai"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
@@ -36,6 +37,7 @@ type Provider struct {
 	baseURL            string            // effective base URL (test override in tests)
 	keyClient          *http.Client      // GET /key credential validation
 	attributionHeaders map[string]string // HTTP-Referer/X-Title; nil when unset
+	allowLocal         bool              // media download egress policy (default restrictive)
 }
 
 // ProviderConfig holds configuration for the OpenRouter provider.
@@ -46,7 +48,10 @@ type ProviderConfig struct {
 	SiteURL      string // → HTTP-Referer (OpenRouter attribution ranking header)
 	AppTitle     string // → X-Title (OpenRouter attribution ranking header)
 	Timeout      time.Duration
-	baseURL      string // test-only override (in-package)
+	// AllowLocalEndpoints lets media downloads reach loopback/private
+	// destinations (deployment opt-in); false keeps the restrictive default.
+	AllowLocalEndpoints bool
+	baseURL             string // test-only override (in-package)
 }
 
 // NewProvider creates a new OpenRouter provider. The API key is normalized once
@@ -107,6 +112,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 		baseURL:            baseURL,
 		keyClient:          &http.Client{Timeout: timeout, CheckRedirect: egress.SameOriginRedirect},
 		attributionHeaders: extraHeaders,
+		allowLocal:         config.AllowLocalEndpoints,
 	}
 }
 
@@ -172,44 +178,24 @@ func (p *Provider) IsAvailable() bool {
 	return p.client.IsConfigured()
 }
 
-// Complete generates a completion from messages.
+// Complete generates a completion from messages. The current (last) message
+// attachments are sent inline through mediamap; when the message carries
+// attachments, admission is acquired before the first GET and held through the
+// call (released by defer).
 func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
 	startTime := time.Now()
 
-	messages := make([]openai.ChatMessage, 0, len(req.Messages)+1)
-	if req.SystemPrompt != "" {
-		messages = append(messages, openai.ChatMessage{
-			Role:    "system",
-			Content: req.SystemPrompt,
-		})
-	}
-	for _, msg := range req.Messages {
-		messages = append(messages, openai.ChatMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
-		})
+	if len(currentAttachments(req)) > 0 {
+		release, err := mediamap.DefaultAdmission.Acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 
-	model := req.Model
-	if model == "" {
-		model = p.defaultModel
-	}
-
-	maxTokens := req.MaxTokens
-	if maxTokens == 0 {
-		maxTokens = entity.DefaultMaxOutputTokens
-	}
-
-	temperature := req.Temperature
-	if temperature == 0 {
-		temperature = 0.7
-	}
-
-	chatReq := &openai.ChatCompletionRequest{
-		Model:       model,
-		Messages:    messages,
-		MaxTokens:   maxTokens,
-		Temperature: temperature,
+	chatReq, err := p.chatRequest(ctx, req)
+	if err != nil {
+		return nil, err
 	}
 
 	resp, err := p.client.CreateChatCompletion(ctx, chatReq)
@@ -242,6 +228,77 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		CompTokens:   resp.Usage.CompletionTokens,
 		FinishReason: choice.FinishReason,
 		LatencyMs:    time.Since(startTime).Milliseconds(),
+	}, nil
+}
+
+// currentAttachments returns the attachments of the current (last) message;
+// only that message is mapped (history attachments are out of scope, as in the
+// custom path).
+func currentAttachments(req *service.CompletionRequest) []service.MediaAttachment {
+	if len(req.Messages) == 0 {
+		return nil
+	}
+	return req.Messages[len(req.Messages)-1].Attachments
+}
+
+// chatRequest maps the service request onto the Chat Completions wire. System
+// prompt and history keep the original string content byte-identical; only the
+// current (last) message maps its attachments through
+// mediamap.PrepareChatMessage with the endpoint egress policy (SupportsAll:
+// every kind is sent, no unsupported_media). With no attachment actually sent
+// the content stays a string (original text plus any degradation notes); with
+// sent parts it becomes the []mediamap.ChatPart array (text/notes part first,
+// then media in attachment order).
+func (p *Provider) chatRequest(ctx context.Context, req *service.CompletionRequest) (*openai.ChatCompletionRequest, error) {
+	model := req.Model
+	if model == "" {
+		model = p.defaultModel
+	}
+
+	maxTokens := req.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = entity.DefaultMaxOutputTokens
+	}
+
+	temperature := req.Temperature
+	if temperature == 0 {
+		temperature = 0.7
+	}
+
+	messages := make([]openai.ChatMessage, 0, len(req.Messages)+1)
+	if req.SystemPrompt != "" {
+		messages = append(messages, openai.ChatMessage{
+			Role:    "system",
+			Content: req.SystemPrompt,
+		})
+	}
+	for _, msg := range req.Messages {
+		messages = append(messages, openai.ChatMessage{
+			Role:    msg.Role,
+			Content: msg.Content,
+		})
+	}
+
+	if atts := currentAttachments(req); len(atts) > 0 {
+		prepared, err := mediamap.PrepareChatMessage(ctx, req, atts, mediamap.NewBudget(),
+			egress.Policy{AllowLocal: p.allowLocal}, mediamap.SupportsAll)
+		if err != nil {
+			return nil, err
+		}
+		idx := len(messages) - 1
+		text := req.Messages[len(req.Messages)-1].Content
+		if len(prepared.Sent) == 0 {
+			messages[idx].Content = mediamap.CombineTextNotes(text, prepared.Notes)
+		} else {
+			messages[idx].Content = mediamap.ChatContentParts(text, prepared.Notes, prepared.Parts)
+		}
+	}
+
+	return &openai.ChatCompletionRequest{
+		Model:       model,
+		Messages:    messages,
+		MaxTokens:   maxTokens,
+		Temperature: temperature,
 	}, nil
 }
 
