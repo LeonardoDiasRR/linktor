@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Revisão (pós-P2, commit `faa3e643`):** a premissa original da decisão #3 ("`*upstreamerr.UpstreamError` sem `HTTPStatus()`") ficou obsoleta: a P2 adicionou `HTTPStatus()` a `*UpstreamError` (`upstreamerr.go:219–230`), tornando-o `mediamap.StatusError`. Foram corrigidos a decisão #3, o baseline esperado da Task 1 e o Step 3 da Task 2 (portador local de diagnóstico sem `HTTPStatus` em timeout/cancelamento). As asserções da Task 1 não mudaram. Seções tocadas estão marcadas com **Revisão (pós-P2)**.
+
 **Goal:** O adapter OpenCode (gateways Go/Zen, wire OpenAI-compatible) passa a enviar anexos inline na completion com admissão de mídia, retry texto-only único, degradação local pelo `mediamap` e separação entre o tipo de mensagem de entrada (`Content any`) e o de resposta (`Content string`).
 
 **Architecture:** `internal/adapters/ai/opencode/client.go` mantém o wire HTTP do gateway e separa `chatMessage` (entrada, `Content any`: string ou `[]mediamap.ChatPart`) de `chatResponseMessage` (resposta, `Content string`), além de tipificar localmente o status HTTP dos erros não-200 sem texto upstream. `internal/adapters/ai/opencode/provider.go` adiciona `AllowLocalEndpoints` (egress default restritivo consumido no fetch de mídia), mapeia apenas a mensagem atual via `mediamap.PrepareChatMessage` + `SupportsAll` + `ChatContentParts`, adquire `mediamap.DefaultAdmission` antes do primeiro GET quando há anexos (release via defer até o fim do retry) e, em 4xx com anexos efetivamente enviados, reconstrói uma vez o corpo texto-only a partir das notas (sem novo download) com `mediamap.RetryEligible`/`LogRetryTextOnly`. Sessão (`x-opencode-session`) e redirect (`egress.SameOriginRedirect`) existentes ficam inalterados.
@@ -37,7 +39,7 @@
 
 1. **Contrato real do `mediamap` (F0 pós-revisão):** `mediamap.PrepareChatMessage(ctx, req, atts, budget, policy, supports)` devolve `Prepared[ChatPart]{Parts, Notes, Sent, Remaining}`; `ChatContentParts(text, notes, media)` monta o array com a parte `text` primeiro; `SupportsAll` é o predicado da família OpenAI (sempre `true` — todos os tipos são enviados, sem `unsupported_media`); `RenewBudget` não existe — usa-se `mediamap.NewBudget()` (64 MiB); `RetryAttachmentNote(att)` gera a nota de retirada do retry. `mediamap.BuildChatAttachment` foi removida na revisão pós-execução — não é usada.
 2. **Admissão real:** `mediamap.DefaultAdmission.Acquire(ctx)` devolve `(release func(), err error)` com `release` vinculado à aquisição (`sync.Once`); `AdmissionLimit = 2`. O provider adquire antes de `PrepareChatMessage` (primeiro GET) quando a mensagem atual (última) tem anexos, libera via `defer release()` (mantida até o fim do retry) e nunca adquire em texto-only.
-3. **Erro tipado sem texto upstream:** `client.go:114–116` já retorna `*upstreamerr.UpstreamError` sanitizado, sem `HTTPStatus()`. O wrapper local `statusError{status int, err error}` expõe o status confirmado pelos headers, mesmo se o corpo vier truncado. `bodyReadRecorder` captura a causa descartada por `upstreamerr.ReadHTTPError`; `bodyReadFailure` mantém diagnóstico e causa via `Unwrap() []error`, mas renderiza só o diagnóstico. Apenas timeout/cancelamento da leitura retornam essa falha sem `statusError`, impedindo retry.
+3. **Erro tipado sem texto upstream (revisão pós-P2):** a P2 adicionou `HTTPStatus()` a `*upstreamerr.UpstreamError` (`upstreamerr.go:219–230`), então ele já implementa `mediamap.StatusError` em toda resposta não-200. O wrapper local `statusError{status int, err error}` expõe o status confirmado pelos headers (inclusive com corpo truncado) e é aplicado a toda falha não-200, exceto timeout/cancelamento da leitura. `bodyReadRecorder` captura a causa descartada por `upstreamerr.ReadHTTPError`; `bodyReadFailure{diag string, cause error}` renderiza só o diagnóstico sanitizado (`SanitizedUpstreamDiagnostic()`/`Error()`) e expõe a causa via `Unwrap() error`, sem envolver o `*UpstreamError` e sem implementar `HTTPStatus()`. Apenas timeout/cancelamento da leitura retornam `bodyReadFailure` sem `statusError`, impedindo retry; corpo truncado retorna `statusError{status, bodyReadFailure}`.
 4. **Redirect de POST:** o client já usa `CheckRedirect: egress.SameOriginRedirect` (`client.go:38`), e `TestClient_Chat_BlocksCrossOriginRedirect` já cobre 307 texto-only. Nenhuma mudança de produção é necessária; a P5 adiciona testes 307/308 com POST multimodal garantindo que o host externo não recebe a requisição.
 5. **Sessão (`x-opencode-session`):** comportamento existente intocado. A P5 calcula `p.sessionFor(req.ConversationID)` uma vez por `Complete` e reutiliza o mesmo valor no POST de retry (uma completion = uma sessão); requisições únicas Go/Zen mantêm exatamente o comportamento atual (testes existentes não mudam).
 6. **Mensagem atual apenas:** apenas a última mensagem de `req.Messages` mapeia `Attachments` (mesma convenção do use case e do F0/P1; anexos de histórico estão fora de escopo). A condição de admissão é a mesma: a última mensagem tem `len(Attachments) > 0`.
@@ -85,7 +87,7 @@ Não alterar: `client_test.go`, `provider_test.go` (fixtures de resposta e teste
 **Files:**
 - Create: `internal/adapters/ai/opencode/chat_contract_test.go` — the one file this task writes.
 
-**Verify:** `go test ./internal/adapters/ai/opencode -run '^TestChatContract' -count=1` — expected FAIL: `TestChatContractInputContent` (`chatMessage.Content` ainda é `string`), `TestChatContractResponseStrictText` (`chatChoice.Message` ainda é `chatMessage`), `TestChatContractStatusError` (erro sem `HTTPStatus`) e `TestChatContractBodyReadFailure` (`upstreamerr.ReadHTTPError` descarta a causa da leitura; timeout/cancelamento após headers 4xx não preservam a causa para `errors.Is`/`Timeout()`). Os testes vermelhos são o deliverable desta task.
+**Verify:** `go test ./internal/adapters/ai/opencode -run '^TestChatContract' -count=1` — expected FAIL: `TestChatContractInputContent` (`chatMessage.Content` ainda é `string`), `TestChatContractResponseStrictText` (`chatChoice.Message` ainda é `chatMessage`) e `TestChatContractBodyReadFailure` (`upstreamerr.ReadHTTPError` descarta a causa da leitura; timeout/cancelamento após headers 4xx não preservam a causa para `errors.Is`/`Timeout()` e ainda expõem o status do `*UpstreamError`). **Revisão (pós-P2):** `TestChatContractStatusError` já PASSA antes da Task 2 porque a P2 deu `HTTPStatus()` a `*upstreamerr.UpstreamError`; o contrato continua pinando status + diagnóstico sanitizado. Os testes vermelhos são o deliverable desta task.
 
 **Commit (controller only):** The implementer leaves changes uncommitted. The controller commits only the file in `Files:` after the implementer reports back, before task review.
 
@@ -308,13 +310,15 @@ func TestChatContractBodyReadFailure(t *testing.T) {
 
 Run: `go test ./internal/adapters/ai/opencode -run '^TestChatContract' -count=1`
 
-Expected: FAIL nos quatro testes (Content ainda string; resposta ainda usa `chatMessage`; erro sem `HTTPStatus`; causa da leitura do corpo 4xx descartada).
+Expected: FAIL em `TestChatContractInputContent`, `TestChatContractResponseStrictText` e `TestChatContractBodyReadFailure` (Content ainda string; resposta ainda usa `chatMessage`; causa da leitura do corpo 4xx descartada e status ainda exposto em cancelamento). **Revisão (pós-P2):** `TestChatContractStatusError` PASSA (a P2 já dá `HTTPStatus()` a `*upstreamerr.UpstreamError`).
 
 ## Phase 2: Split de tipos e erro tipado no client
 
 > **Execution:** non-blocking — level 2 of the dependency graph. Each task here starts as soon as its `Depends on:` tasks are approved and committed and its files are free; it does not wait for the previous phase to finish or for its phase-mates. 1 task, one subagent, dispatched as soon as it is available.
 
 ### Task 2: `client.go` — split `chatMessage`/`chatResponseMessage` e `statusError`
+
+> **Revisão (pós-P2):** Step 3 corrigido — `bodyReadFailure` carrega o diagnóstico como texto, sem envolver `*upstreamerr.UpstreamError` (que desde a P2 implementa `HTTPStatus()`); ver decisão #3.
 
 **Depends on:** [1]
 
@@ -327,7 +331,7 @@ Expected: FAIL nos quatro testes (Content ainda string; resposta ainda usa `chat
 
 **Interfaces:**
 - Consumes: contrato da Task 1.
-- Produces: `chatMessage{Role, Content any}` (entrada de `chatRequest.Messages`), `chatResponseMessage{Role, Content string}` (resposta de `chatChoice.Message`), `statusError{status, err}` com `Error() string`, `Unwrap() error`, `HTTPStatus() int` (implementa `mediamap.StatusError` mesmo com corpo truncado), `bodyReadRecorder` (guarda o primeiro erro de leitura da resposta não-200 diferente de `io.EOF`) e `bodyReadFailure{diag, cause}` com `Error() string` sanitizado e `Unwrap() []error` (retornado sem wrapper de status apenas em timeout/cancelamento). `CheckRedirect: egress.SameOriginRedirect` permanece como está (nenhuma mudança necessária).
+- Produces: `chatMessage{Role, Content any}` (entrada de `chatRequest.Messages`), `chatResponseMessage{Role, Content string}` (resposta de `chatChoice.Message`), `statusError{status, err}` com `Error() string`, `Unwrap() error`, `HTTPStatus() int` (implementa `mediamap.StatusError` mesmo com corpo truncado), `bodyReadRecorder` (guarda o primeiro erro de leitura da resposta não-200 diferente de `io.EOF`) e `bodyReadFailure{diag string, cause error}` com `Error() string`, `SanitizedUpstreamDiagnostic() string` e `Unwrap() error` — sem `HTTPStatus()` e sem envolver `*upstreamerr.UpstreamError`; retornado sem `statusError` apenas em timeout/cancelamento da leitura. **Revisão (pós-P2):** `bodyReadFailure` deixou de guardar `*upstreamerr.UpstreamError` porque a P2 o tornou `mediamap.StatusError`. `CheckRedirect: egress.SameOriginRedirect` permanece como está (nenhuma mudança necessária).
 
 - [ ] **Step 1: Substituir o tipo de mensagem e criar o tipo de resposta**
 
@@ -402,16 +406,19 @@ func (b *bodyReadRecorder) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// bodyReadFailure exposes the read cause through Unwrap, never in the diagnostic.
+// bodyReadFailure exposes the sanitized diagnostic and the read cause of an
+// incomplete non-200 body. It keeps the diagnostic as text and unwraps only
+// the cause: *upstreamerr.UpstreamError implements HTTPStatus since P2, so
+// wrapping it here would expose a retryable status on timeout or cancellation.
+// The status is attached separately by statusError for non-context failures.
 type bodyReadFailure struct {
-	diag  *upstreamerr.UpstreamError
+	diag  string
 	cause error
 }
 
-func (e bodyReadFailure) Error() string { return e.diag.Error() }
-func (e bodyReadFailure) Unwrap() []error {
-	return []error{e.diag, e.cause}
-}
+func (e bodyReadFailure) Error() string                       { return e.diag }
+func (e bodyReadFailure) SanitizedUpstreamDiagnostic() string { return e.diag }
+func (e bodyReadFailure) Unwrap() error                       { return e.cause }
 ```
 
 Trocar o bloco não-200 de `chat` (`client.go:114–116`) por:
@@ -421,20 +428,20 @@ Trocar o bloco não-200 de `chat` (`client.go:114–116`) por:
 		body := &bodyReadRecorder{ReadCloser: resp.Body}
 		resp.Body = body
 		diag := upstreamerr.ReadHTTPError(resp, upstreamerr.MaxErrorBodyBytes, true)
-		var failure error = diag
-		if body.err != nil {
-			failure = bodyReadFailure{diag: diag, cause: body.err}
-			var timeout interface{ Timeout() bool }
-			if errors.Is(body.err, context.Canceled) || errors.Is(body.err, context.DeadlineExceeded) ||
-				(errors.As(body.err, &timeout) && timeout.Timeout()) {
-				return nil, failure
-			}
+		if body.err == nil {
+			return nil, statusError{status: resp.StatusCode, err: diag}
+		}
+		failure := bodyReadFailure{diag: diag.Error(), cause: body.err}
+		var timeout interface{ Timeout() bool }
+		if errors.Is(body.err, context.Canceled) || errors.Is(body.err, context.DeadlineExceeded) ||
+			(errors.As(body.err, &timeout) && timeout.Timeout()) {
+			return nil, failure
 		}
 		return nil, statusError{status: resp.StatusCode, err: failure}
 	}
 ```
 
-Racional: `upstreamerr.ReadHTTPError` (`upstreamerr.go:136–157`) descarta o erro de `io.ReadAll` e devolve o status com `body unavailable: redaction not guaranteed`. `bodyReadRecorder` preserva a causa para `errors.Is`/`errors.As`. `mediamap.RetryEligible` exclui os erros de contexto, mas não consulta `Timeout()`; por isso timeout e cancelamento retornam sem `HTTPStatus()`. Nas demais falhas, inclusive `io.ErrUnexpectedEOF`, `statusError` envolve o diagnóstico com a causa: o status dos headers continua válido. O diagnóstico sanitizado e o fechamento do corpo (`defer resp.Body.Close()`) continuam os mesmos.
+Racional: `upstreamerr.ReadHTTPError` (`upstreamerr.go:150–172`) descarta o erro de `io.ReadAll` e devolve `body unavailable: redaction not guaranteed`. `bodyReadRecorder` preserva a causa para `errors.Is`/`errors.As`. **Revisão (pós-P2):** `*upstreamerr.UpstreamError` ganhou `HTTPStatus()` (`upstreamerr.go:219–230`, commit `faa3e643`) e passou a implementar `mediamap.StatusError`; por isso `bodyReadFailure` guarda o texto do diagnóstico (`diag.Error()`) e a causa, sem envolver o `*UpstreamError` — assim timeout/cancelamento não são alcançáveis por `errors.As(..., &mediamap.StatusError)` nem por `RetryEligible`. `mediamap.RetryEligible` exclui os erros de contexto, mas não consulta `Timeout()`; por isso timeout e cancelamento retornam só `bodyReadFailure`, sem `statusError`. Nas demais falhas de leitura, inclusive `io.ErrUnexpectedEOF`, `statusError` envolve `bodyReadFailure`: o status dos headers continua válido e elegível a retry em 4xx. Com corpo completo (`body.err == nil`), `statusError` envolve o próprio diagnóstico. O diagnóstico sanitizado e o fechamento do corpo (`defer resp.Body.Close()`) continuam os mesmos.
 
 Não alterar `newClient` (inclui `CheckRedirect: egress.SameOriginRedirect` em `client.go:38`) nem `ListModels`.
 
@@ -1878,7 +1885,7 @@ Na branch da P5, após a Task 6 (controller):
 
 ## Riscos e pontos de atenção
 
-- **`upstreamerr` é da P2:** não adicionar método `HTTPStatus` em `*upstreamerr.UpstreamError`. Na Task 2, `bodyReadRecorder`/`bodyReadFailure` preservam a causa e o diagnóstico sanitizado via `Unwrap` sem expor texto upstream. Só timeout/cancelamento da leitura dispensam `statusError`; corpo truncado mantém o status dos headers. As Tasks 1 e 5 cobrem essa distinção; a Task 5 também verifica o cancelamento após a leitura completa, antes do log e do retry da Task 6.
+- **`upstreamerr` é da P2 (revisão pós-P2):** `*upstreamerr.UpstreamError` já implementa `HTTPStatus()`/`mediamap.StatusError` (`upstreamerr.go:219–230`, commit `faa3e643`); não editar `upstreamerr/**`. Na Task 2, `bodyReadRecorder`/`bodyReadFailure` preservam a causa e o diagnóstico sanitizado (`Error()`/`SanitizedUpstreamDiagnostic()`) sem envolver o `*UpstreamError`; só timeout/cancelamento da leitura retornam `bodyReadFailure` sem `statusError` (nada na cadeia implementa `HTTPStatus`), enquanto corpo truncado mantém o status dos headers via `statusError`. As Tasks 1 e 5 cobrem essa distinção; a Task 5 também verifica o cancelamento após a leitura completa, antes do log e do retry da Task 6.
 - **`Content any` zero-value:** `any(nil)` serializaria `"content":null`. Todos os produtores desta P5 atribuem string ou `[]mediamap.ChatPart`; o teste `TestOpencodeMultimodalTextOnlyByteIdentical` fixa a string byte a byte (incluindo escape HTML do `encoding/json`).
 - **Estado global em testes:** `withAdmission` troca `mediamap.DefaultAdmission` e `captureWarnLogs` troca `os.Stderr`/logger global; os testes do pacote são sequenciais (não usar `t.Parallel()` neles) e ambos restauram no `t.Cleanup`/stop. A Task 4 implementa o release via `defer`, então cada teste que adquire permissão libera ao terminar mesmo em erro. No teste de retenção da admissão, o cleanup que desbloqueia o handler é registrado depois da fixture (LIFO: roda antes de `httptest.Server.Close`), libera permissões eventualmente concedidas e a aquisição final usa `context.WithTimeout`.
 - **Memória:** a P5 não adiciona buffers além do caminho `PrepareChatMessage` já medido na F0 (pico 512,2 MiB ≤ 640 MiB; `AdmissionLimit = 2`); o retry reutiliza as notas (strings pequenas) e descarta as partes de mídia após a primeira serialização, mantendo a admissão até o fim do retry conforme a restrição global.
