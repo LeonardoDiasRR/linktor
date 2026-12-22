@@ -92,6 +92,7 @@ func PrepareChatMessage(ctx context.Context, req *service.CompletionRequest,
     atts []service.MediaAttachment, budget *Budget, policy egress.Policy, supports Supports) (Prepared[ChatPart], error)
 func ChatContentParts(text string, notes []string, media []ChatPart) []ChatPart
 func BuildChatAttachment(ctx context.Context, att service.MediaAttachment, remaining int, policy egress.Policy) (ChatPart, int, string)
+// ^ REMOVIDO na revisão pós-execução (sem consumidor de produção; PrepareChatMessage o substituiu) — ver "Arquivos tocados"
 func RetryAttachmentNote(att service.MediaAttachment) string
 
 // admission.go
@@ -199,6 +200,16 @@ Orçamento agregado por mensagem: 64 MiB de mídia bruta (`media.MaxMediaBytes`;
 - `internal/api/handlers/bot.go` — `probeCustomEndpoint` decodifica `message` em `*openai.ChatResponseMessage` (Task 29), preservando a validação estrita de `content` textual exigida por `bot_custom_style_probe_test.go:92–93` e `ai_validate_style_test.go:245`.
 
 **Não tocados:** `openai/retry.go`, `openai/completion_slot.go`, o envelope `customContent`/`textContent`/`chatPartsContent`/`responsesPartsContent`/`customResponsesPart` (+ marshaler `input_text`), `internal/media/**`, `openrouter/**`, `anthropic/**`, `ollama/**`, `opencode/**`, use case/wiring.
+
+### Revisão pós-execução (revisão integral do diff — etapa 4)
+
+A revisão integral do diff (`revisor-pleno`, sobre `4366fe3..HEAD`) rejeitou 3 achados de integração; resolvidos no commit `b904d73` sem regenerar o golden (wire byte-idêntico — `TestWireGolden` sem `-update` verde; gates plenos verdes):
+
+1. **Par órfão removido**: `Provider.mapChatAttachment` (openai) e `mediamap.BuildChatAttachment` sem consumidor de produção (o ramo Chat usa `PrepareChatMessage`); `openai/input_chat.go` deletado; a cobertura de seleção de parte de `input_chat_test.go` foi portada para `TestPrepareChatMessagePartSelection` (`mediamap/prepare_test.go`).
+2. **Shims mortos removidos**: `openai/inline_media.go` (4 shims) e `openai/input_media.go` (wrappers/consts só-de-teste: `degradeReasonDetail`, `isClosedDegradeReason`, `fetchAttachmentMedia`, `degradeInvalidURL`/`degradeTooLarge`/`degradeEmptyDownload`) deletados; `request_body.go` passa a chamar `mediamap.*` direto; `openai/inline_media_test.go` e `openai/input_media_test.go` deletados (cobertura já existente nos testes do mediamap; a `log_matriz` exclusiva foi portada para `TestLogAttachmentDegraded` em `mediamap/degrade_test.go`). A política de Riscos de "testes legados intactos" (abaixo) é aqui substituída: código morto removido com a cobertura preservada por portabilidade.
+3. **Ramo Responses — exceção documentada (M3)**: a orquestração permanece local (loop em `request_body.go`) porque `Prepare`/`BuildPart` não expressa o teto pré-GET de áudio do Responses (`media.ResponsesAudioMaxBytes` → `too_large` sem GET) sem mudar o contrato fixo ou divergir o wire; as operações atômicas são do mediamap; o loop espelha o contrato de ordenação/saldo/contagem/cancelamento de `Prepare`. Comentário no call site registra a decisão.
+
+**Lista de arquivos emendada**: os itens acima removem `openai/input_chat.go`, `openai/input_media.go`, `openai/inline_media.go` (antes listados como "Alterados" — agora deletados) e eliminam `openai/input_chat_test.go`, `openai/input_media_test.go`, `openai/inline_media_test.go` (antes não listados; cobertura portada conforme acima). O gate final (item 7) compara `git diff --name-only 4366fe3..HEAD` com a lista desta seção (32 arquivos) + o próprio arquivo do plano (`plano-f0-fundacao.md`, deste commit de revisão).
 
 ## Riscos e pontos de atenção
 
