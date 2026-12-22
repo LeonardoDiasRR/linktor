@@ -46,7 +46,8 @@ Todo ícone da coluna AÇÕES das data-tables:
 - Envolver os 2 botões com `SimpleTooltip`.
 - Rótulos: `tCommon('edit')` / `tCommon('delete')` — adicionar `const tCommon = useTranslations('common')` no componente da lista (hoje `useTranslations('roles')`, ~linha 49), mesmo padrão de canned.
 - **Remover o `title` nativo errado** do `Pencil` (hoje `t('save')`/`systemReadonly`) — substituído pelo tooltip.
-- **Adicionar `aria-label`** nos dois botões.
+- **Adicionar `aria-label`** nos dois botões (nome acessível passa a ser `Edit`/`Delete`).
+- **Consequência no e2e (decisão do usuário, 2026-12-22)**: `e2e/roles.spec.ts` clicava o `Pencil` pelos nomes derivados do `title` antigo ("Save", linha ~217; "System roles cannot be edited", linhas ~251-254). Atualizar esses dois seletores para o nome acessível novo (`Edit`); a intenção dos testes é preservada — a mensagem de só-leitura ("System roles cannot be edited") continua assertada dentro do diálogo (~linha 257).
 
 ### 5. Sandbox allowlist — `sandbox-allowlist/page.tsx`
 - Envolver o botão com `SimpleTooltip content={t('remove')}`.
@@ -68,7 +69,7 @@ Todo ícone da coluna AÇÕES das data-tables:
 
 1. `npx tsc --noEmit` em `web/admin` sem erros.
 2. `npm run build` em `web/admin` (com `NEXT_PUBLIC_API_URL`/`NEXT_PUBLIC_WS_URL` do ambiente) compila.
-3. E2Es existentes verdes: `e2e/tenants.spec.ts` e `e2e/knowledge-base.spec.ts` (nomes acessíveis inalterados).
+3. E2Es verdes: `e2e/tenants.spec.ts` e `e2e/knowledge-base.spec.ts` (nomes acessíveis inalterados) e `e2e/roles.spec.ts` com os dois seletores atualizados para `Edit` (único e2e tocado; demais intactos).
 4. Inspeção visual com hover nas 5 tabelas (dev server ou deploy local): o tooltip mostra o nome da ação em cada ícone; em Roles o tooltip substitui o `title` antigo.
 5. Sem testes unitários (admin não tem infra de unit tests; só Playwright e2e).
 
