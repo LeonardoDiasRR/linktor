@@ -143,18 +143,6 @@ func chatPart(att service.MediaAttachment, data []byte, mimeType string) (ChatPa
 	}
 }
 
-// BuildChatAttachment fetches one attachment with FetchWithBudget and builds
-// its Chat Completions part. It returns the part, the bytes debited and the
-// closed degradation reason (empty on success); it is the single-attachment
-// path behind PrepareChatMessage, used by the custom Chat callback point.
-func BuildChatAttachment(ctx context.Context, att service.MediaAttachment, remaining int, policy egress.Policy) (ChatPart, int, string) {
-	data, reason := FetchWithBudget(ctx, att, remaining, policy)
-	if reason != "" {
-		return ChatPart{}, 0, reason
-	}
-	return chatPart(att, data, ResolveInlineMIME(att, data))
-}
-
 // PrepareChatMessage runs Prepare with the Chat Completions builder and
 // returns only the media parts (in attachment order), the degradation notes,
 // the sent attachments and the remaining budget. ChatContentParts assembles

@@ -1,8 +1,10 @@
 package mediamap
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -93,6 +95,13 @@ func TestCombineTextNotes(t *testing.T) {
 }
 
 func TestLogAttachmentDegraded(t *testing.T) {
+	// Três UUIDs canônicos minúsculos distintos: o controle precisa provar que
+	// conversation_id/attachment_id não saem mesmo quando o valor seria aceito.
+	const (
+		validMessageID    = "3f2504e0-4f89-11d3-9a0c-0305e82c3828"
+		validConversation = "3f2504e0-4f89-11d3-9a0c-0305e82c3829"
+		validAttachmentID = "3f2504e0-4f89-11d3-9a0c-0305e82c3830"
+	)
 	if os.Getenv("MEDIAMAP_DEGRADE_LOG_CHILD") != "1" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestLogAttachmentDegraded$")
 		cmd.Env = append(os.Environ(), "MEDIAMAP_DEGRADE_LOG_CHILD=1")
@@ -103,32 +112,94 @@ func TestLogAttachmentDegraded(t *testing.T) {
 			`"msg":"ai_attachment_degraded"`,
 			`"type":"image"`,
 			`"reason":"unsupported_media"`,
-			`"message_id":"3f2504e0-4f89-11d3-9a0c-0305e82c3828"`,
+			`"message_id":"` + validMessageID + `"`,
 		} {
 			assert.Contains(t, text, field)
 		}
 		for _, forbidden := range []string{
-			"conversation_id", "attachment_id", "3f2504e0-4f89-11d3-9a0c-0305e82c3829",
-			"3f2504e0-4f89-11d3-9a0c-0305e82c3830", "hostile", "https://", "cdn.v6im.example",
+			"conversation_id", "attachment_id",
+			validConversation, validAttachmentID,
+			"v6im_msg_sig", "v6im_msg_token",
+			"v6im_conv_sig", "v6im_conv_token",
+			"v6im_att_sig", "v6im_att_token",
+			"v6im_signed_query", "cdn.v6im.example", "https://",
+			"image/png", "x_v6im_evil", "v6im_bytes", "987654321",
+			"v6im_hostile_type", "v6im_hostile_reason", "v6im_hostile_sig",
+			"unsupported_type", "unsupported_mime",
 		} {
 			assert.NotContains(t, text, forbidden)
+		}
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "{") {
+				continue
+			}
+			var entry map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &entry), line)
+			assert.Equal(t, "ai_attachment_degraded", entry["msg"])
+			_, hasConversation := entry["conversation_id"]
+			assert.False(t, hasConversation, "conversation_id nunca entra no log do adapter")
+			_, hasAttachment := entry["attachment_id"]
+			assert.False(t, hasAttachment, "attachment_id nunca entra no log do adapter")
 		}
 		return
 	}
 
 	require.NoError(t, logger.Init("warn", "json"))
-	req := &service.CompletionRequest{
-		MessageID:      "3f2504e0-4f89-11d3-9a0c-0305e82c3828",
-		ConversationID: "3f2504e0-4f89-11d3-9a0c-0305e82c3829",
+	base := func() (*service.CompletionRequest, service.MediaAttachment) {
+		req := &service.CompletionRequest{
+			MessageID:      validMessageID,
+			ConversationID: validConversation,
+		}
+		att := service.MediaAttachment{
+			ID:        validAttachmentID,
+			Type:      "image",
+			MimeType:  "image/png; x_v6im_evil=1",
+			Filename:  "foto.png",
+			URL:       "https://cdn.v6im.example/foto.png?sig=v6im_signed_query",
+			Data:      []byte("v6im_bytes"),
+			SizeBytes: 987654321,
+		}
+		return req, att
 	}
-	att := service.MediaAttachment{
-		ID:       "3f2504e0-4f89-11d3-9a0c-0305e82c3830",
-		Type:     "image",
-		MimeType: "image/png",
-		Filename: "foto.png",
-		URL:      "https://cdn.v6im.example/foto.png?sig=v6im_signed_query",
-	}
+
+	// Controle: os três IDs são UUID canônico e só message_id pode entrar.
+	req, att := base()
 	LogAttachmentDegraded(req, att, ReasonUnsupportedMedia)
-	req.MessageID = "https://cdn.v6im.example/?sig=hostile"
-	LogAttachmentDegraded(req, att, "hostile_reason")
+
+	// Cada campo de ID recebe, isoladamente, URL assinada e credencial Bearer.
+	for _, mutate := range []func(*service.CompletionRequest, *service.MediaAttachment){
+		func(r *service.CompletionRequest, _ *service.MediaAttachment) {
+			r.MessageID = "https://cdn.v6im.example/a.png?sig=v6im_msg_sig"
+		},
+		func(r *service.CompletionRequest, _ *service.MediaAttachment) {
+			r.MessageID = "Bearer v6im_msg_token"
+		},
+		func(r *service.CompletionRequest, _ *service.MediaAttachment) {
+			r.ConversationID = "https://cdn.v6im.example/a.png?sig=v6im_conv_sig"
+		},
+		func(r *service.CompletionRequest, _ *service.MediaAttachment) {
+			r.ConversationID = "Bearer v6im_conv_token"
+		},
+		func(_ *service.CompletionRequest, a *service.MediaAttachment) {
+			a.ID = "https://cdn.v6im.example/a.png?sig=v6im_att_sig"
+		},
+		func(_ *service.CompletionRequest, a *service.MediaAttachment) {
+			a.ID = "Bearer v6im_att_token"
+		},
+	} {
+		req, att := base()
+		mutate(req, &att)
+		LogAttachmentDegraded(req, att, ReasonTooLarge)
+	}
+
+	// Tipo e motivo hostis não podem vazar.
+	req, att = base()
+	att.Type = "v6im_hostile_type"
+	LogAttachmentDegraded(req, att, "v6im_hostile_reason?sig=v6im_hostile_sig")
+
+	// Motivos removidos do vocabulário fechado são omitidos do log.
+	req, att = base()
+	LogAttachmentDegraded(req, att, "unsupported_type")
+	LogAttachmentDegraded(req, att, "unsupported_mime")
 }

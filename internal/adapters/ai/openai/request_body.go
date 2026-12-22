@@ -44,6 +44,15 @@ func (p *Provider) mapMessages(ctx context.Context, req *service.CompletionReque
 		mapped := mappedMessage{role: msg.Role, text: msg.Content}
 		if i == last {
 			if responses {
+				// Documented exception to the Prepare delegation: the Responses
+				// shape needs a per-kind builder plus a pre-GET audio encoded
+				// cap (media.ResponsesAudioMaxBytes) that BuildPart cannot
+				// express — Prepare builds only after the fetch and maps
+				// Supports=false to unsupported_media, not too_large. The
+				// atomic rules are mediamap's (InputKind, FetchWithBudget,
+				// ResolveInlineMIME, InlineDataURL, InlineFilename,
+				// ReasonTooLarge); this loop only mirrors Prepare's ordering,
+				// balance, count and cancellation contract and must follow it.
 				remaining := media.MaxMediaBytes
 				for _, att := range msg.Attachments {
 					part, cost, reason := p.mapResponsesAttachment(ctx, req, att, remaining)
@@ -51,12 +60,12 @@ func (p *Provider) mapMessages(ctx context.Context, req *service.CompletionReque
 						return nil, 0, err
 					}
 					if reason != "" {
-						mapped.notes = append(mapped.notes, attachmentNote(att, reason))
-						logAttachmentDegraded(req, att, reason)
+						mapped.notes = append(mapped.notes, mediamap.AttachmentNote(att, reason))
+						mediamap.LogAttachmentDegraded(req, att, reason)
 						continue
 					}
 					mapped.parts = append(mapped.parts, part)
-					mapped.retryNotes = append(mapped.retryNotes, retryAttachmentNote(att))
+					mapped.retryNotes = append(mapped.retryNotes, mediamap.RetryAttachmentNote(att))
 					count++
 					remaining -= cost
 				}
@@ -71,7 +80,7 @@ func (p *Provider) mapMessages(ctx context.Context, req *service.CompletionReque
 					mapped.parts = append(mapped.parts, part)
 				}
 				for _, att := range prepared.Sent {
-					mapped.retryNotes = append(mapped.retryNotes, retryAttachmentNote(att))
+					mapped.retryNotes = append(mapped.retryNotes, mediamap.RetryAttachmentNote(att))
 				}
 				count += len(prepared.Sent)
 			}
@@ -132,9 +141,9 @@ func messageContent(m mappedMessage, responses bool, retry bool) (customContent,
 			notes = append(notes, m.notes...)
 			notes = append(notes, m.retryNotes...)
 		}
-		return textContent(combineTextNotes(m.text, notes)), nil
+		return textContent(mediamap.CombineTextNotes(m.text, notes)), nil
 	}
-	text := combineTextNotes(m.text, m.notes)
+	text := mediamap.CombineTextNotes(m.text, m.notes)
 	hasText := m.text != "" || len(m.notes) > 0
 	if responses {
 		parts := make([]customResponsesPart, 0, len(m.parts)+1)
@@ -162,14 +171,6 @@ func messageContent(m mappedMessage, responses bool, retry bool) (customContent,
 		parts = append(parts, typed)
 	}
 	return chatPartsContent(parts), nil
-}
-
-// retryAttachmentNote builds the note appended for one sent part on the
-// text-only retry (R5): it identifies the attachment by safe kind and
-// sanitized filename only — no URL, id or byte count (R9) — and is a single
-// line so the retry text keeps one note per line.
-func retryAttachmentNote(att service.MediaAttachment) string {
-	return mediamap.RetryAttachmentNote(att)
 }
 
 // completionBodies maps the request once and returns the two bodies of the

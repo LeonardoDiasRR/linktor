@@ -250,13 +250,60 @@ func TestRetryAttachmentNote(t *testing.T) {
 		RetryAttachmentNote(service.MediaAttachment{Type: "sticker", Filename: ""}))
 }
 
-func TestBuildChatAttachment(t *testing.T) {
-	base, gets := prepareTestServer(t, map[string][]byte{"/a.png": preparePNG})
-	att := prepareAtt(base, "/a.png", "image", "image/png", "a.png")
-	part, cost, reason := BuildChatAttachment(context.Background(), att, media.MaxMediaBytes, egress.Policy{AllowLocal: true})
-	require.Empty(t, reason)
-	assert.Equal(t, len(preparePNG), cost)
-	assert.Equal(t, "image_url", part.Type)
-	assert.Equal(t, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(preparePNG), part.ImageURL.URL)
-	assert.Equal(t, 1, gets())
+// TestPrepareChatMessagePartSelection pins the Chat part matrix through
+// PrepareChatMessage: image as an image_url data URL with the resolved MIME,
+// audio as input_audio with pure standard base64 and format, and any other
+// kind as a file data URL with the resolved filename.
+func TestPrepareChatMessagePartSelection(t *testing.T) {
+	opaque := make([]byte, 32)
+	cases := []struct {
+		name     string
+		kind     string
+		mime     string
+		filename string
+		payload  []byte
+		wantType string
+		wantMIME string
+		wantName string
+		wantFmt  string
+	}{
+		{"image_declared_alias", "image", "image/jpg", "foto.png", preparePNG, "image_url", "image/jpeg", "", ""},
+		{"image_empty_mime_detects_png", "image", "", "foto.png", preparePNG, "image_url", "image/png", "", ""},
+		{"audio_wav", "audio", "audio/wav", "audio.bin", prepareWAV, "input_audio", "audio/wav", "", "wav"},
+		{"audio_empty_mime_detects_wav", "audio", "", "audio.bin", prepareWAV, "input_audio", "audio/wav", "", "wav"},
+		{"file_pdf_sanitized_name", "document", "application/pdf", "rel/a'b.pdf", []byte("%PDF-1.4\nprepare-pdf\n"), "file", "application/pdf", "rel_a_b.pdf", ""},
+		{"file_pdf_fallback_name", "document", "application/pdf", "", []byte("%PDF-1.4\nprepare-pdf\n"), "file", "application/pdf", "document.pdf", ""},
+		{"file_zip_non_pdf", "document", "application/zip", "arquivo.zip", []byte("PK\x03\x04prepare-zip"), "file", "application/zip", "arquivo.zip", ""},
+		{"file_zip_empty_mime_detects_zip", "document", "", "arquivo.zip", []byte("PK\x03\x04prepare-zip"), "file", "application/zip", "arquivo.zip", ""},
+		{"file_video", "video", "video/mp4", "clip.mp4", []byte("\x00\x00\x00\x18ftypisomprepare"), "file", "video/mp4", "clip.mp4", ""},
+		{"file_unknown_type_sticker", "sticker", "image/png", "fig/ura.png", preparePNG, "file", "image/png", "fig_ura.png", ""},
+		{"file_unknown_type_fallback", "sticker", "", "", opaque, "file", "application/octet-stream", "document.bin", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, gets := prepareTestServer(t, map[string][]byte{"/asset": tc.payload})
+			att := prepareAtt(base, "/asset", tc.kind, tc.mime, tc.filename)
+			budget := NewBudget()
+			prepared, err := PrepareChatMessage(context.Background(), &service.CompletionRequest{},
+				[]service.MediaAttachment{att}, budget, egress.Policy{AllowLocal: true}, SupportsAll)
+			require.NoError(t, err)
+			assert.Equal(t, 1, gets(), "um GET por anexo")
+			assert.Empty(t, prepared.Notes)
+			require.Len(t, prepared.Parts, 1)
+			require.Len(t, prepared.Sent, 1)
+			assert.Equal(t, media.MaxMediaBytes-len(tc.payload), budget.Remaining, "debita o tamanho real baixado")
+			part := prepared.Parts[0]
+			assert.Equal(t, tc.wantType, part.Type)
+			switch tc.wantType {
+			case "image_url":
+				assert.Equal(t, "data:"+tc.wantMIME+";base64,"+base64.StdEncoding.EncodeToString(tc.payload), part.ImageURL.URL)
+			case "input_audio":
+				assert.Equal(t, base64.StdEncoding.EncodeToString(tc.payload), part.InputAudio.Data)
+				assert.Equal(t, tc.wantFmt, part.InputAudio.Format)
+			case "file":
+				assert.Equal(t, "data:"+tc.wantMIME+";base64,"+base64.StdEncoding.EncodeToString(tc.payload), part.File.FileData)
+				assert.Equal(t, tc.wantName, part.File.Filename)
+			}
+		})
+	}
 }
