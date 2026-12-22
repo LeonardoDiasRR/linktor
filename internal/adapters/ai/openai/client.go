@@ -127,10 +127,14 @@ type ChatCompletionRequest struct {
 	ResponseFormat   *ResponseFormat `json:"response_format,omitempty"`
 }
 
-// ChatMessage represents a message in the chat
+// ChatMessage is one input message of ChatCompletionRequest.Messages or
+// ResponsesRequest.Input. Content is a string on text-only requests (wire
+// byte-identical to the previous typed string) or a parts array (for Chat:
+// []mediamap.ChatPart) when attachments are sent. Responses decode into
+// ChatResponseMessage; this input type is never used to decode a response.
 type ChatMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 	Name    string `json:"name,omitempty"`
 }
 
@@ -164,9 +168,9 @@ type ChatCompletionResponse struct {
 
 // Choice represents a completion choice
 type Choice struct {
-	Index        int         `json:"index"`
-	Message      ChatMessage `json:"message"`
-	FinishReason string      `json:"finish_reason"`
+	Index        int                 `json:"index"`
+	Message      ChatResponseMessage `json:"message"`
+	FinishReason string              `json:"finish_reason"`
 	// Error carries an in-band error some gateways (OpenRouter) report inside
 	// a choice of an HTTP 200 response.
 	Error *ChoiceError `json:"-"`
