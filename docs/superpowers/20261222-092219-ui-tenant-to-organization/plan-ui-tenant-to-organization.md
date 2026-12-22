@@ -18,7 +18,7 @@
 - **Fora de escopo:** `web/docs`, `web/landing`, backend, API.
 - **Formato dos locales:** UTF-8 sem BOM, CRLF. Aplicar as edições com a ferramenta `edit` usando a linha exata da tabela (cada linha antiga ocorre exatamente 1 vez no arquivo); nunca reescrever o arquivo inteiro.
 - **Sem lint de frontend:** `web/admin` não tem script `lint` nem config ESLint (`web/admin/package.json` só tem `dev`, `build`, `start`, `test:e2e:real`); o `make lint` da raiz roda só `golangci-lint` (Go). O gate do admin é `npx tsc --noEmit` (igual ao job `admin` em `.github/workflows/ci.yml`).
-- **Playwright:** comandos a partir de `web/admin`. `playwright.config.ts` sobe `npm run dev` na porta 3000 (`reuseExistingServer: true` fora do CI) e `e2e/helpers.ts` fixa o cookie `locale=en`. Garanta que nada estranho ocupe a porta 3000 antes de rodar (o `reuseExistingServer` reutilizaria o servidor errado).
+- **Playwright:** comandos a partir de `web/admin`, sempre com `-c playwright.local.config.ts` (`baseURL: 'http://localhost:3100'`, `webServer: undefined`; roda headed com `headless: false` e `slowMo: 700`). Subir manualmente **uma vez** no worktree isolado, a partir de `web/admin`: `npx next dev -p 3100`; é o único servidor, compartilhado por Setup, Tasks 4–6 e V5. `e2e/helpers.ts` fixa o cookie `locale=en`.
 - **Commits:** só o controller commita, e apenas o arquivo da task, após o report do implementador e antes da revisão. Antes de cada commit, rodar `code-review-graph update` na raiz; se a ferramenta disser que o grafo foi construído em outra branch, rodar `code-review-graph build` (AGENTS.md).
 - **Branch:** `feat/ui-tenant-to-organization` (já checked out; todo o trabalho nela).
 
@@ -65,12 +65,17 @@ Expected: `feat/ui-tenant-to-organization`; nenhuma modificação em arquivo ras
 Run: `$env:BASE = git rev-parse --short HEAD; $env:BASE`
 Expected: um SHA. Se a sessão do controller for nova depois, recupere com `git log --oneline -1 -- docs/superpowers/20261222-092219-ui-tenant-to-organization/plan-ui-tenant-to-organization.md` e redefina `$env:BASE`.
 
-- [ ] **S3: Baseline verde** (a partir de `web/admin`; porta 3000 livre de outro app)
+- [ ] **S3: Subir o dev server manual na porta 3100** (a partir de `web/admin`, no worktree isolado; manter rodando até o fim da execução)
+
+Run (em background, a partir de `web/admin`): `npx next dev -p 3100`
+Expected: `http://localhost:3100` responde (`Invoke-WebRequest http://localhost:3100 -UseBasicParsing | Select-Object -ExpandProperty StatusCode` → `200`). `playwright.local.config.ts` tem `webServer: undefined` e `baseURL: 'http://localhost:3100'`: o Playwright não sobe servidor; este servidor é compartilhado por Setup, Tasks 4–6 e V5.
+
+- [ ] **S4: Baseline verde** (a partir de `web/admin`; servidor da S3 ativo em `http://localhost:3100`)
 
 Run: `npx tsc --noEmit`
 Expected: exit 0, sem saída.
 
-Run: `npx playwright test e2e/tenants.spec.ts e2e/tenants-owner.spec.ts e2e/tenants-gating.spec.ts e2e/message-failure-detail.spec.ts`
+Run: `npx playwright test -c playwright.local.config.ts e2e/tenants.spec.ts e2e/tenants-owner.spec.ts e2e/tenants-gating.spec.ts e2e/message-failure-detail.spec.ts`
 Expected: `21 passed` (6 + 5 + 8 + 2). Se algo já falhar, registrar antes de despachar a Fase 1.
 
 ---
@@ -276,7 +281,7 @@ Expected: `json ok`; nenhuma linha do `Select-String` filtrado; `3`; e a última
 ## Phase 2: e2e (asserções en)
 
 > **Execution:** non-blocking — level 2 of the dependency graph. Cada task aqui começa assim que a Task 2 estiver aprovada e commitada e seu arquivo estiver livre; não espera a Fase 1 "terminar" nem as colegas de fase. 3 tasks, um subagente cada, despachadas conforme ficam disponíveis.
-> **Nota operacional:** os três specs usam o mesmo dev server do Playwright na porta 3000 (`reuseExistingServer: true`). Se rodarem em paralelo, mantenha um único `npm run dev` já ativo ou rode as verificações em série para não disputar a subida do servidor. `pt-BR.json`/`es.json` em edição concorrente não afetam estas verificações (os specs fixam `locale=en`).
+> **Nota operacional:** todas as verificações Playwright usam `-c playwright.local.config.ts` (`baseURL: 'http://localhost:3100'`, `webServer: undefined`) contra o servidor manual da S3 (`npx next dev -p 3100`), compartilhado entre os specs; não subir outro servidor. `pt-BR.json`/`es.json` em edição concorrente não afetam estas verificações (os specs fixam `locale=en`).
 
 ### Task 4: e2e — tenants.spec.ts
 
@@ -285,7 +290,7 @@ Expected: `json ok`; nenhuma linha do `Select-String` filtrado; `3`; e a última
 **Files:**
 - Modify: `web/admin/e2e/tenants.spec.ts:23,78,82,96,97,142,175,194,204`
 
-**Verify:** a partir de `web/admin`: `npx playwright test e2e/tenants.spec.ts` → `6 passed`.
+**Verify:** a partir de `web/admin`: `npx playwright test -c playwright.local.config.ts e2e/tenants.spec.ts` → `6 passed`.
 
 **Commit (controller only):** O implementador deixa as mudanças não commitadas. O controller commita somente o arquivo em `Files:` depois do report, antes da revisão — rodando `code-review-graph update` na raiz antes do commit (AGENTS.md).
 
@@ -295,7 +300,7 @@ Expected: `json ok`; nenhuma linha do `Select-String` filtrado; `3`; e a última
 
 - [ ] **Step 1: Baseline vermelho**
 
-Run (a partir de `web/admin`): `npx playwright test e2e/tenants.spec.ts`
+Run (a partir de `web/admin`): `npx playwright test -c playwright.local.config.ts e2e/tenants.spec.ts`
 Expected: FAIL — os testes ficam presos em `getByRole('heading', { name: 'Tenants' })` / `getByRole('button', { name: 'New tenant' })` etc. porque `en.json` já renderiza `Organizations`/`New organization`. Registrar o vermelho.
 
 - [ ] **Step 2: Aplicar as substituições**
@@ -317,7 +322,7 @@ Não mudar: `Tenant ${String(i + 1).padStart(2, '0')}` e slug `tenant-…` (linh
 
 - [ ] **Step 3: Verificar**
 
-Run (a partir de `web/admin`): `npx playwright test e2e/tenants.spec.ts`
+Run (a partir de `web/admin`): `npx playwright test -c playwright.local.config.ts e2e/tenants.spec.ts`
 Expected: `6 passed`.
 
 ### Task 5: e2e — tenants-owner.spec.ts
@@ -327,7 +332,7 @@ Expected: `6 passed`.
 **Files:**
 - Modify: `web/admin/e2e/tenants-owner.spec.ts:6,12,29,88,100`
 
-**Verify:** a partir de `web/admin`: `npx playwright test e2e/tenants-owner.spec.ts` → `5 passed`.
+**Verify:** a partir de `web/admin`: `npx playwright test -c playwright.local.config.ts e2e/tenants-owner.spec.ts` → `5 passed`.
 
 **Commit (controller only):** O implementador deixa as mudanças não commitadas. O controller commita somente o arquivo em `Files:` depois do report, antes da revisão — rodando `code-review-graph update` na raiz antes do commit (AGENTS.md).
 
@@ -337,7 +342,7 @@ Expected: `6 passed`.
 
 - [ ] **Step 1: Baseline vermelho**
 
-Run (a partir de `web/admin`): `npx playwright test e2e/tenants-owner.spec.ts`
+Run (a partir de `web/admin`): `npx playwright test -c playwright.local.config.ts e2e/tenants-owner.spec.ts`
 Expected: FAIL — `openEditDialog` para em `getByRole('heading', { name: 'Tenants' })` porque `en.json` já renderiza `Organizations`. Registrar o vermelho.
 
 - [ ] **Step 2: Aplicar as substituições**
@@ -355,7 +360,7 @@ Não mudar: `describe('Tenant owner management')`, fixtures `Acme Corp`/`Beta LL
 
 - [ ] **Step 3: Verificar**
 
-Run (a partir de `web/admin`): `npx playwright test e2e/tenants-owner.spec.ts`
+Run (a partir de `web/admin`): `npx playwright test -c playwright.local.config.ts e2e/tenants-owner.spec.ts`
 Expected: `5 passed`.
 
 ### Task 6: e2e — tenants-gating.spec.ts
@@ -365,7 +370,7 @@ Expected: `5 passed`.
 **Files:**
 - Modify: `web/admin/e2e/tenants-gating.spec.ts:39,42,60,99,112`
 
-**Verify:** a partir de `web/admin`: `npx playwright test e2e/tenants-gating.spec.ts` → `8 passed`.
+**Verify:** a partir de `web/admin`: `npx playwright test -c playwright.local.config.ts e2e/tenants-gating.spec.ts` → `8 passed`.
 
 **Commit (controller only):** O implementador deixa as mudanças não commitadas. O controller commita somente o arquivo em `Files:` depois do report, antes da revisão — rodando `code-review-graph update` na raiz antes do commit (AGENTS.md).
 
@@ -375,7 +380,7 @@ Expected: `5 passed`.
 
 - [ ] **Step 1: Baseline vermelho**
 
-Run (a partir de `web/admin`): `npx playwright test e2e/tenants-gating.spec.ts`
+Run (a partir de `web/admin`): `npx playwright test -c playwright.local.config.ts e2e/tenants-gating.spec.ts`
 Expected: FAIL — os testes que esperam heading/link `Tenants` não encontram nada (a UI já renderiza `Organizations`). Registrar o vermelho.
 
 - [ ] **Step 2: Aplicar as substituições**
@@ -391,7 +396,7 @@ Não mudar: títulos de `describe`/`test`, `TENANT_API_RE`, `PLATFORM_API_RE`, U
 
 - [ ] **Step 3: Verificar**
 
-Run (a partir de `web/admin`): `npx playwright test e2e/tenants-gating.spec.ts`
+Run (a partir de `web/admin`): `npx playwright test -c playwright.local.config.ts e2e/tenants-gating.spec.ts`
 Expected: `8 passed`.
 
 ---
@@ -452,7 +457,7 @@ Expected:
 
 - [ ] **V5: Playwright (CA-3)**
 
-Run (a partir de `web/admin`): `npx playwright test e2e/tenants.spec.ts e2e/tenants-owner.spec.ts e2e/tenants-gating.spec.ts e2e/message-failure-detail.spec.ts`
+Run (a partir de `web/admin`; servidor da S3 ativo em `http://localhost:3100`): `npx playwright test -c playwright.local.config.ts e2e/tenants.spec.ts e2e/tenants-owner.spec.ts e2e/tenants-gating.spec.ts e2e/message-failure-detail.spec.ts`
 Expected: `21 passed` (6 + 5 + 8 + 2). `message-failure-detail.spec.ts` entra porque `messageFailure.reasonAllowlist` mudou e o spec asserta `Adicione-o|Add it under|Agréguelo`.
 
 - [ ] **V6: Commit final**
