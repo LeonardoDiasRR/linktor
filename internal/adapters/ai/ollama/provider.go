@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -174,8 +175,15 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 	if n := len(req.Messages); n > 0 {
 		atts = req.Messages[n-1].Attachments
 	}
-	var images, notes []string
+	var images, notes, retryNotes []string
+	sent := 0
 	if len(atts) > 0 {
+		release, err := mediamap.DefaultAdmission.Acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("Ollama completion failed: %w", err)
+		}
+		defer release()
+
 		prepared, err := mediamap.Prepare(ctx, req, atts, mediamap.NewBudget(),
 			p.policy, mediamap.SupportsOllama, buildImagePart)
 		if err != nil {
@@ -183,6 +191,10 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		}
 		images = prepared.Parts
 		notes = prepared.Notes
+		sent = len(prepared.Sent)
+		for _, att := range prepared.Sent {
+			retryNotes = append(retryNotes, mediamap.RetryAttachmentNote(att))
+		}
 	}
 
 	// Build request
@@ -197,6 +209,20 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 
 	// Call Ollama API
 	resp, err := p.client.Chat(ctx, chatReq)
+	var statusErr mediamap.StatusError
+	if err != nil && errors.As(err, &statusErr) && mediamap.RetryEligible(err, sent) && ctx.Err() == nil {
+		mediamap.LogRetryTextOnly(req, statusErr.HTTPStatus(), sent)
+		retryNotesAll := append(append([]string{}, notes...), retryNotes...)
+		retryReq := &ChatRequest{
+			Model:    model,
+			Messages: buildMessages(req, nil, retryNotesAll),
+			Options: &Options{
+				Temperature: temperature,
+				NumPredict:  maxTokens,
+			},
+		}
+		resp, err = p.client.Chat(ctx, retryReq)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("Ollama completion failed: %w", err)
 	}
