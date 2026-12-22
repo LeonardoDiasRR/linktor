@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/msgfy/linktor/internal/adapters/ai/mediamap"
 	"github.com/msgfy/linktor/internal/adapters/ai/upstreamerr"
 	"github.com/msgfy/linktor/internal/application/service"
 	"github.com/msgfy/linktor/internal/domain/entity"
@@ -25,6 +27,7 @@ const maxModelPages = 50
 type Provider struct {
 	client       *Client
 	defaultModel string
+	allowLocal   bool
 }
 
 // ProviderConfig holds configuration for the Anthropic provider
@@ -34,6 +37,9 @@ type ProviderConfig struct {
 	DefaultModel string
 	Timeout      time.Duration
 	RateLimit    int
+	// AllowLocalEndpoints permits loopback/private media fetch destinations;
+	// false keeps the restrictive egress default (wired by the builder).
+	AllowLocalEndpoints bool
 }
 
 // NewProvider creates a new Anthropic provider
@@ -53,6 +59,7 @@ func NewProvider(config *ProviderConfig) *Provider {
 	return &Provider{
 		client:       NewClient(clientConfig),
 		defaultModel: defaultModel,
+		allowLocal:   config.AllowLocalEndpoints,
 	}
 }
 
@@ -143,24 +150,21 @@ func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
 func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest) (*service.CompletionResponse, error) {
 	startTime := time.Now()
 
-	// Build messages for Anthropic
-	messages := make([]Message, 0, len(req.Messages))
-	var systemPrompt string
-
-	// Extract system prompt and convert messages
-	for _, msg := range req.Messages {
-		if msg.Role == "system" {
-			systemPrompt = msg.Content
-			continue
+	// Prepare the attachments of the current (last) message: only images
+	// jpeg/png/gif/webp and PDF documents have an Anthropic block; any other
+	// kind or MIME degrades locally with the provider-unsupported reason and no GET.
+	attachments := currentAttachments(req)
+	var prepared mediamap.Prepared[ContentBlock]
+	if len(attachments) > 0 {
+		var err error
+		prepared, err = mediamap.Prepare(ctx, req, attachments, mediamap.NewBudget(),
+			egress.Policy{AllowLocal: p.allowLocal}, mediamap.SupportsAnthropic, anthropicBlock)
+		if err != nil {
+			return nil, fmt.Errorf("Anthropic completion failed: %w", err)
 		}
-		// Anthropic only accepts "user" and "assistant" roles
-		role := msg.Role
-		if role != "user" && role != "assistant" {
-			role = "user"
-		}
-		messages = append(messages, NewTextMessage(role, msg.Content))
 	}
 
+	messages, systemPrompt := buildMessages(req, prepared)
 	// Override with explicit system prompt if provided
 	if req.SystemPrompt != "" {
 		systemPrompt = req.SystemPrompt
@@ -223,6 +227,80 @@ func (p *Provider) Complete(ctx context.Context, req *service.CompletionRequest)
 		FinishReason: finishReason,
 		LatencyMs:    latencyMs,
 	}, nil
+}
+
+// currentAttachments returns the attachments of the current (last) message:
+// attachments of history messages are never sent.
+func currentAttachments(req *service.CompletionRequest) []service.MediaAttachment {
+	if len(req.Messages) == 0 {
+		return nil
+	}
+	return req.Messages[len(req.Messages)-1].Attachments
+}
+
+// buildMessages maps the service messages to Anthropic messages: system
+// messages fold into the system prompt, roles outside user and assistant
+// become user, and only the current (last) message carries the prepared media
+// blocks. Every message without attachments keeps the single text block
+// representation of NewTextMessage (text-only representation unchanged).
+func buildMessages(req *service.CompletionRequest, prepared mediamap.Prepared[ContentBlock]) ([]Message, string) {
+	messages := make([]Message, 0, len(req.Messages))
+	var systemPrompt string
+	last := len(req.Messages) - 1
+	for i, msg := range req.Messages {
+		if msg.Role == "system" {
+			systemPrompt = msg.Content
+			continue
+		}
+		// Anthropic only accepts "user" and "assistant" roles
+		role := msg.Role
+		if role != "user" && role != "assistant" {
+			role = "user"
+		}
+		content := []ContentBlock{{Type: "text", Text: msg.Content}}
+		if i == last && len(msg.Attachments) > 0 {
+			content = attachmentContent(msg.Content, prepared)
+		}
+		messages = append(messages, Message{Role: role, Content: content})
+	}
+	return messages, systemPrompt
+}
+
+// attachmentContent builds the current message content from the prepared
+// attachments: the text block carries CombineTextNotes(text, notes) and comes
+// first, followed by the media blocks in attachment order. When every
+// attachment degraded the content is the single text block.
+func attachmentContent(text string, prepared mediamap.Prepared[ContentBlock]) []ContentBlock {
+	combined := mediamap.CombineTextNotes(text, prepared.Notes)
+	if len(prepared.Parts) == 0 {
+		return []ContentBlock{{Type: "text", Text: combined}}
+	}
+	blocks := make([]ContentBlock, 0, len(prepared.Parts)+1)
+	if combined != "" {
+		blocks = append(blocks, ContentBlock{Type: "text", Text: combined})
+	}
+	return append(blocks, prepared.Parts...)
+}
+
+// anthropicBlock builds the Anthropic content block of one fetched attachment:
+// jpeg/png/gif/webp images become image blocks and PDF documents become
+// document blocks, both with an inline base64 source (pure standard base64,
+// no data URL prefix). SupportsAnthropic already filtered kind and MIME; the
+// image media type is the normalized MIME resolved by mediamap.
+func anthropicBlock(att service.MediaAttachment, data []byte, mimeType string) (ContentBlock, int, string) {
+	block := ContentBlock{
+		Type: "image",
+		Source: &ContentSource{
+			Type:      "base64",
+			MediaType: mimeType,
+			Data:      base64.StdEncoding.EncodeToString(data),
+		},
+	}
+	if mediamap.InputKind(att) == "document" {
+		block.Type = "document"
+		block.Source.MediaType = "application/pdf"
+	}
+	return block, len(data), ""
 }
 
 // Embed generates embeddings for text
