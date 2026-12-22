@@ -19,7 +19,7 @@
   - Em `/tenants` e `/observabilidade`: o ícone do header fica verde (acento lime), na mesma família de cor dos ícones do sidebar.
   - Nenhuma mudança visual em outras páginas do admin.
 - Verificação (spec): conferência visual nas duas páginas (temas claro e escuro); rodar os e2e existentes `web/admin/e2e/tenants.spec.ts` e `web/admin/e2e/observability.spec.ts`. Mudança puramente de layout/CSS: sem lógica nova, sem testes unitários novos (`web/admin` não tem infraestrutura de unit tests) e nenhum e2e é criado ou alterado.
-- `web/admin/AGENTS.md`: nada aqui toca APIs/convenções do Next.js (apenas JSX/Tailwind e um literal de config), então não há guia de `node_modules/next/dist/docs/` a consultar.
+- `web/admin/AGENTS.md`: antes de implementar, ler `web/admin/node_modules/next/dist/docs/01-app/01-getting-started/11-css.md` (exigência do AGENTS.md do `web/admin`), mesmo que as mudanças pareçam triviais.
 - Só o controlador commita, e apenas o arquivo único listado em `Files:` de cada task; o arquivo deste plano não entra nos commits das tasks.
 
 ## Verification Baseline
@@ -43,7 +43,7 @@
 
 **Verify:** Em `web/admin`: probe PowerShell read-only do Step 1 (não escreve arquivo) + `npx tsc --noEmit`. Esperado após a mudança: `PROBE OK` e tsc exit 0 sem saída; antes da mudança o probe falha (`probe failed: subtitle and button not in the same flex row`). O e2e `e2e/tenants.spec.ts` roda no Final Verification (controller).
 
-**Commit (controller only):** O implementer deixa a mudança sem commit. O controlador commita somente `web/admin/src/app/(dashboard)/tenants/page.tsx` após o retorno do implementer, antes do review da task.
+**Commit (controller only):** O implementer deixa a mudança sem commit. O controlador commita somente `web/admin/src/app/(dashboard)/tenants/page.tsx` após o retorno do implementer, antes do review da task. Antes de cada commit, o controlador roda `code-review-graph update` na raiz do repo (e `code-review-graph build` se a ferramenta reportar que o graph foi construído em outra branch), conforme `AGENTS.md`.
 
 **Interfaces:**
 - Consumes: `Header` de `@/components/layout/header` (props `{ title?: string; children?: React.ReactNode }`; `children` é opcional, então `<Header title={t('title')} />` é válido e o header passa a renderizar apenas ícone + título). `Button` de `@/components/ui/button`, ícone `Plus` de `lucide-react` e a chave `tenants.newTenant` já existentes e importados.
@@ -135,7 +135,7 @@ Expected: `PROBE OK` e `npx tsc --noEmit` exit 0 sem saída. Reporte o resultado
 
 **Verify:** Em `web/admin`: probe PowerShell read-only do Step 1 (não escreve arquivo) + `npx tsc --noEmit`. Esperado após a mudança: `PROBE OK` e tsc exit 0 sem saída; antes da mudança o probe falha (`probe failed: platform accent is not lime`). O e2e `e2e/observability.spec.ts` (e `e2e/tenants.spec.ts`) roda no Final Verification (controller).
 
-**Commit (controller only):** O implementer deixa a mudança sem commit. O controlador commita somente `web/admin/src/components/layout/nav-config.ts` após o retorno do implementer, antes do review da task.
+**Commit (controller only):** O implementer deixa a mudança sem commit. O controlador commita somente `web/admin/src/components/layout/nav-config.ts` após o retorno do implementer, antes do review da task. Antes de cada commit, o controlador roda `code-review-graph update` na raiz do repo (e `code-review-graph build` se a ferramenta reportar que o graph foi construído em outra branch), conforme `AGENTS.md`.
 
 **Interfaces:**
 - Consumes: `Accent` (`'lime' | 'teal' | 'violet' | 'amber' | 'rose' | 'blue' | 'slate'`), `navGroups` e `findNavSection` já existentes; `[data-accent='lime']` em `web/admin/src/app/globals.css` (linhas 329 e 336: `--accent-from: #a3e635; --accent-to: #4d9a06`, glifo branco via `.lk-page-icon`). `header.tsx` já expõe `data-accent={section.accent}`.
@@ -246,7 +246,7 @@ Expected: `9 passed` (mesmos 6 + 3). Nenhum e2e é criado ou alterado.
 
 - [ ] **Step 2: Conferência visual nas duas páginas (temas claro e escuro)**
 
-Suba o dev server em porta livre (`npx next dev -p 3200` em `web/admin`, com `NEXT_PUBLIC_SHOW_DEMO_CREDENTIALS=true`), faça login como super admin (credenciais demo exibidas no login) e abra `/tenants` e `/observability`. Use o seletor de tema do header para conferir claro e escuro. Confirme:
+Suba o dev server em porta livre (`npx next dev -p 3200` em `web/admin`). As credenciais demo pertencem a um `admin` comum, não a `super_admin` (`internal/infrastructure/database/seed.go:197`); para a sessão de super admin, use o helper `setupSuperAdminAuth` de `e2e/helpers` (mesmo mecanismo dos e2e) ou uma conta de plataforma. Selecione `pt-BR` para conferir os textos. Abra `/tenants` e `/observability`. Use o seletor de tema do header para conferir claro e escuro. Confirme:
 
 - `/tenants`, claro e escuro:
   - O header (`<header class="lk-header">`) mostra apenas o ícone da seção + o título "Organizações" à esquerda; não há botão "+ Nova organização" no header.
@@ -254,10 +254,10 @@ Suba o dev server em porta livre (`npx next dev -p 3200` em `web/admin`, com `NE
   - O `span.lk-page-icon` do header tem `data-accent="lime"` e fundo em gradiente verde lime (`#a3e635` → `#4d9a06`) com glifo branco.
 - `/observability`, claro e escuro:
   - O `span.lk-page-icon` do header tem `data-accent="lime"` com o mesmo gradiente verde lime e glifo branco; nenhuma outra mudança visual (título, tabs e cards iguais a antes).
-- Spot-check em uma página de outro grupo (ex.: `/channels`, grupo `automation`): o ícone do header continua com o acento anterior (teal) — nenhuma mudança visual fora de `/tenants` e `/observability`.
+- Spot-check em uma página de outro grupo (ex.: `/channels`, grupo `automation`): um `super_admin` não acessa `/channels` (`web/admin/src/lib/rbac.ts:54-58`); realize essa conferência em sessão separada, logado com perfil de tenant, e confirme que o ícone do header continua com o acento anterior (teal) — nenhuma mudança visual fora de `/tenants` e `/observability`.
 - Nenhum outro arquivo foi tocado (sem mudança de CSS, i18n ou outros grupos).
 
-Se o seletor de tema não estiver acessível, alterne a classe `dark` no `<html>` pelo DevTools e recarregue. Encerre o dev server ao final.
+Use apenas o seletor de tema do header para alternar claro/escuro; não alterne a classe `dark` no `<html>` pelo DevTools com recarga, pois o recarregamento restaura o tema definido pelos cookies (`web/admin/src/components/theme-provider.tsx:69-72`). Se precisar alternar via DevTools, altere a preferência persistida (cookie/localStorage do theme-provider) em vez de apenas a classe. Encerre o dev server ao final.
 
 - [ ] **Step 3: Higiene antes do merge**
 
